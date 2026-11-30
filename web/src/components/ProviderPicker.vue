@@ -290,10 +290,10 @@ async function refreshCurrent() {
   >
     <template #content>
       <div class="flex w-[376px] h-[312px] overflow-hidden rounded-[13px] bg-modal">
-        <!-- Left vertical rail: Favorites + Agent Provider Icons -->
-        <div class="w-[46px] flex-none flex flex-col items-center gap-1 py-[10px] border-0 border-r border-solid border-line bg-[color-mix(in_srgb,var(--ink)_3.5%,var(--modal-bg))]">
+        <!-- Left vertical rail: Fixed Favorites + Scrollable Agent Provider Icons -->
+        <div class="w-[46px] flex-none min-h-0 flex flex-col items-center pt-[10px] border-0 border-r border-solid border-line bg-[color-mix(in_srgb,var(--ink)_3.5%,var(--modal-bg))]">
           <button
-            class="relative w-[34px] h-8 border-0 p-0 rounded-[8px] grid place-items-center cursor-pointer transition-all duration-140"
+            class="relative flex-none w-[34px] h-8 border-0 p-0 rounded-[8px] grid place-items-center cursor-pointer transition-all duration-140"
             :class="activeRail === 'fav' ? 'bg-active text-ink' : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink'"
             title="收藏的模型"
             @click="activeRail = 'fav'"
@@ -304,29 +304,31 @@ async function refreshCurrent() {
             </svg>
           </button>
 
-          <span class="w-5 h-[1px] bg-line my-[2px]" />
+          <span class="flex-none w-5 h-[1px] bg-line mt-[6px]" />
 
-          <button
-            v-for="a in agents"
-            :key="a.id"
-            class="relative w-[34px] h-8 border-0 p-0 rounded-[8px] grid place-items-center transition-all duration-140"
-            :class="[
-              activeRail === a.id ? 'bg-active text-ink' : 'bg-transparent text-ink-2 hover:not-disabled:bg-hover hover:not-disabled:text-ink',
-              !a.available || (locked && a.id !== modelValue) ? 'opacity-35' : '',
-              locked && a.id !== modelValue ? 'cursor-not-allowed' : 'cursor-pointer',
-            ]"
-            :disabled="locked && a.id !== modelValue"
-            :title="
-              locked && a.id !== modelValue
-                ? `当前对话已锁定为 ${currentAgent?.name ?? ''}，切换其他 Agent 请新建对话`
-                : a.available
-                  ? a.name
-                  : `${a.name}（未安装）`
-            "
-            @click="selectRailAgent(a)"
-          >
-            <ProviderIcon :id="a.id" :name="a.name" :size="17" />
-          </button>
+          <div class="w-full flex-1 min-h-0 overflow-y-auto flex flex-col items-center gap-1 pt-[6px] pb-[10px]">
+            <button
+              v-for="a in agents"
+              :key="a.id"
+              class="relative flex-none w-[34px] h-8 border-0 p-0 rounded-[8px] grid place-items-center transition-all duration-140"
+              :class="[
+                activeRail === a.id ? 'bg-active text-ink' : 'bg-transparent text-ink-2 hover:not-disabled:bg-hover hover:not-disabled:text-ink',
+                !a.available || (locked && a.id !== modelValue) ? 'opacity-35' : '',
+                locked && a.id !== modelValue ? 'cursor-not-allowed' : 'cursor-pointer',
+              ]"
+              :disabled="locked && a.id !== modelValue"
+              :title="
+                locked && a.id !== modelValue
+                  ? `当前对话已锁定为 ${currentAgent?.name ?? ''}，切换其他 Agent 请新建对话`
+                  : a.available
+                    ? a.name
+                    : `${a.name}（未安装）`
+              "
+              @click="selectRailAgent(a)"
+            >
+              <ProviderIcon :id="a.id" :name="a.name" :size="17" />
+            </button>
+          </div>
         </div>
 
         <!-- Right main pane: Search + Model list + Manage footer -->

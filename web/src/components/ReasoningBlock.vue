@@ -53,7 +53,7 @@ const normalizedText = computed(() => {
 </script>
 
 <template>
-  <div v-if="hasContent || live" class="mb-[10px]">
+  <div v-if="hasContent || live" class="mb-1">
     <button
       type="button"
       class="inline-flex items-center gap-[6px] py-[3px] pr-2 pl-1 -ml-1 border-0 rounded-[7px] bg-transparent text-ink-2 text-[12.5px] leading-[18px] cursor-pointer transition-colors duration-140 ease-xc hover:bg-hover hover:text-ink"

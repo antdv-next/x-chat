@@ -162,7 +162,7 @@ function toggle(id: string) {
 </script>
 
 <template>
-  <div v-if="calls.length" class="flex flex-col mt-1 mb-3">
+  <div v-if="calls.length" class="flex flex-col mt-0 mb-1.5">
     <div
       v-for="(call, idx) in calls"
       :key="call.toolCallId"
