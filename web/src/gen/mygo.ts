@@ -121,8 +121,41 @@ export interface Bootstrap {
   settings: Settings;
   agents: AgentInfo[];
   conversations: Meta[];
+  spaces: Space[];
   nodeVersion: string;
   nodeError?: string;
+}
+
+/**
+ * Bot is a persistent agent persona with its own directory (SOUL.md & MEMORY.md)
+ * that wakes on a schedule or manual dispatch in a fresh session.
+ */
+export interface Bot {
+  id: string;
+  name: string;
+  /** short role / specialty summary for group rosters */
+  description?: string;
+  /** emoji or local image data URL */
+  avatar?: string;
+  agentId: string;
+  modelConfigId?: string;
+  modelValue?: string;
+  /** "", "daily HH:MM", "every 30m", "every 2h" */
+  schedule?: string;
+  prompt?: string;
+  enabled: boolean;
+  /** AutoAllow overrides Settings.AutoAllow for this bot when non-nil. */
+  autoAllow?: boolean;
+}
+
+/** BotFiles holds a bot's on-disk SOUL.md and MEMORY.md contents and paths. */
+export interface BotFiles {
+  botId: string;
+  dir: string;
+  soul: string;
+  memory: string;
+  soulPath: string;
+  memoryPath: string;
 }
 
 export interface Capabilities {
@@ -194,6 +227,8 @@ export interface Meta {
   worktreeRepo?: string;
   worktreeBranch?: string;
   worktreeBase?: string;
+  botId?: string;
+  botName?: string;
   createdAt: number;
   updatedAt: number;
   pinned?: boolean;
@@ -227,12 +262,16 @@ export interface Modes {
 
 /** Push is what the host tells the pages, as the "push" event. */
 export interface Push {
-  /** events | live | meta | removed | focus | settings | agent_update | term_out | term_exit */
+  /** events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_session_removed | space_removed */
   kind: string;
   conversationId?: string;
+  spaceId?: string;
+  sessionId?: string;
   events?: Record<string, unknown>[];
   live?: LiveState;
   meta?: Meta;
+  space?: Space;
+  spaceMembers?: SpaceMemberLive[];
   settings?: Settings;
   agentUpdate?: AgentUpdateProgress;
   termOut?: TermOut;
@@ -245,6 +284,8 @@ export interface Settings {
   theme: string;
   /** acrylic | solid */
   themeBackground?: string;
+  /** time | project */
+  conversationGroupBy?: string;
   /** enter | modEnter */
   sendKey: string;
   /** answer permission requests with "allow once" */
@@ -261,6 +302,7 @@ export interface Settings {
   nodePath?: string;
   agents: Record<string, AgentOverride>;
   customAgents: CustomAgent[];
+  bots: Bot[];
 }
 
 /** SkillInfo describes a local skill discovered from SKILL.md. */
@@ -270,6 +312,112 @@ export interface SkillInfo {
   /** "project" | "user" */
   source: string;
   path?: string;
+}
+
+/**
+ * Space is a multi-bot collaboration room with its own directory
+ * (SOUL.md, MEMORY.md, ROSTER.md), explicit @ mentions, and a Leader Agent.
+ */
+export interface Space {
+  id: string;
+  name: string;
+  description?: string;
+  /** optional bound project directory */
+  cwd?: string;
+  /** on-disk space directory (~/.config/x-chat/spaces/<id>) */
+  dir?: string;
+  /** "agent" (space super-admin Leader Bot) | "bot" (an existing member Bot) */
+  leaderMode?: string;
+  leaderName?: string;
+  leaderAvatar?: string;
+  leaderAgentId?: string;
+  leaderModelConfigId?: string;
+  leaderModelValue?: string;
+  leadBotId?: string;
+  memberBotIds: string[];
+  /** nil = inherit per-bot/global, true/false = space override */
+  autoAllow?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  pinned?: boolean;
+  archived?: boolean;
+  preview?: string;
+  /** Last opened session; persisted so reopening the space restores context. */
+  activeSessionId?: string;
+  /** Live derived fields (not persisted): */
+  status: string;
+  runningBotIds?: string[];
+  pending?: number;
+  sessions?: SpaceSession[];
+}
+
+/** SpaceDetail is a space with one session's transcript and live member states. */
+export interface SpaceDetail {
+  space: Space;
+  session: SpaceSession;
+  sessions: SpaceSession[];
+  events: Record<string, unknown>[];
+  members: SpaceMemberLive[];
+}
+
+/** SpaceFiles holds a space's on-disk SOUL.md, MEMORY.md and auto-generated ROSTER.md. */
+export interface SpaceFiles {
+  spaceId: string;
+  dir: string;
+  soul: string;
+  memory: string;
+  roster: string;
+  soulPath: string;
+  memoryPath: string;
+  rosterPath: string;
+}
+
+/** SpaceInput carries user-editable fields when creating or updating a Space. */
+export interface SpaceInput {
+  name: string;
+  description?: string;
+  cwd?: string;
+  /** "agent" | "bot" */
+  leaderMode?: string;
+  leaderName?: string;
+  leaderAvatar?: string;
+  leaderAgentId?: string;
+  leaderModelConfigId?: string;
+  leaderModelValue?: string;
+  leadBotId?: string;
+  memberBotIds: string[];
+  autoAllow?: boolean;
+}
+
+/** SpaceMemberLive reports the live session state of one bot inside a space. */
+export interface SpaceMemberLive {
+  botId: string;
+  botName: string;
+  agentId: string;
+  agentName: string;
+  model?: string;
+  isLead: boolean;
+  /** idle | connecting | ready | running | error */
+  status: string;
+  error?: string;
+  pending?: number;
+  /** invokes waiting in the member's queue */
+  queued?: number;
+  activeRunId?: string;
+}
+
+/**
+ * SpaceSession is one collaboration thread inside a space: its own transcript
+ * and fresh member agent contexts, while the space's members / SOUL / MEMORY
+ * stay shared.
+ */
+export interface SpaceSession {
+  id: string;
+  name: string;
+  preview?: string;
+  archived?: boolean;
+  createdAt: number;
+  updatedAt: number;
 }
 
 /** TermExit reports that a PTY terminal session exited. */
@@ -343,11 +491,22 @@ export const Host = {
   agents: bind<[], AgentInfo[]>("Host.Agents", () => []),
   /** Archive archives or unarchives a conversation. */
   archive: bind<[string, boolean], Meta>("Host.Archive", (id: string, archived: boolean) => [id, archived]),
+  /** ArchiveSpace archives or unarchives a space. */
+  archiveSpace: bind<[string, boolean], Space>("Host.ArchiveSpace", (id: string, archived: boolean) => [id, archived]),
+  /** ArchiveSpaceSession archives or unarchives one session of a space. */
+  archiveSpaceSession: bind<[string, string, boolean], void>("Host.ArchiveSpaceSession", (id: string, sessionID: string, archived: boolean) => [id, sessionID, archived]),
   attachWorktree: bind<[string, string], Meta>("Host.AttachWorktree", (agentID: string, path: string) => [agentID, path]),
   /** Bootstrap returns everything the first frame needs. */
   bootstrap: bind<[], Bootstrap>("Host.Bootstrap", () => []),
   /** Cancel stops the running turn. */
   cancel: bind<[string], void>("Host.Cancel", (id: string) => [id]),
+  /** CancelSpaceBot stops a single running bot inside one space session. */
+  cancelSpaceBot: bind<[string, string, string], void>("Host.CancelSpaceBot", (id: string, sessionID: string, botID: string) => [id, sessionID, botID]),
+  /**
+   * CancelSpaceSession stops all running bots in one space session and cancels
+   * its pending Lead callbacks.
+   */
+  cancelSpaceSession: bind<[string, string], void>("Host.CancelSpaceSession", (id: string, sessionID: string) => [id, sessionID]),
   /** Connect makes sure the conversation has a live agent session. */
   connect: bind<[string], LiveState>("Host.Connect", (id: string) => [id]),
   /**
@@ -355,6 +514,8 @@ export const Host = {
    * connects it in the background, so its modes and models show up quickly.
    */
   create: bind<[string, string], Meta>("Host.Create", (agentID: string, cwd: string) => [agentID, cwd]),
+  /** CreateSpace creates a new multi-bot collaboration space and initializes its SOUL.md, MEMORY.md, and ROSTER.md. */
+  createSpace: bind<[SpaceInput], Space>("Host.CreateSpace", (in_: SpaceInput) => [in_]),
   /**
    * CreateWorktree creates an isolated git worktree for repoDir and starts a new
    * conversation rooted in that worktree. When detach is true, no new branch is
@@ -364,6 +525,17 @@ export const Host = {
   createWorktree: bind<[string, string, string, string, boolean], Meta>("Host.CreateWorktree", (agentID: string, repoDir: string, baseBranch: string, branchName: string, detach: boolean) => [agentID, repoDir, baseBranch, branchName, detach]),
   /** Delete removes a conversation and ends its session. */
   delete: bind<[string], void>("Host.Delete", (id: string) => [id]),
+  /** DeleteSpace deletes a space, closes its member sessions, and removes its directory. */
+  deleteSpace: bind<[string], void>("Host.DeleteSpace", (id: string) => [id]),
+  /**
+   * DeleteSpaceSession removes one session (never the last remaining one) and
+   * closes its member connections.
+   */
+  deleteSpaceSession: bind<[string, string], void>("Host.DeleteSpaceSession", (id: string, sessionID: string) => [id, sessionID]),
+  /** GetBotFiles returns a bot's on-disk SOUL.md and MEMORY.md, creating defaults if missing. */
+  getBotFiles: bind<[string], BotFiles>("Host.GetBotFiles", (botID: string) => [botID]),
+  /** GetSpaceFiles returns a space's on-disk SOUL.md, MEMORY.md, and ROSTER.md. */
+  getSpaceFiles: bind<[string], SpaceFiles>("Host.GetSpaceFiles", (id: string) => [id]),
   /** GitCheckout switches the git repository at path to branch and returns updated info. */
   gitCheckout: bind<[string, string], GitInfo>("Host.GitCheckout", (path: string, branch: string) => [path, branch]),
   /** GitCreateBranch creates a new local branch at HEAD in path, checks it out, and returns updated info. */
@@ -385,20 +557,35 @@ export const Host = {
   listSkills: bind<[string], SkillInfo[]>("Host.ListSkills", (cwd: string) => [cwd]),
   listWorktrees: bind<[string], WorktreeInfo[]>("Host.ListWorktrees", (repoDir: string) => [repoDir]),
   mergeWorktree: bind<[string, string, string, boolean], void>("Host.MergeWorktree", (id: string, strategy: string, commitMsg: string, cleanup: boolean) => [id, strategy, commitMsg, cleanup]),
+  /** NewSpaceSession appends a fresh collaboration thread to a space. */
+  newSpaceSession: bind<[string, string], SpaceSession>("Host.NewSpaceSession", (id: string, name: string) => [id, name]),
   /** Notify displays a native OS desktop notification. */
   notify: bind<[string, string, string, string, boolean], void>("Host.Notify", (conversationID: string, title: string, subtitle: string, body: string, sound: boolean) => [conversationID, title, subtitle, body, sound]),
   /** Open returns a conversation's transcript and live state. */
   open: bind<[string], Conversation>("Host.Open", (id: string) => [id]),
+  /**
+   * OpenBotChat opens a fresh interactive conversation with a bot (SOUL + MEMORY
+   * are automatically injected when the user sends the first message).
+   */
+  openBotChat: bind<[string], Meta>("Host.OpenBotChat", (botID: string) => [botID]),
   /**
    * OpenLink opens a link clicked in a transcript or a terminal: web links go
    * to the default browser, file links (paths, file:// URLs, and paths with
    * :line suffixes) go to the file manager. Relative paths resolve against cwd.
    */
   openLink: bind<[string, string], void>("Host.OpenLink", (target: string, cwd: string) => [target, cwd]),
+  /**
+   * OpenSpace returns a space's metadata, one session's transcript, the session
+   * list, and live member states. An empty sessionID opens the space's active
+   * (or most recent) session.
+   */
+  openSpace: bind<[string, string], SpaceDetail>("Host.OpenSpace", (id: string, sessionID: string) => [id, sessionID]),
   /** PickFolder shows the system's folder dialog; "" when canceled or unavailable. */
   pickFolder: bind<[], string>("Host.PickFolder", () => []),
   /** Pin pins or unpins a conversation to the top of the sidebar. */
   pin: bind<[string, boolean], Meta>("Host.Pin", (id: string, pinned: boolean) => [id, pinned]),
+  /** PinSpace pins or unpins a space in the sidebar. */
+  pinSpace: bind<[string, boolean], Space>("Host.PinSpace", (id: string, pinned: boolean) => [id, pinned]),
   /** ProbeModels briefly connects to an agent to read its available configOptions (including models) without creating a conversation. */
   probeModels: bind<[string, string], unknown[]>("Host.ProbeModels", (agentID: string, cwd: string) => [agentID, cwd]),
   /**
@@ -412,18 +599,36 @@ export const Host = {
   removeWorktreeByPath: bind<[string, boolean], void>("Host.RemoveWorktreeByPath", (wtPath: string, deleteBranch: boolean) => [wtPath, deleteBranch]),
   /** Rename sets a conversation's title; agents no longer retitle it. */
   rename: bind<[string, string], Meta>("Host.Rename", (id: string, title: string) => [id, title]),
+  /** RenameSpaceSession renames one session of a space. */
+  renameSpaceSession: bind<[string, string, string], void>("Host.RenameSpaceSession", (id: string, sessionID: string, name: string) => [id, sessionID, name]),
   /** Respond answers a permission request; an empty optionID dismisses it. */
   respond: bind<[string, string, string], void>("Host.Respond", (id: string, requestID: string, optionID: string) => [id, requestID, optionID]),
+  /**
+   * RespondSpace answers a permission request raised by a specific bot inside one
+   * space session.
+   */
+  respondSpace: bind<[string, string, string, string, string], void>("Host.RespondSpace", (id: string, sessionID: string, botID: string, requestID: string, optionID: string) => [id, sessionID, botID, requestID, optionID]),
   /** Reveal shows a path in the file manager. */
   reveal: bind<[string], void>("Host.Reveal", (path: string) => [path]),
+  /** SaveBotFiles writes a bot's SOUL.md and MEMORY.md atomically to disk. */
+  saveBotFiles: bind<[string, string, string], BotFiles>("Host.SaveBotFiles", (botID: string, soul: string, memory: string) => [botID, soul, memory]),
   /** SaveSettings stores the settings and returns them as stored. */
   saveSettings: bind<[Settings], Settings>("Host.SaveSettings", (s: Settings) => [s]),
+  /** SaveSpaceFiles saves edits to a space's SOUL.md and MEMORY.md. */
+  saveSpaceFiles: bind<[string, string, string], SpaceFiles>("Host.SaveSpaceFiles", (id: string, soul: string, memory: string) => [id, soul, memory]),
   /** Send sends the user's message. The reply streams in as push events. */
   send: bind<[string, Record<string, unknown>[]], void>("Host.Send", (id: string, blocks: Record<string, unknown>[]) => [id, blocks]),
+  /**
+   * SendSpace sends a user message to one session of a space, routing to
+   * explicitly @-mentioned bots or the Lead Agent.
+   */
+  sendSpace: bind<[string, string, Record<string, unknown>[]], void>("Host.SendSpace", (id: string, sessionID: string, blocks: Record<string, unknown>[]) => [id, sessionID, blocks]),
   /** SetConfig changes a session config option, such as the model. */
   setConfig: bind<[string, string, unknown], void>("Host.SetConfig", (id: string, configID: string, value: unknown) => [id, configID, value]),
   /** SetMode switches the session mode (e.g. plan mode). */
   setMode: bind<[string, string], void>("Host.SetMode", (id: string, modeID: string) => [id, modeID]),
+  /** StartBot wakes a bot in a fresh conversation and immediately sends its prompt with SOUL + MEMORY. */
+  startBot: bind<[string, string], Meta>("Host.StartBot", (botID: string, promptOverride: string) => [botID, promptOverride]),
   /** TermClose terminates a terminal session and releases its PTY. */
   termClose: bind<[string], void>("Host.TermClose", (id: string) => [id]),
   /** TermCreate spawns an interactive PTY shell session rooted at cwd. */
@@ -434,6 +639,8 @@ export const Host = {
   termWrite: bind<[string, string], void>("Host.TermWrite", (id: string, data: string) => [id, data]),
   /** UninstallAgent removes an installed agent via its detected original channel. */
   uninstallAgent: bind<[string], AgentUpdateResult | null>("Host.UninstallAgent", (agentID: string) => [agentID]),
+  /** UpdateSpace updates a space's name, members, lead, directory, or permission policy and refreshes ROSTER.md. */
+  updateSpace: bind<[string, SpaceInput], Space>("Host.UpdateSpace", (id: string, in_: SpaceInput) => [id, in_]),
   /**
    * UpgradeAgents upgrades outdated coding agents via their original install channel
    * and refreshes the host login environment when any agent was updated.

@@ -4,12 +4,17 @@ import { XProvider } from "@antdv-next/x";
 import { XProProvider, zhCN as xProZhCN } from "@antdv-next/x-pro";
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import AppSidebar from "./components/AppSidebar.vue";
+import BotsDialog from "./components/BotsDialog.vue";
+import BotWelcome from "./components/BotWelcome.vue";
 import ChatView from "./components/ChatView.vue";
 import NewChat from "./components/NewChat.vue";
 import SettingsDialog from "./components/SettingsDialog.vue";
+import SpaceDialog from "./components/SpaceDialog.vue";
+import SpaceView from "./components/SpaceView.vue";
+import SpaceWelcome from "./components/SpaceWelcome.vue";
 import WorkspacePanel from "./components/WorkspacePanel.vue";
 import { api, inApp } from "./api";
-import { activeWorkspaceCwd, init, isDark, newConversation, openWorkspaceFile, store, themeBackground } from "./store";
+import { activeWorkspaceCwd, dispose, init, isDark, newConversation, openWorkspaceFile, store, themeBackground } from "./store";
 import { antdThemeFor } from "./theme";
 
 const theme = computed(() => antdThemeFor(isDark.value, themeBackground.value === "solid"));
@@ -26,7 +31,10 @@ function onKey(e: KeyboardEvent) {
   } else if (key === "k") {
     e.preventDefault();
     store.sidebarCollapsed = false;
-    requestAnimationFrame(() => document.getElementById("conv-search")?.focus());
+    requestAnimationFrame(() => {
+      const id = store.navMode === "bot" ? "bot-search" : store.navMode === "space" ? "space-search" : "conv-search";
+      document.getElementById(id)?.focus();
+    });
   } else if (key === "b") {
     e.preventDefault();
     store.sidebarCollapsed = !store.sidebarCollapsed;
@@ -130,21 +138,19 @@ function onLinkClick(e: MouseEvent) {
     .catch((err) => message.error(err instanceof Error ? err.message : String(err)));
 }
 
-let unsubscribeFromHost: (() => void) | undefined;
-
 onMounted(() => {
   window.addEventListener("keydown", onKey);
   window.addEventListener("click", onLinkClick, true);
   window.addEventListener("pointerdown", closeCtxMenu);
   window.addEventListener("blur", closeCtxMenu);
-  unsubscribeFromHost = init();
+  void init();
 });
 onBeforeUnmount(() => {
-  unsubscribeFromHost?.();
   window.removeEventListener("keydown", onKey);
   window.removeEventListener("click", onLinkClick, true);
   window.removeEventListener("pointerdown", closeCtxMenu);
   window.removeEventListener("blur", closeCtxMenu);
+  dispose();
 });
 </script>
 
@@ -197,8 +203,18 @@ onBeforeUnmount(() => {
               </div>
               <main class="flex-1 min-w-0 flex relative z-1 bg-transparent">
                 <div class="flex-1 min-w-0 flex flex-col h-full min-h-0">
-                  <ChatView v-if="store.activeId && store.metas[store.activeId]" />
-                  <NewChat v-else />
+                  <template v-if="store.navMode === 'space'">
+                    <SpaceView v-if="store.activeSpaceId && store.spaces[store.activeSpaceId]" />
+                    <SpaceWelcome v-else />
+                  </template>
+                  <template v-else-if="store.navMode === 'bot'">
+                    <ChatView v-if="store.activeId && store.metas[store.activeId]?.botId" />
+                    <BotWelcome v-else />
+                  </template>
+                  <template v-else>
+                    <ChatView v-if="store.activeId && store.metas[store.activeId] && !store.metas[store.activeId].botId" />
+                    <NewChat v-else />
+                  </template>
                 </div>
                 <WorkspacePanel
                   :open="store.workspaceOpen"
@@ -207,6 +223,8 @@ onBeforeUnmount(() => {
                 />
               </main>
               <SettingsDialog v-model:open="store.settingsOpen" />
+              <BotsDialog v-model:open="store.botsOpen" />
+              <SpaceDialog v-model:open="store.spaceDialogOpen" />
             </template>
 
             <div

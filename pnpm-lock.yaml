@@ -18,8 +18,11 @@ importers:
         specifier: 0.3.0
         version: 0.3.0(vue@3.5.45(typescript@5.9.3))
       '@antdv-next/x-pro':
-        specifier: ^0.0.1
-        version: 0.0.1(vue@3.5.45(typescript@5.9.3))
+        specifier: ^0.0.2
+        version: 0.0.2(vue@3.5.45(typescript@5.9.3))
+      '@aora-bot/engine':
+        specifier: ^0.3.0
+        version: 0.3.0
       '@cc-heart/acp-hub-adapter-claude':
         specifier: 0.0.1
         version: 0.0.1(zod@4.6.7)
@@ -181,8 +184,8 @@ packages:
     peerDependencies:
       vue: '>=3.5.0'
 
-  '@antdv-next/x-pro@0.0.1':
-    resolution: {integrity: sha512-/QMJncMbxLQ5TQ+764sts4y25t61WJ9UrbeuWT/zothYWf1FPmBD4e16DoxKnm4tktRwlvVpaCu6rMbf4wXs2g==}
+  '@antdv-next/x-pro@0.0.2':
+    resolution: {integrity: sha512-WA86kakrJZqceuatpfROXp8aW5X1H1MicZHyrtyosjgZB/yuEKC8TuQ9pYVt0q/M7HogyI+XqNkR8fs3f+yEpA==}
     peerDependencies:
       vue: '>=3.5.0'
 
@@ -195,6 +198,10 @@ packages:
 
   '@antfu/install-pkg@2.1.0':
     resolution: {integrity: sha512-sdg9NxU3zR4Mnawfbc/x6GB5Wf17WYud5qOuEuxXjaKpYpMkISSJEjItGebXJ2bQ4DIcly4NYH23mtkGJjvKUw==}
+
+  '@aora-bot/engine@0.3.0':
+    resolution: {integrity: sha512-GGimloisaH7+NyMKXKsTjc83lty9WntJyf0pP8F9+SWXojR1zzoNeX/DB63RVI3UO5cyGhnt/XiscmUvWyCQJA==}
+    engines: {node: '>=20'}
 
   '@babel/helper-string-parser@7.29.14':
     resolution: {integrity: sha512-CXvKMFvM80ihI7Vox9jb+kQjnyjESQNPM+vB7U0Zz6TWuZA+Z/FL0QPMH300h33qJtIx+REeBhXqWOPW48TcAQ==}
@@ -2175,7 +2182,7 @@ snapshots:
       marked: 16.4.2
       vue: 3.5.45(typescript@5.9.3)
 
-  '@antdv-next/x-pro@0.0.1(vue@3.5.45(typescript@5.9.3))':
+  '@antdv-next/x-pro@0.0.2(vue@3.5.45(typescript@5.9.3))':
     dependencies:
       '@antdv-next/cssinjs': 1.2.0(vue@3.5.45(typescript@5.9.3))
       '@v-c/util': 1.4.2(vue@3.5.45(typescript@5.9.3))
@@ -2209,6 +2216,8 @@ snapshots:
     dependencies:
       package-manager-detector: 1.9.0
       tinyexec: 1.3.1
+
+  '@aora-bot/engine@0.3.0': {}
 
   '@babel/helper-string-parser@7.29.14': {}
 

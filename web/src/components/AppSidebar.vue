@@ -8,17 +8,51 @@ import {
   EditOutlined,
   InboxOutlined,
   InfoCircleOutlined,
-  MenuFoldOutlined,
   MessageOutlined,
   PushpinFilled,
   PushpinOutlined,
+  SettingOutlined,
 } from "@antdv-next/icons";
 import { Checkbox, Dropdown, Input, Modal, Tooltip, message } from "antdv-next";
 import { Icon, addCollection, type IconifyJSON } from "@iconify/vue";
 import rawLucide from "@iconify-json/lucide/icons.json";
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { isArchived, isDark, isMac, newConversation, pin, remove, removeWorktree, rename, saveSettings, select, setArchived, setUserAvatar, sortedMetas, store } from "../store";
-import type { Meta } from "../types";
+import {
+  archiveSpace,
+  archiveSpaceSession,
+  botById,
+  deleteSpace,
+  deleteSpaceSession,
+  isArchived,
+  isDark,
+  isMac,
+  newConversation,
+  newConversationInDir,
+  newSpaceSession,
+  openBotChat,
+  openBots,
+  openSpaceDialog,
+  pin,
+  pinSpace,
+  remove,
+  removeWorktree,
+  rename,
+  saveSettings,
+  select,
+  selectSpace,
+  selectSpaceSession,
+  setArchived,
+  setNavMode,
+  setUserAvatar,
+  sortedMetas,
+  sortedSpaces,
+  spaceOutcomeOf,
+  store,
+  type NavMode,
+} from "../store";
+import { stateForLiveStatus } from "../botAvatar";
+import type { Meta, Space } from "../types";
+import BotAvatar from "./BotAvatar.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 
 addCollection(rawLucide as unknown as IconifyJSON);
@@ -62,7 +96,7 @@ function onListContextMenu(e: MouseEvent) {
   const itemEl = target?.closest(".antd-conversations-item");
   const id = itemEl?.querySelector<HTMLElement>("[data-conv-id]")?.dataset.convId;
   if (!id) return;
-  const m = filtered.value.find((x) => x.id === id);
+  const m = filtered.value.find((x) => x.id === id) ?? expandedBotMetas.value.find((x) => x.id === id);
   if (!m) return;
   e.preventDefault();
   e.stopPropagation();
@@ -94,13 +128,8 @@ function exitSelectMode() {
   batchDeleteOpen.value = false;
 }
 
-function toggleSelectMode() {
-  if (selecting.value) exitSelectMode();
-  else enterSelectMode();
-}
-
 function toggleItemSelected(id: string, range = false) {
-  const list = filtered.value;
+  const list = visibleMetas.value;
   const next = new Set(selectedIds.value);
   if (range && lastSelectedId.value) {
     const a = list.findIndex((m) => m.id === lastSelectedId.value);
@@ -137,7 +166,7 @@ function onListClickCapture(e: MouseEvent) {
     e.preventDefault();
     e.stopPropagation();
     selecting.value = true;
-    if (e.shiftKey && store.activeId && filtered.value.some((m) => m.id === store.activeId)) {
+    if (e.shiftKey && store.activeId && visibleMetas.value.some((m) => m.id === store.activeId)) {
       lastSelectedId.value = store.activeId;
       toggleItemSelected(id, true);
     } else {
@@ -189,6 +218,60 @@ onBeforeUnmount(() => {
   window.removeEventListener("keydown", onCtxKeydown);
 });
 
+const PINNED_GROUP_KEY = "__pinned__";
+const NO_PROJECT_KEY = "__no_project__";
+const BOT_GROUP_PREFIX = "__bot__:";
+const COLLAPSED_PROJECTS_KEY = "x-chat.collapsedProjects";
+
+const groupMode = computed<"time" | "project">(() =>
+  store.settings?.conversationGroupBy === "project" ? "project" : "time",
+);
+const isProjectMode = computed(() => !showArchived.value && groupMode.value === "project");
+
+const collapsedProjects = ref<Set<string>>((() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_PROJECTS_KEY) || "[]") as unknown;
+    return new Set(Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : []);
+  } catch {
+    return new Set<string>();
+  }
+})());
+
+function persistCollapsedProjects(next: Set<string>) {
+  collapsedProjects.value = next;
+  try {
+    localStorage.setItem(COLLAPSED_PROJECTS_KEY, JSON.stringify([...next]));
+  } catch {
+    /* ignore storage errors */
+  }
+}
+
+function normalizeProjectPath(p: string): string {
+  const trimmed = p.trim().replace(/\\/g, "/");
+  if (!trimmed) return "";
+  if (trimmed === "/" || /^[a-zA-Z]:\/?$/.test(trimmed)) {
+    return trimmed.replace(/\/?$/, "/");
+  }
+  return trimmed.replace(/\/+$/, "");
+}
+
+function projectPathOf(m: Meta): string {
+  return normalizeProjectPath(m.worktreeRepo || m.cwd || "");
+}
+
+function projectKeyOf(m: Meta): string {
+  if (m.botId) return `${BOT_GROUP_PREFIX}${m.botId}`;
+  return projectPathOf(m) || NO_PROJECT_KEY;
+}
+
+function formatDisplayPath(p: string): string {
+  const norm = normalizeProjectPath(p);
+  const home = normalizeProjectPath(store.boot?.home ?? "");
+  if (home && norm === home) return "~";
+  if (home && norm.startsWith(`${home}/`)) return `~${norm.slice(home.length)}`;
+  return norm;
+}
+
 const groupRank = (m: Meta) => {
   if (m.pinned) return 0;
   const d = new Date(m.updatedAt);
@@ -202,50 +285,290 @@ const groupRank = (m: Meta) => {
 };
 const groupName = (m: Meta) => ["置顶", "今天", "昨天", "近 7 天", "更早"][groupRank(m)];
 
-const archivedCount = computed(() => sortedMetas.value.filter((m) => isArchived(m.id)).length);
+const archivedCount = computed(() => sortedMetas.value.filter((m) => !m.botId && isArchived(m.id)).length);
 
 const filtered = computed(() => {
   const q = store.search.trim().toLowerCase();
-  return sortedMetas.value
+  const list = sortedMetas.value
+    .filter((m) => !m.botId)
     .filter((m) => (showArchived.value ? isArchived(m.id) : !isArchived(m.id)))
-    .filter((m) => !q || m.title.toLowerCase().includes(q) || m.cwd.toLowerCase().includes(q) || m.agentName.toLowerCase().includes(q))
-    .sort((a, b) => groupRank(a) - groupRank(b) || b.updatedAt - a.updatedAt);
+    .filter(
+      (m) =>
+        !q ||
+        m.title.toLowerCase().includes(q) ||
+        m.cwd.toLowerCase().includes(q) ||
+        (m.worktreeRepo ?? "").toLowerCase().includes(q) ||
+        m.agentName.toLowerCase().includes(q),
+    );
+
+  if (showArchived.value) {
+    return list.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  if (groupMode.value === "project") {
+    const latestByProject = new Map<string, number>();
+    for (const m of list) {
+      if (m.pinned) continue;
+      const key = projectKeyOf(m);
+      const prev = latestByProject.get(key) ?? -1;
+      if (m.updatedAt > prev) latestByProject.set(key, m.updatedAt);
+    }
+    return list.sort((a, b) => {
+      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
+      if (a.pinned && b.pinned) return b.updatedAt - a.updatedAt;
+      const pa = projectKeyOf(a);
+      const pb = projectKeyOf(b);
+      if (pa !== pb) {
+        const diff = (latestByProject.get(pb) ?? 0) - (latestByProject.get(pa) ?? 0);
+        if (diff !== 0) return diff;
+        return pa.localeCompare(pb);
+      }
+      return b.updatedAt - a.updatedAt;
+    });
+  }
+
+  return list.sort((a, b) => groupRank(a) - groupRank(b) || b.updatedAt - a.updatedAt);
+});
+
+const projectMetaInfo = computed(() => {
+  const rawPathByKey = new Map<string, string>();
+  for (const m of filtered.value) {
+    if (m.botId) continue;
+    const raw = (m.worktreeRepo || m.cwd || "").trim();
+    const key = normalizeProjectPath(raw);
+    if (key && !rawPathByKey.has(key)) {
+      rawPathByKey.set(key, raw);
+    }
+  }
+  const keys = [...rawPathByKey.keys()];
+  const baseCount = new Map<string, number>();
+  for (const k of keys) {
+    const base = shortDir(k);
+    baseCount.set(base, (baseCount.get(base) ?? 0) + 1);
+  }
+  const labelByKey = new Map<string, string>();
+  const twoSegCount = new Map<string, number>();
+  for (const k of keys) {
+    const base = shortDir(k);
+    if ((baseCount.get(base) ?? 0) <= 1) {
+      labelByKey.set(k, base);
+    } else {
+      const segs = formatDisplayPath(k).split("/").filter(Boolean);
+      const two = segs.length >= 2 ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}` : formatDisplayPath(k);
+      twoSegCount.set(two, (twoSegCount.get(two) ?? 0) + 1);
+      labelByKey.set(k, two);
+    }
+  }
+  for (const k of keys) {
+    const lbl = labelByKey.get(k);
+    if (lbl && (twoSegCount.get(lbl) ?? 0) > 1) {
+      labelByKey.set(k, formatDisplayPath(k));
+    }
+  }
+  return { rawPathByKey, labelByKey };
+});
+
+const projectGroupKeys = computed(() => {
+  if (!isProjectMode.value) return [];
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  for (const m of filtered.value) {
+    if (m.pinned) continue;
+    const key = projectKeyOf(m);
+    if (!seen.has(key)) {
+      seen.add(key);
+      keys.push(key);
+    }
+  }
+  return keys;
+});
+
+const expandedProjectKeys = computed(() => {
+  if (!isProjectMode.value) return [];
+  if (store.search.trim()) return projectGroupKeys.value;
+  return projectGroupKeys.value.filter((k) => !collapsedProjects.value.has(k));
+});
+
+function onProjectExpand(nextExpandedKeys: string[]) {
+  if (store.search.trim()) return;
+  const expandedSet = new Set(nextExpandedKeys);
+  const next = new Set(collapsedProjects.value);
+  for (const k of projectGroupKeys.value) {
+    if (expandedSet.has(k)) next.delete(k);
+    else next.add(k);
+  }
+  persistCollapsedProjects(next);
+}
+
+function startNewInProject(groupKey: string) {
+  if (collapsedProjects.value.has(groupKey)) {
+    const next = new Set(collapsedProjects.value);
+    next.delete(groupKey);
+    persistCollapsedProjects(next);
+  }
+  if (groupKey.startsWith(BOT_GROUP_PREFIX)) {
+    const botId = groupKey.slice(BOT_GROUP_PREFIX.length);
+    void openBotChat(botId).catch((e) => {
+      message.error(e instanceof Error ? e.message : String(e));
+    });
+    return;
+  }
+  const dir = projectMetaInfo.value.rawPathByKey.get(groupKey) ?? groupKey;
+  newConversationInDir(dir);
+}
+
+function renderProjectGroupLabel(group: string, info: { groupInfo: { data: unknown[] } }) {
+  if (group === PINNED_GROUP_KEY) return "置顶";
+  const count = info.groupInfo.data.length;
+
+  if (group.startsWith(BOT_GROUP_PREFIX)) {
+    const botId = group.slice(BOT_GROUP_PREFIX.length);
+    const bot = botById(botId);
+    const firstItem = info.groupInfo.data[0] as { "data-meta"?: Meta } | undefined;
+    const displayName = bot?.name || firstItem?.["data-meta"]?.botName || "Bot";
+    const canAdd = Boolean(bot) && !selecting.value;
+
+    return h("div", { class: ["proj-group-head", { "has-add": canAdd }], title: `Bot：${displayName}` }, [
+      h(BotAvatar, {
+        avatar: bot?.avatar,
+        name: displayName,
+        size: 16,
+        state: botAvatarState(botId),
+        class: "rounded-full flex-none",
+      }),
+      h("span", { class: "proj-group-name" }, displayName),
+      h("span", { class: "proj-group-tail" }, [
+        h("span", { class: "proj-group-count font-mono" }, String(count)),
+        canAdd
+          ? h(
+              Tooltip,
+              { title: `与「${displayName}」新开对话`, mouseEnterDelay: 0.35 },
+              {
+                default: () =>
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "proj-group-add",
+                      "aria-label": `与「${displayName}」新开对话`,
+                      onClick: (e: MouseEvent) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        startNewInProject(group);
+                      },
+                    },
+                    [lucideIcon("plus", 12)],
+                  ),
+              },
+            )
+          : null,
+      ]),
+    ]);
+  }
+
+  const isNoProject = group === NO_PROJECT_KEY;
+  const displayName = isNoProject ? "未关联目录" : (projectMetaInfo.value.labelByKey.get(group) ?? shortDir(group));
+  const fullPath = isNoProject ? "未关联工作目录的对话" : formatDisplayPath(group);
+  const canAdd = !isNoProject && !selecting.value;
+
+  return h("div", { class: ["proj-group-head", { "has-add": canAdd }], title: fullPath }, [
+    lucideIcon(isNoProject ? "message-square" : "folder", 12, "proj-group-ic"),
+    h("span", { class: "proj-group-name" }, displayName),
+    h("span", { class: "proj-group-tail" }, [
+      h("span", { class: "proj-group-count font-mono" }, String(count)),
+      canAdd
+        ? h(
+            Tooltip,
+            { title: `在 ${displayName} 中新建对话`, mouseEnterDelay: 0.35 },
+            {
+              default: () =>
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "proj-group-add",
+                    "aria-label": `在 ${displayName} 中新建对话`,
+                    onClick: (e: MouseEvent) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                      startNewInProject(group);
+                    },
+                  },
+                  [lucideIcon("plus", 12)],
+                ),
+            },
+          )
+        : null,
+    ]),
+  ]);
+}
+
+const groupableConfig = computed(() => {
+  if (!isProjectMode.value) {
+    return {
+      label: (g: string) => g,
+      collapsible: false as const,
+    };
+  }
+  return {
+    label: renderProjectGroupLabel,
+    collapsible: (g: string) => g !== PINNED_GROUP_KEY,
+    expandedKeys: expandedProjectKeys.value,
+    onExpand: onProjectExpand,
+  };
 });
 
 const items = computed<ConversationItemType[]>(() =>
   filtered.value.map((m) => ({
     key: m.id,
     label: m.title,
-    group: showArchived.value ? "已归档" : groupName(m),
+    group: showArchived.value
+      ? "已归档"
+      : groupMode.value === "project"
+        ? m.pinned
+          ? PINNED_GROUP_KEY
+          : projectKeyOf(m)
+        : groupName(m),
     "data-meta": m,
   })),
 );
 
+const visibleMetas = computed(() => {
+  if (store.navMode === "bot") {
+    return expandedBotMetas.value;
+  }
+  const main =
+    !isProjectMode.value || store.search.trim()
+      ? filtered.value
+      : filtered.value.filter((m) => m.pinned || !collapsedProjects.value.has(projectKeyOf(m)));
+  return main;
+});
+
 const visibleSelectedIds = computed(() =>
-  filtered.value.filter((m) => selectedIds.value.has(m.id)).map((m) => m.id),
+  visibleMetas.value.filter((m) => selectedIds.value.has(m.id)).map((m) => m.id),
 );
 const selectedCount = computed(() => visibleSelectedIds.value.length);
 const allVisibleSelected = computed(
-  () => filtered.value.length > 0 && selectedCount.value === filtered.value.length,
+  () => visibleMetas.value.length > 0 && selectedCount.value === visibleMetas.value.length,
 );
 const someVisibleSelected = computed(
-  () => selectedCount.value > 0 && selectedCount.value < filtered.value.length,
+  () => selectedCount.value > 0 && selectedCount.value < visibleMetas.value.length,
 );
 const selectedMetasPreview = computed(() =>
-  filtered.value.filter((m) => selectedIds.value.has(m.id)).slice(0, 3),
+  visibleMetas.value.filter((m) => selectedIds.value.has(m.id)).slice(0, 3),
 );
 const selectedWorktreeCount = computed(() =>
-  filtered.value.filter((m) => selectedIds.value.has(m.id) && m.worktree).length,
+  visibleMetas.value.filter((m) => selectedIds.value.has(m.id) && m.worktree).length,
 );
 
 function toggleSelectAll() {
   if (allVisibleSelected.value) {
     const next = new Set(selectedIds.value);
-    for (const m of filtered.value) next.delete(m.id);
+    for (const m of visibleMetas.value) next.delete(m.id);
     selectedIds.value = next;
   } else {
     const next = new Set(selectedIds.value);
-    for (const m of filtered.value) next.add(m.id);
+    for (const m of visibleMetas.value) next.add(m.id);
     selectedIds.value = next;
   }
 }
@@ -253,6 +576,21 @@ function toggleSelectAll() {
 watch(showArchived, () => {
   if (selecting.value) exitSelectMode();
 });
+
+watch(
+  () => store.activeId,
+  (id) => {
+    if (!id || !isProjectMode.value) return;
+    const m = store.metas[id];
+    if (!m || m.pinned) return;
+    const key = projectKeyOf(m);
+    if (collapsedProjects.value.has(key)) {
+      const next = new Set(collapsedProjects.value);
+      next.delete(key);
+      persistCollapsedProjects(next);
+    }
+  },
+);
 
 watch(
   () => filtered.value.length,
@@ -271,9 +609,10 @@ function ago(t: number) {
 }
 
 function shortDir(cwd: string) {
-  const home = store.boot?.home;
-  if (home && cwd === home) return "~";
-  return cwd.split("/").filter(Boolean).pop() || cwd;
+  const norm = normalizeProjectPath(cwd);
+  const home = normalizeProjectPath(store.boot?.home ?? "");
+  if (home && norm === home) return "~";
+  return norm.split("/").filter(Boolean).pop() || norm;
 }
 
 async function copyPath(path: string) {
@@ -328,9 +667,10 @@ function statusNodeFor(m: Meta) {
   return null;
 }
 
-function labelRender(item: ConversationItemType) {
+function renderConvLabel(item: ConversationItemType, inBotGroup = false) {
   const m = (item as unknown as { "data-meta": Meta })["data-meta"];
   const checked = selecting.value && selectedIds.value.has(m.id);
+  const bot = !inBotGroup && m.botId ? botById(m.botId) : undefined;
   const leading = selecting.value
     ? h(
         "span",
@@ -341,7 +681,17 @@ function labelRender(item: ConversationItemType) {
         },
         checked ? [lucideIcon("check", 11, "conv-check-ic")] : [],
       )
-    : h(ProviderIcon, { id: m.agentId, name: m.agentName, size: 13, class: "conv-logo" });
+    : !inBotGroup && m.botId
+      ? h(BotAvatar, {
+          avatar: bot?.avatar,
+          name: bot?.name || m.botName || "Bot",
+          size: 16,
+          state: stateForLiveStatus(store.lives[m.id]?.status ?? m.status),
+          class: "rounded-full conv-logo",
+        })
+      : h(ProviderIcon, { id: m.agentId, name: m.agentName, size: 13, class: "conv-logo" });
+
+  const showDirTag = !m.botId && Boolean(m.cwd) && (!isProjectMode.value || Boolean(m.pinned) || Boolean(m.worktree));
 
   return h("div", { class: "conv", "data-conv-id": m.id, "data-selected": checked ? "true" : void 0 }, [
     h("div", { class: "conv-row" }, [
@@ -351,9 +701,20 @@ function labelRender(item: ConversationItemType) {
     ]),
     h("div", { class: "conv-meta" }, [
       h("span", { class: "conv-sub" }, [
+        !inBotGroup && m.botId
+          ? h(
+              "span",
+              {
+                class: "inline-flex items-center px-[4px] h-[14px] rounded-[4px] bg-active text-ink-2 text-[9.5px] fw-560 leading-none flex-none",
+                title: `Bot：${m.botName || m.botId}`,
+              },
+              "BOT",
+            )
+          : null,
+        inBotGroup && m.pinned ? h(PushpinFilled, { class: "text-[10px] text-ink-3 flex-none" }) : null,
         h("span", { class: "conv-agent" }, m.agentName),
-        m.cwd ? h("span", { class: "conv-sep" }, "·") : null,
-        m.cwd
+        showDirTag ? h("span", { class: "conv-sep" }, "·") : null,
+        showDirTag
           ? h(
               "span",
               { class: "conv-dir mono" },
@@ -364,6 +725,14 @@ function labelRender(item: ConversationItemType) {
       h("span", { class: "conv-time mono" }, ago(m.updatedAt)),
     ]),
   ]);
+}
+
+function labelRender(item: ConversationItemType) {
+  return renderConvLabel(item, false);
+}
+
+function botLabelRender(item: ConversationItemType) {
+  return renderConvLabel(item, true);
 }
 
 async function toggleArchive(m: Meta) {
@@ -608,185 +977,1064 @@ const avatarMenu = computed(() => ({
 }));
 
 const needsNode = computed(() => Boolean(store.boot?.nodeError));
+const bots = computed(() => store.settings?.bots ?? []);
+const expandedBotIds = ref<Set<string>>(new Set());
+const botSearch = ref("");
+const spaceSearch = ref("");
+const showArchivedSpaces = ref(false);
+const spaceToDelete = ref<Space | null>(null);
+
+const navTabs: { mode: NavMode; icon: string; label: string }[] = [
+  { mode: "chat", icon: "lucide:message-circle-more", label: "普通对话" },
+  { mode: "bot", icon: "lucide:bot", label: "AI Bot" },
+  { mode: "space", icon: "lucide:orbit", label: "协作空间" },
+];
+
+// Aggregated cross-mode badges for top mode switcher icons
+const anyBotsStatus = computed<"need" | "run" | null>(() => {
+  let running = false;
+  for (const b of bots.value) {
+    const badge = botLiveBadge(b.id);
+    if (badge === "need") return "need";
+    if (badge === "run") running = true;
+  }
+  return running ? "run" : null;
+});
+
+const anySpacesStatus = computed<"need" | "run" | null>(() => {
+  let running = false;
+  for (const sp of sortedSpaces.value) {
+    if (sp.archived) continue;
+    if ((sp.pending ?? 0) > 0) return "need";
+    if (sp.status === "running") running = true;
+  }
+  return running ? "run" : null;
+});
+
+function modeBadge(mode: NavMode): "need" | "run" | null {
+  if (mode === "bot") return anyBotsStatus.value;
+  if (mode === "space") return anySpacesStatus.value;
+  return null;
+}
+
+function switchMode(mode: NavMode) {
+  if (selecting.value) exitSelectMode();
+  setNavMode(mode);
+}
+
+watch(
+  () => store.navMode,
+  () => {
+    if (selecting.value) exitSelectMode();
+  },
+);
+
+function botMetasOf(botId: string): Meta[] {
+  const q = botSearch.value.trim().toLowerCase();
+  return sortedMetas.value
+    .filter((m) => !isArchived(m.id) && m.botId === botId)
+    .filter((m) => !q || m.title.toLowerCase().includes(q) || (m.botName ?? "").toLowerCase().includes(q))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
+}
+
+const filteredBots = computed(() => {
+  const q = botSearch.value.trim().toLowerCase();
+  if (!q) return bots.value;
+  return bots.value.filter(
+    (b) =>
+      b.name.toLowerCase().includes(q) ||
+      (b.description ?? "").toLowerCase().includes(q) ||
+      botMetasOf(b.id).length > 0,
+  );
+});
+
+function botItemsOf(botId: string): ConversationItemType[] {
+  return botMetasOf(botId).map((m) => ({
+    key: m.id,
+    label: m.title,
+    "data-meta": m,
+  }));
+}
+
+const expandedBotMetas = computed<Meta[]>(() => {
+  const res: Meta[] = [];
+  for (const b of filteredBots.value) {
+    if (isBotExpanded(b.id)) {
+      res.push(...botMetasOf(b.id));
+    }
+  }
+  return res;
+});
+
+function botLiveBadge(botId: string): "need" | "run" | "unseen" | null {
+  let hasRun = false;
+  let hasUnseen = false;
+  for (const m of sortedMetas.value) {
+    if (isArchived(m.id) || m.botId !== botId) continue;
+    if ((m.pending ?? 0) > 0) return "need";
+    const st = store.lives[m.id]?.status ?? m.status;
+    if (st === "running" || st === "connecting") hasRun = true;
+    if (store.turnOutcome[m.id] === "unseen") hasUnseen = true;
+  }
+  if (hasRun) return "run";
+  if (hasUnseen) return "unseen";
+  return null;
+}
+
+function botAvatarState(botId: string) {
+  const badge = botLiveBadge(botId);
+  if (badge === "need") return "notifying";
+  if (badge === "run") return "working";
+  if (badge === "unseen") return "happy";
+  return "idle";
+}
+
+function isBotExpanded(botId: string): boolean {
+  if (botSearch.value.trim()) return true;
+  return expandedBotIds.value.has(botId);
+}
+
+function toggleBotRow(botId: string) {
+  const next = new Set(expandedBotIds.value);
+  if (next.has(botId)) next.delete(botId);
+  else next.add(botId);
+  expandedBotIds.value = next;
+}
+
+watch(
+  () => store.activeId,
+  (id, prev) => {
+    if (!id || id === prev) return;
+    const m = store.metas[id];
+    if (m?.botId && botById(m.botId)) {
+      if (!expandedBotIds.value.has(m.botId)) {
+        const next = new Set(expandedBotIds.value);
+        next.add(m.botId);
+        expandedBotIds.value = next;
+      }
+    }
+  },
+);
+
+watch(
+  bots,
+  (list) => {
+    const valid = new Set(list.map((b) => b.id));
+    if (list.length === 0) {
+      expandedBotIds.value = new Set();
+      return;
+    }
+    const next = new Set<string>();
+    for (const id of expandedBotIds.value) {
+      if (valid.has(id)) next.add(id);
+    }
+    // Auto-expand first bot when nothing is expanded yet so Bot panel immediately feels alive
+    if (next.size === 0 && list.length > 0) {
+      for (const b of list.slice(0, 3)) next.add(b.id);
+    }
+    expandedBotIds.value = next;
+  },
+  { immediate: true },
+);
+
+async function startBotConversation(botId: string) {
+  try {
+    if (!expandedBotIds.value.has(botId)) {
+      const next = new Set(expandedBotIds.value);
+      next.add(botId);
+      expandedBotIds.value = next;
+    }
+    await openBotChat(botId);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+// ------------------------------------------------------ Space (协作空间) sidebar helpers
+
+const archivedSpacesCount = computed(() => sortedSpaces.value.filter((s) => Boolean(s.archived)).length);
+
+const filteredSpaces = computed(() => {
+  const q = spaceSearch.value.trim().toLowerCase();
+  return sortedSpaces.value
+    .filter((sp) => (showArchivedSpaces.value ? Boolean(sp.archived) : !sp.archived))
+    .filter(
+      (sp) =>
+        !q ||
+        sp.name.toLowerCase().includes(q) ||
+        (sp.description ?? "").toLowerCase().includes(q) ||
+        (sp.preview ?? "").toLowerCase().includes(q) ||
+        sp.memberBotIds.some((bid) => (botById(bid)?.name ?? "").toLowerCase().includes(q)),
+    );
+});
+
+function spaceMenuFor(sp: Space) {
+  const item = (key: string, icon: () => unknown, label: string, danger = false) => ({
+    key,
+    danger,
+    label: h("span", { class: "menu-item" }, [
+      h("span" as never, { class: ["menu-icon", { "menu-icon-danger": danger }] }, [icon() as never]),
+      label,
+    ]),
+  });
+  const archived = Boolean(sp.archived);
+  return {
+    items: [
+      item("settings", () => h(SettingOutlined), "空间设定"),
+      ...(archived
+        ? []
+        : [item("pin", () => (sp.pinned ? h(PushpinFilled) : h(PushpinOutlined)), sp.pinned ? "取消置顶" : "置顶空间")]),
+      item("archive", () => lucideIcon(archived ? "archive-arrow-up" : "archive-arrow-down", 13), archived ? "取消归档" : "归档空间"),
+      { type: "divider" as const },
+      item("delete", () => h(DeleteOutlined), "删除协作空间", true),
+    ],
+    onClick: ({ key }: { key: string }) => {
+      if (key === "settings") openSpaceDialog(sp.id);
+      if (key === "pin") void pinSpace(sp.id, !sp.pinned);
+      if (key === "archive") {
+        const nextArchived = !sp.archived;
+        void archiveSpace(sp.id, nextArchived).then(() => {
+          if (nextArchived && store.activeSpaceId === sp.id) void selectSpace(null, false);
+          if (!nextArchived && showArchivedSpaces.value && archivedSpacesCount.value === 0) {
+            showArchivedSpaces.value = false;
+          }
+          message.success(nextArchived ? "已归档" : "已恢复");
+        });
+      }
+      if (key === "delete") spaceToDelete.value = sp;
+    },
+  };
+}
+
+async function confirmDeleteSpaceItem() {
+  const sp = spaceToDelete.value;
+  spaceToDelete.value = null;
+  if (!sp) return;
+  try {
+    await deleteSpace(sp.id);
+    message.success("已删除协作空间");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+// ------------------------------------------------------------ 空间会话列表（仿 Bot 模式展开）
+
+const expandedSpaceIds = ref<Set<string>>(new Set());
+const expandedArchivedSessionSpaces = ref<Set<string>>(new Set());
+
+function isSpaceExpanded(id: string): boolean {
+  if (spaceSearch.value.trim()) return true;
+  return expandedSpaceIds.value.has(id);
+}
+
+function toggleSpaceRow(id: string) {
+  const next = new Set(expandedSpaceIds.value);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  expandedSpaceIds.value = next;
+}
+
+function activeSpaceSessions(sp: Space) {
+  return (sp.sessions ?? []).filter((s) => !s.archived);
+}
+
+function archivedSpaceSessions(sp: Space) {
+  return (sp.sessions ?? []).filter((s) => Boolean(s.archived));
+}
+
+function toggleArchivedSpaceSessions(spaceId: string) {
+  const next = new Set(expandedArchivedSessionSpaces.value);
+  if (next.has(spaceId)) next.delete(spaceId);
+  else next.add(spaceId);
+  expandedArchivedSessionSpaces.value = next;
+}
+
+
+watch(
+  () => store.activeSpaceId,
+  (id) => {
+    if (id && !expandedSpaceIds.value.has(id)) toggleSpaceRow(id);
+  },
+  { immediate: true },
+);
+
+async function onNewSpaceSession(sp: Space) {
+  try {
+    await newSpaceSession(sp.id);
+    await selectSpace(sp.id);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+const spaceSessionToArchive = ref<{ spaceId: string; sessionId: string; name: string } | null>(null);
+
+async function onToggleArchiveSpaceSession(spaceId: string, sessionId: string, nextArchived: boolean) {
+  try {
+    await archiveSpaceSession(spaceId, sessionId, nextArchived);
+    message.success(nextArchived ? "已归档会话" : "已恢复会话");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function confirmArchiveSpaceSession() {
+  const target = spaceSessionToArchive.value;
+  spaceSessionToArchive.value = null;
+  if (!target) return;
+  await onToggleArchiveSpaceSession(target.spaceId, target.sessionId, true);
+}
+
+const spaceSessionToDelete = ref<{ spaceId: string; sessionId: string; name: string } | null>(null);
+
+async function confirmDeleteSpaceSession() {
+  const target = spaceSessionToDelete.value;
+  spaceSessionToDelete.value = null;
+  if (!target) return;
+  try {
+    await deleteSpaceSession(target.spaceId, target.sessionId);
+    message.success("已删除会话");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
 </script>
 
 <template>
   <aside class="xc-sidebar group w-[262px] h-full flex-none flex flex-col relative min-h-0">
+    <!-- Top Titlebar: 3-Mode Icon Switcher (Chat / Bot / Space) + Collapse Sidebar -->
     <div
-      class="h-titlebar flex-none flex items-center gap-2 pr-[10px] drag"
-      :class="isMac ? 'pl-[78px]' : 'pl-[14px]'"
+      class="h-titlebar flex-none flex items-center gap-1 pr-[10px] drag"
+      :class="isMac ? 'pl-[76px]' : 'pl-[10px]'"
     >
-      <div class="flex-1" />
+      <div class="flex-1 min-w-[8px]" />
       <div
-        class="flex items-center gap-[2px] transition-opacity duration-150 ease-oc no-drag"
-        :class="selecting ? 'opacity-100' : 'opacity-55 group-hover:opacity-100'"
+        class="inline-flex items-center gap-[2px] no-drag"
+        role="tablist"
+        aria-label="工作台模式切换"
       >
         <Tooltip
-          v-if="filtered.length > 0 || selecting"
-          :title="selecting ? '退出多选 (Esc)' : `多选 (${isMac ? '⌘' : 'Ctrl'}+点击)`"
-          :mouse-enter-delay="0.4"
+          v-for="tab in navTabs"
+          :key="tab.mode"
+          :title="tab.label"
+          :mouse-enter-delay="0.35"
         >
           <button
-            class="inline-grid place-items-center w-[26px] h-[26px] border-0 rounded-[7px] cursor-pointer transition-colors duration-140"
-            :class="selecting ? 'bg-hover text-ink' : 'bg-transparent text-ink-3 hover:bg-hover hover:text-ink'"
-            aria-label="多选"
-            @click="toggleSelectMode"
+            type="button"
+            role="tab"
+            :aria-selected="store.navMode === tab.mode"
+            :aria-label="tab.label"
+            class="relative inline-grid place-items-center w-[28px] h-[26px] border-0 p-0 rounded-[8px] cursor-pointer transition-all duration-150 ease-xc active:scale-[0.94]"
+            :class="
+              store.navMode === tab.mode
+                ? 'bg-active text-ink'
+                : 'bg-transparent text-ink-3 hover:text-ink hover:bg-hover'
+            "
+            @click="switchMode(tab.mode)"
           >
-            <Icon icon="lucide:square-check" :width="14" :height="14" />
-          </button>
-        </Tooltip>
-        <Tooltip :title="`收起侧栏 (${isMac ? '⌘' : 'Ctrl'} B)`" :mouse-enter-delay="0.4">
-          <button class="inline-grid place-items-center w-[26px] h-[26px] border-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer text-[14px] transition-colors duration-140 hover:bg-hover hover:text-ink" @click="store.sidebarCollapsed = true">
-            <MenuFoldOutlined />
+            <Icon :icon="tab.icon" :width="15.5" :height="15.5" class="[&_*]:[stroke-width:1.85]" />
+            <span
+              v-if="modeBadge(tab.mode)"
+              class="absolute top-[3px] right-[3px] w-[5.5px] h-[5.5px] rounded-full border border-solid border-[var(--bg)]"
+              :class="modeBadge(tab.mode) === 'need' ? 'bg-warn' : 'bg-ok'"
+            />
           </button>
         </Tooltip>
       </div>
-    </div>
 
-    <div class="px-[10px] pt-[2px] pb-2 flex flex-col gap-[6px]">
-      <button
-        class="group/new w-full h-[34px] flex items-center gap-2 px-[10px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_4.5%,transparent)] text-ink text-[13px] fw-530 whitespace-nowrap cursor-pointer transition-all duration-140 ease-oc hover:bg-surface hover:border-line active:scale-[0.99]"
-        @click="newConversation()"
-      >
-        <!-- Lucide SquarePen -->
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" class="w-[14px] h-[14px] text-ink-2 flex-none">
-          <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
-          <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
-        </svg>
-        <span>新对话</span>
-        <span class="kbd ml-auto !bg-transparent !border-transparent opacity-65 group-hover/new:!bg-hover group-hover/new:!border-line group-hover/new:opacity-100">{{ isMac ? "⌘" : "Ctrl" }} N</span>
-      </button>
+      <span class="w-[1px] h-[14px] bg-line mx-[2px] flex-none" aria-hidden="true" />
 
-      <label
-        class="group/search h-8 flex items-center gap-[7px] px-[9px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_3.8%,transparent)] cursor-text transition-all duration-160 ease-oc hover:bg-surface-2 hover:border-line focus-within:bg-surface focus-within:border-line-strong focus-within:shadow-card"
-        for="conv-search"
-      >
-        <!-- Lucide Search -->
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" class="w-[13.5px] h-[13.5px] text-ink-3 flex-none transition-colors duration-140 group-focus-within/search:text-ink-2">
-          <circle cx="11" cy="11" r="8" />
-          <line x1="21" y1="21" x2="16.65" y2="16.65" />
-        </svg>
-        <input
-          id="conv-search"
-          v-model="store.search"
-          type="text"
-          class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12.5px] leading-[18px] p-0 placeholder:text-ink-3 focus-visible:shadow-none"
-          placeholder="搜索对话…"
-          @keydown.esc="store.search = ''"
-        />
+      <Tooltip :title="`收起侧栏 (${isMac ? '⌘' : 'Ctrl'} B)`" :mouse-enter-delay="0.4">
         <button
-          v-if="store.search"
           type="button"
-          class="inline-grid place-items-center w-4 h-4 border-0 rounded-full bg-hover text-ink-3 cursor-pointer flex-none p-0 transition-colors duration-120 hover:bg-active hover:text-ink"
-          aria-label="清空搜索"
-          @click.prevent="store.search = ''"
+          class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[8px] bg-transparent text-ink-3 cursor-pointer transition-all duration-150 ease-xc hover:bg-hover hover:text-ink active:scale-[0.94] no-drag"
+          aria-label="收起侧栏"
+          @click="store.sidebarCollapsed = true"
         >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-[10px] h-[10px]">
-            <line x1="18" y1="6" x2="6" y2="18" />
-            <line x1="6" y1="6" x2="18" y2="18" />
-          </svg>
+          <Icon icon="lucide:panel-left-close" :width="15.5" :height="15.5" class="[&_*]:[stroke-width:1.85]" />
         </button>
-        <span v-else class="kbd !bg-transparent !border-transparent opacity-55 flex-none">{{ isMac ? "⌘" : "Ctrl" }} K</span>
-      </label>
+      </Tooltip>
     </div>
 
-    <div v-if="showArchived" class="flex-none flex items-center justify-between px-[10px] pt-1 pb-[6px]">
-      <button
-        class="inline-flex items-center gap-[6px] border-0 bg-transparent text-ink-2 text-[12px] fw-520 px-[6px] py-[3px] rounded-[7px] cursor-pointer transition-colors duration-130 hover:bg-hover hover:text-ink"
-        @click="showArchived = false"
-      >
-        <ArrowLeftOutlined />
-        <span>返回对话</span>
-      </button>
-      <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedCount }}</span>
-    </div>
-
-    <div v-if="selecting" class="flex-none flex items-center gap-[6px] pl-[18px] pr-[10px] pt-[2px] pb-[6px]">
-      <button
-        type="button"
-        class="inline-flex items-center gap-[7px] border-0 bg-transparent py-[3px] px-[4px] -ml-[4px] rounded-[7px] text-[12px] text-ink-2 cursor-pointer transition-colors duration-130 hover:bg-hover hover:text-ink"
-        @click="toggleSelectAll"
-      >
-        <span
-          class="conv-check"
-          :class="{ 'is-checked': allVisibleSelected || someVisibleSelected }"
-        >
-          <Icon v-if="allVisibleSelected" icon="lucide:check" :width="11" :height="11" class="conv-check-ic" />
-          <Icon v-else-if="someVisibleSelected" icon="lucide:minus" :width="11" :height="11" class="conv-check-ic" />
-        </span>
-        <span>{{ allVisibleSelected ? '取消全选' : '全选' }}</span>
-      </button>
-      <span class="text-[11px] text-ink-3 font-mono">{{ selectedCount }} / {{ filtered.length }}</span>
-      <div class="ml-auto inline-flex items-center gap-[2px]">
-        <Tooltip :title="showArchived ? `取消归档 (${selectedCount})` : `归档 (${selectedCount})`" :mouse-enter-delay="0.3">
-          <button
-            type="button"
-            class="inline-grid place-items-center w-[26px] h-[26px] border-0 rounded-[7px] bg-transparent text-ink-2 text-[13.5px] cursor-pointer transition-colors duration-140 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-35 disabled:cursor-not-allowed"
-            :disabled="selectedCount === 0 || batchBusy"
-            :aria-label="showArchived ? '取消归档' : '归档'"
-            @click="batchArchiveOpen = true"
-          >
-            <Icon v-if="showArchived" icon="lucide:archive-arrow-up" :width="14" :height="14" />
-            <Icon v-else icon="lucide:archive-arrow-down" :width="14" :height="14" />
-          </button>
-        </Tooltip>
-        <Tooltip :title="`删除 (${selectedCount})`" :mouse-enter-delay="0.3">
-          <button
-            type="button"
-            class="inline-grid place-items-center w-[26px] h-[26px] border-0 rounded-[7px] bg-transparent text-err text-[13.5px] cursor-pointer transition-colors duration-140 hover:not-disabled:bg-err-soft disabled:opacity-35 disabled:cursor-not-allowed"
-            :disabled="selectedCount === 0 || batchBusy"
-            aria-label="删除"
-            @click="batchDeleteOpen = true"
-          >
-            <DeleteOutlined />
-          </button>
-        </Tooltip>
-      </div>
-    </div>
-
-    <div
-      class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
-      @click.capture="onListClickCapture"
-      @contextmenu="onListContextMenu"
-      @scroll="closeConvCtx"
-    >
-      <Conversations
-        v-if="items.length"
-        :items="items"
-        :active-key="selecting ? undefined : (store.activeId ?? undefined)"
-        :label-render="labelRender"
-        :menu="selecting ? undefined : menuFor"
-        :groupable="{ label: (g: string) => g, collapsible: false }"
-        class="xc-convs"
-        :class="{ 'is-selecting': selecting }"
-        @active-change="(key: string) => { if (!selecting) void select(key); }"
-      />
-      <div v-else class="flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center">
-        <InboxOutlined v-if="showArchived" class="text-[18px] text-ink-3 opacity-50" />
-        <MessageOutlined v-else class="text-[18px] text-ink-3 opacity-50" />
-        <div class="text-[12.5px] text-ink-3">
-          {{ store.search ? "没有匹配的对话" : showArchived ? "还没有归档的对话" : "还没有对话记录" }}
-        </div>
+    <!-- ==================== MODE 1: CHAT ==================== -->
+    <template v-if="store.navMode === 'chat'">
+      <div class="px-[10px] pt-[2px] pb-2 flex flex-col gap-[6px]">
         <button
-          v-if="store.search"
-          class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[3px] cursor-pointer hover:text-ink hover:border-line-strong"
-          @click="store.search = ''"
+          class="group/new w-full h-[34px] flex items-center gap-2 px-[10px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_4.5%,transparent)] text-ink text-[13px] fw-530 whitespace-nowrap cursor-pointer transition-all duration-140 ease-xc hover:bg-surface hover:border-line active:scale-[0.99]"
+          @click="newConversation()"
         >
-          清空搜索
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" class="w-[14px] h-[14px] text-ink-2 flex-none">
+            <path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" />
+            <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" />
+          </svg>
+          <span>新对话</span>
+          <span class="kbd ml-auto !bg-transparent !border-transparent opacity-65 group-hover/new:!bg-hover group-hover/new:!border-line group-hover/new:opacity-100">{{ isMac ? "⌘" : "Ctrl" }} N</span>
+        </button>
+
+        <label
+          class="group/search h-8 flex items-center gap-[7px] px-[9px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_3.8%,transparent)] cursor-text transition-all duration-160 ease-xc hover:bg-surface-2 hover:border-line focus-within:bg-surface focus-within:border-line-strong focus-within:shadow-card"
+          for="conv-search"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" class="w-[13.5px] h-[13.5px] text-ink-3 flex-none transition-colors duration-140 group-focus-within/search:text-ink-2">
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <input
+            id="conv-search"
+            v-model="store.search"
+            type="text"
+            class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12.5px] leading-[18px] p-0 placeholder:text-ink-3 focus-visible:shadow-none"
+            placeholder="搜索对话…"
+            @keydown.esc="store.search = ''"
+          />
+          <button
+            v-if="store.search"
+            type="button"
+            class="inline-grid place-items-center w-4 h-4 border-0 rounded-full bg-hover text-ink-3 cursor-pointer flex-none p-0 transition-colors duration-120 hover:bg-active hover:text-ink"
+            aria-label="清空搜索"
+            @click.prevent="store.search = ''"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-[10px] h-[10px]">
+              <line x1="18" y1="6" x2="6" y2="18" />
+              <line x1="6" y1="6" x2="18" y2="18" />
+            </svg>
+          </button>
+          <span v-else class="kbd !bg-transparent !border-transparent opacity-55 flex-none">{{ isMac ? "⌘" : "Ctrl" }} K</span>
+        </label>
+      </div>
+
+      <div v-if="showArchived" class="flex-none flex items-center justify-between px-[10px] pt-1 pb-[6px]">
+        <button
+          class="inline-flex items-center gap-[6px] border-0 bg-transparent text-ink-2 text-[12px] fw-520 px-[6px] py-[3px] rounded-[7px] cursor-pointer transition-colors duration-130 hover:bg-hover hover:text-ink"
+          @click="showArchived = false"
+        >
+          <ArrowLeftOutlined />
+          <span>返回对话</span>
+        </button>
+        <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedCount }}</span>
+      </div>
+
+      <div v-if="selecting" class="flex-none flex items-center gap-[5px] pl-[18px] pr-[10px] pt-[2px] pb-[6px]">
+        <button
+          type="button"
+          class="inline-flex items-center gap-[7px] border-0 bg-transparent py-[3px] px-[4px] -ml-[4px] rounded-[7px] text-[12px] text-ink-2 cursor-pointer transition-colors duration-130 hover:bg-hover hover:text-ink"
+          @click="toggleSelectAll"
+        >
+          <span
+            class="conv-check"
+            :class="{ 'is-checked': allVisibleSelected || someVisibleSelected }"
+          >
+            <Icon v-if="allVisibleSelected" icon="lucide:check" :width="11" :height="11" class="conv-check-ic" />
+            <Icon v-else-if="someVisibleSelected" icon="lucide:minus" :width="11" :height="11" class="conv-check-ic" />
+          </span>
+          <span>{{ allVisibleSelected ? '取消全选' : '全选' }}</span>
+        </button>
+        <span class="text-[11px] text-ink-3 font-mono">{{ selectedCount }}/{{ visibleMetas.length }}</span>
+        <div class="ml-auto inline-flex items-center gap-[2px]">
+          <Tooltip :title="showArchived ? `取消归档 (${selectedCount})` : `归档 (${selectedCount})`" :mouse-enter-delay="0.3">
+            <button
+              type="button"
+              class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-2 text-[13px] cursor-pointer transition-colors duration-140 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-35 disabled:cursor-not-allowed"
+              :disabled="selectedCount === 0 || batchBusy"
+              :aria-label="showArchived ? '取消归档' : '归档'"
+              @click="batchArchiveOpen = true"
+            >
+              <Icon v-if="showArchived" icon="lucide:archive-arrow-up" :width="13.5" :height="13.5" />
+              <Icon v-else icon="lucide:archive-arrow-down" :width="13.5" :height="13.5" />
+            </button>
+          </Tooltip>
+          <Tooltip :title="`删除 (${selectedCount})`" :mouse-enter-delay="0.3">
+            <button
+              type="button"
+              class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-err text-[13px] cursor-pointer transition-colors duration-140 hover:not-disabled:bg-err-soft disabled:opacity-35 disabled:cursor-not-allowed"
+              :disabled="selectedCount === 0 || batchBusy"
+              aria-label="删除"
+              @click="batchDeleteOpen = true"
+            >
+              <DeleteOutlined />
+            </button>
+          </Tooltip>
+          <button
+            type="button"
+            class="h-[24px] px-2 border-0 rounded-[6px] bg-hover text-ink-2 text-[11px] cursor-pointer transition-colors hover:bg-active hover:text-ink"
+            @click="exitSelectMode"
+          >
+            完成
+          </button>
+        </div>
+      </div>
+
+      <div
+        class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
+        @click.capture="onListClickCapture"
+        @contextmenu="onListContextMenu"
+        @scroll="closeConvCtx"
+      >
+        <Conversations
+          v-if="items.length"
+          :items="items"
+          :active-key="selecting ? undefined : (store.activeId ?? undefined)"
+          :label-render="labelRender"
+          :menu="selecting ? undefined : menuFor"
+          :groupable="groupableConfig"
+          class="xc-convs"
+          :class="{ 'is-selecting': selecting, 'is-project-mode': isProjectMode }"
+          @active-change="(key: string) => { if (!selecting) void select(key); }"
+        />
+        <div
+          v-else
+          class="flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center"
+        >
+          <InboxOutlined v-if="showArchived" class="text-[18px] text-ink-3 opacity-50" />
+          <MessageOutlined v-else class="text-[18px] text-ink-3 opacity-50" />
+          <div class="text-[12.5px] text-ink-3">
+            {{ store.search ? "没有匹配的对话" : showArchived ? "还没有归档的对话" : "还没有对话记录" }}
+          </div>
+          <button
+            v-if="store.search"
+            class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[3px] cursor-pointer hover:text-ink hover:border-line-strong"
+            @click="store.search = ''"
+          >
+            清空搜索
+          </button>
+        </div>
+      </div>
+
+      <div v-if="!showArchived && archivedCount > 0" class="flex-none px-[10px] pt-1 pb-[6px]">
+        <button
+          class="w-full h-[30px] flex items-center gap-[7px] px-[9px] border border-solid border-transparent rounded-[8px] bg-transparent text-ink-3 text-[12px] cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line hover:text-ink"
+          @click="showArchived = true"
+        >
+          <InboxOutlined class="text-[13px]" />
+          <span>已归档</span>
+          <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedCount }}</span>
         </button>
       </div>
-    </div>
+    </template>
 
-    <div v-if="!showArchived && archivedCount > 0" class="flex-none px-[10px] pt-1 pb-[6px]">
-      <button
-        class="w-full h-[30px] flex items-center gap-[7px] px-[9px] border border-solid border-transparent rounded-[8px] bg-transparent text-ink-3 text-[12px] cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line hover:text-ink"
-        @click="showArchived = true"
+    <!-- ==================== MODE 2: AI BOT PANEL ==================== -->
+    <template v-else-if="store.navMode === 'bot'">
+      <div class="px-[10px] pt-[2px] pb-2 flex flex-col gap-[6px]">
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            class="flex-1 h-[34px] flex items-center gap-2 px-[10px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_4.5%,transparent)] text-ink text-[13px] fw-530 whitespace-nowrap cursor-pointer transition-all duration-140 ease-xc hover:bg-surface hover:border-line active:scale-[0.99]"
+            @click="openBots('create')"
+          >
+            <Icon icon="lucide:bot" :width="14.5" :height="14.5" class="text-ink-2 flex-none" />
+            <span>新建 Bot</span>
+            <Icon icon="lucide:plus" :width="13" :height="13" class="ml-auto text-ink-3" />
+          </button>
+          <Tooltip v-if="bots.length > 0" title="管理全部 Bots" :mouse-enter-delay="0.3">
+            <button
+              type="button"
+              class="inline-grid place-items-center w-[34px] h-[34px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_4.5%,transparent)] text-ink-2 cursor-pointer flex-none transition-all duration-140 hover:bg-surface hover:border-line hover:text-ink p-0"
+              aria-label="管理全部 Bots"
+              @click="openBots('list')"
+            >
+              <Icon icon="lucide:sliders-horizontal" :width="14" :height="14" />
+            </button>
+          </Tooltip>
+        </div>
+
+        <label
+          class="group/search h-8 flex items-center gap-[7px] px-[9px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_3.8%,transparent)] cursor-text transition-all duration-160 ease-xc hover:bg-surface-2 hover:border-line focus-within:bg-surface focus-within:border-line-strong focus-within:shadow-card"
+          for="bot-search"
+        >
+          <Icon icon="lucide:search" :width="13.5" :height="13.5" class="text-ink-3 flex-none" />
+          <input
+            id="bot-search"
+            v-model="botSearch"
+            type="text"
+            class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12.5px] leading-[18px] p-0 placeholder:text-ink-3 focus-visible:shadow-none"
+            placeholder="搜索 Bot 或会话…"
+            @keydown.esc="botSearch = ''"
+          />
+          <button
+            v-if="botSearch"
+            type="button"
+            class="inline-grid place-items-center w-4 h-4 border-0 rounded-full bg-hover text-ink-3 cursor-pointer flex-none p-0 hover:bg-active hover:text-ink"
+            aria-label="清空搜索"
+            @click.prevent="botSearch = ''"
+          >
+            <Icon icon="lucide:x" :width="10" :height="10" />
+          </button>
+        </label>
+      </div>
+
+      <div v-if="selecting" class="flex-none flex items-center gap-[5px] pl-[18px] pr-[10px] pt-[2px] pb-[6px]">
+        <button
+          type="button"
+          class="inline-flex items-center gap-[7px] border-0 bg-transparent py-[3px] px-[4px] -ml-[4px] rounded-[7px] text-[12px] text-ink-2 cursor-pointer transition-colors hover:bg-hover hover:text-ink"
+          @click="toggleSelectAll"
+        >
+          <span class="conv-check" :class="{ 'is-checked': allVisibleSelected || someVisibleSelected }">
+            <Icon v-if="allVisibleSelected" icon="lucide:check" :width="11" :height="11" class="conv-check-ic" />
+            <Icon v-else-if="someVisibleSelected" icon="lucide:minus" :width="11" :height="11" class="conv-check-ic" />
+          </span>
+          <span>{{ allVisibleSelected ? '取消全选' : '全选' }}</span>
+        </button>
+        <span class="text-[11px] text-ink-3 font-mono">{{ selectedCount }}/{{ visibleMetas.length }}</span>
+        <div class="ml-auto inline-flex items-center gap-[2px]">
+          <Tooltip :title="`删除 (${selectedCount})`" :mouse-enter-delay="0.3">
+            <button
+              type="button"
+              class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-err text-[13px] cursor-pointer hover:not-disabled:bg-err-soft disabled:opacity-35"
+              :disabled="selectedCount === 0 || batchBusy"
+              @click="batchDeleteOpen = true"
+            >
+              <DeleteOutlined />
+            </button>
+          </Tooltip>
+          <button
+            type="button"
+            class="h-[24px] px-2 border-0 rounded-[6px] bg-hover text-ink-2 text-[11px] cursor-pointer hover:bg-active hover:text-ink"
+            @click="exitSelectMode"
+          >
+            完成
+          </button>
+        </div>
+      </div>
+
+      <div
+        class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
+        @click.capture="onListClickCapture"
+        @contextmenu="onListContextMenu"
+        @scroll="closeConvCtx"
       >
-        <InboxOutlined class="text-[13px]" />
-        <span>已归档</span>
-        <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedCount }}</span>
-      </button>
-    </div>
+        <div v-if="filteredBots.length > 0" class="flex flex-col gap-1">
+          <div v-for="b in filteredBots" :key="b.id">
+            <div
+              role="button"
+              tabindex="0"
+              class="group/bothead min-h-[36px] px-[7px] py-[5px] rounded-[9px] flex items-center gap-[6px] text-[12.5px] fw-550 text-ink-2 cursor-pointer select-none transition-colors duration-140 hover:bg-hover hover:text-ink"
+              :aria-expanded="isBotExpanded(b.id)"
+              @click="toggleBotRow(b.id)"
+              @keydown.enter.prevent="toggleBotRow(b.id)"
+            >
+              <span class="w-[14px] h-[14px] inline-grid place-items-center text-ink-3 flex-none">
+                <Icon
+                  icon="lucide:chevron-down"
+                  :width="11"
+                  :height="11"
+                  class="xc-chevron"
+                  :class="{ 'is-open': isBotExpanded(b.id) }"
+                />
+              </span>
+              <div class="relative flex-none">
+                <span class="w-[24px] h-[24px] rounded-[7px] bg-surface border border-solid border-line grid place-items-center">
+                  <BotAvatar :avatar="b.avatar" :name="b.name" :size="20" :state="botAvatarState(b.id)" :halo="false" />
+                </span>
+                <span
+                  v-if="botLiveBadge(b.id)"
+                  class="absolute -right-[2px] -bottom-[2px] w-[7px] h-[7px] rounded-full border border-solid border-[var(--bg)]"
+                  :class="botLiveBadge(b.id) === 'need' ? 'bg-warn' : 'bg-ok'"
+                />
+              </div>
+              <div class="flex-1 min-w-0">
+                <div class="truncate leading-tight" :class="isBotExpanded(b.id) ? 'text-ink' : ''">{{ b.name }}</div>
+                <div v-if="b.description" class="text-[10.5px] fw-400 text-ink-3 truncate mt-[1px]">
+                  {{ b.description }}
+                </div>
+              </div>
+              <div class="relative flex-none h-[22px] min-w-[22px] inline-flex items-center justify-end">
+                <span
+                  v-if="botMetasOf(b.id).length > 0"
+                  class="w-[22px] text-center text-[10.5px] font-mono text-ink-3 opacity-75 group-hover/bothead:opacity-0 group-focus-within/bothead:opacity-0 transition-opacity duration-140"
+                >
+                  {{ botMetasOf(b.id).length }}
+                </span>
+                <div class="absolute right-0 inset-y-0 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/bothead:opacity-100 group-hover/bothead:pointer-events-auto group-focus-within/bothead:opacity-100 group-focus-within/bothead:pointer-events-auto transition-opacity duration-140">
+                  <Tooltip :title="`与「${b.name}」新对话`" :mouse-enter-delay="0.3">
+                    <button
+                      type="button"
+                      class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-2 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
+                      :aria-label="`与 ${b.name} 新对话`"
+                      @click.stop="startBotConversation(b.id)"
+                    >
+                      <Icon icon="lucide:plus" :width="12.5" :height="12.5" />
+                    </button>
+                  </Tooltip>
+                  <Tooltip :title="`配置「${b.name}」`" :mouse-enter-delay="0.3">
+                    <button
+                      type="button"
+                      class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
+                      :aria-label="`配置 ${b.name}`"
+                      @click.stop="openBots('list', b.id)"
+                    >
+                      <Icon icon="lucide:sliders-horizontal" :width="12" :height="12" />
+                    </button>
+                  </Tooltip>
+                </div>
+              </div>
+            </div>
+
+            <div class="xc-collapse" :class="{ 'is-open': isBotExpanded(b.id) }">
+              <div class="xc-collapse-inner pt-[4px] pb-[4px]">
+                <Conversations
+                  v-if="botItemsOf(b.id).length"
+                  :items="botItemsOf(b.id)"
+                  :active-key="selecting ? undefined : (store.activeId ?? undefined)"
+                  :label-render="botLabelRender"
+                  :menu="selecting ? undefined : menuFor"
+                  class="xc-convs xc-bot-convs"
+                  :class="{ 'is-selecting': selecting }"
+                  @active-change="(key: string) => { if (!selecting) void select(key); }"
+                />
+                <button
+                  v-else
+                  type="button"
+                  class="w-full border-0 bg-transparent pl-[28px] pr-[10px] py-[7px] rounded-[9px] flex items-center gap-2 text-[12px] text-ink-3 text-left cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink"
+                  @click="startBotConversation(b.id)"
+                >
+                  <Icon icon="lucide:message-square-plus" :width="13" :height="13" class="flex-none opacity-75" />
+                  <span class="truncate">开始新对话…</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="flex flex-col items-center justify-center gap-2 py-12 px-[14px] text-center">
+          <Icon icon="lucide:bot" :width="22" :height="22" class="text-ink-3 opacity-50" />
+          <div class="text-[12.5px] text-ink-3">
+            {{ botSearch ? "没有匹配的 Bot" : "还没有创建任何 Bot" }}
+          </div>
+          <button
+            v-if="botSearch"
+            class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[3px] cursor-pointer hover:text-ink"
+            @click="botSearch = ''"
+          >
+            清空搜索
+          </button>
+          <button
+            v-else
+            class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[4px] cursor-pointer hover:text-ink hover:border-line-strong"
+            @click="openBots('create')"
+          >
+            + 创建第一个 Bot
+          </button>
+        </div>
+      </div>
+    </template>
+
+    <!-- ==================== MODE 3: SPACE (协作空间) PANEL ==================== -->
+    <template v-else>
+      <div class="px-[10px] pt-[2px] pb-2 flex flex-col gap-[6px]">
+        <button
+          type="button"
+          class="w-full h-[34px] flex items-center gap-2 px-[10px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_4.5%,transparent)] text-ink text-[13px] fw-530 whitespace-nowrap cursor-pointer transition-all duration-140 ease-xc hover:bg-surface hover:border-line active:scale-[0.99]"
+          @click="openSpaceDialog(null)"
+        >
+          <Icon icon="lucide:orbit" :width="14.5" :height="14.5" class="text-ink-2 flex-none" />
+          <span>新建协作空间</span>
+          <Icon icon="lucide:plus" :width="13" :height="13" class="ml-auto text-ink-3" />
+        </button>
+
+        <label
+          class="group/search h-8 flex items-center gap-[7px] px-[9px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_3.8%,transparent)] cursor-text transition-all duration-160 ease-xc hover:bg-surface-2 hover:border-line focus-within:bg-surface focus-within:border-line-strong focus-within:shadow-card"
+          for="space-search"
+        >
+          <Icon icon="lucide:search" :width="13.5" :height="13.5" class="text-ink-3 flex-none" />
+          <input
+            id="space-search"
+            v-model="spaceSearch"
+            type="text"
+            class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12.5px] leading-[18px] p-0 placeholder:text-ink-3 focus-visible:shadow-none"
+            placeholder="搜索协作空间…"
+            @keydown.esc="spaceSearch = ''"
+          />
+          <button
+            v-if="spaceSearch"
+            type="button"
+            class="inline-grid place-items-center w-4 h-4 border-0 rounded-full bg-hover text-ink-3 cursor-pointer flex-none p-0 hover:bg-active hover:text-ink"
+            aria-label="清空搜索"
+            @click.prevent="spaceSearch = ''"
+          >
+            <Icon icon="lucide:x" :width="10" :height="10" />
+          </button>
+        </label>
+      </div>
+
+      <div v-if="showArchivedSpaces" class="flex-none flex items-center justify-between px-[10px] pt-1 pb-[6px]">
+        <button
+          class="inline-flex items-center gap-[6px] border-0 bg-transparent text-ink-2 text-[12px] fw-520 px-[6px] py-[3px] rounded-[7px] cursor-pointer transition-colors hover:bg-hover hover:text-ink"
+          @click="showArchivedSpaces = false"
+        >
+          <ArrowLeftOutlined />
+          <span>返回协作空间</span>
+        </button>
+        <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedSpacesCount }}</span>
+      </div>
+
+      <div class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]">
+        <div v-if="filteredSpaces.length > 0" class="flex flex-col gap-1.5">
+          <div v-for="sp in filteredSpaces" :key="sp.id" class="flex flex-col gap-[2px]">
+            <!-- Space Group Header: Stacked Bot Avatars + Name (full row toggles collapse) -->
+            <div
+              role="button"
+              tabindex="0"
+              class="group/sp relative min-h-[34px] px-2 py-1.5 rounded-[9px] flex items-center gap-1.5 cursor-pointer select-none transition-colors duration-140"
+              :class="
+                store.activeSpaceId === sp.id
+                  ? 'bg-hover/90 text-ink'
+                  : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink'
+              "
+              :aria-expanded="isSpaceExpanded(sp.id)"
+              @click="toggleSpaceRow(sp.id)"
+              @keydown.enter.prevent="toggleSpaceRow(sp.id)"
+            >
+              <span class="w-[14px] h-[14px] inline-grid place-items-center text-ink-3 flex-none">
+                <Icon
+                  icon="lucide:chevron-down"
+                  :width="11"
+                  :height="11"
+                  class="xc-chevron"
+                  :class="{ 'is-open': isSpaceExpanded(sp.id) }"
+                />
+              </span>
+
+              <div class="flex items-center -space-x-[5px] flex-none">
+                <BotAvatar
+                  v-if="sp.leaderMode === 'agent' || (!sp.leaderMode && Boolean(sp.leaderAgentId))"
+                  :avatar="sp.leaderAvatar"
+                  :name="sp.leaderName || 'Leader'"
+                  :size="18"
+                  class="rounded-full border border-solid border-[var(--bg)]"
+                />
+                <BotAvatar
+                  v-for="bid in sp.memberBotIds.slice(0, 3)"
+                  :key="bid"
+                  :avatar="botById(bid)?.avatar"
+                  :name="botById(bid)?.name || bid"
+                  :size="18"
+                  class="rounded-full border border-solid border-[var(--bg)]"
+                />
+                <span
+                  v-if="sp.memberBotIds.length > 3"
+                  class="w-[18px] h-[18px] rounded-full border border-solid border-[var(--bg)] bg-active text-ink-2 text-[9px] font-mono inline-grid place-items-center"
+                >
+                  +{{ sp.memberBotIds.length - 3 }}
+                </span>
+              </div>
+
+              <span class="flex-1 min-w-0 truncate text-[12.5px] fw-600" :class="store.activeSpaceId === sp.id ? 'text-ink' : ''">
+                {{ sp.name }}
+              </span>
+
+              <PushpinFilled v-if="sp.pinned" class="text-[10px] text-ink-3 flex-none" />
+
+              <!-- Compact Status Indicator (hides on hover to make room for actions) -->
+              <span
+                v-if="(sp.pending ?? 0) > 0"
+                class="w-[7px] h-[7px] rounded-full bg-warn animate-xc-pulse flex-none group-hover/sp:hidden"
+                title="有成员等待确认"
+              />
+              <span
+                v-else-if="sp.status === 'running'"
+                class="w-[7px] h-[7px] rounded-full bg-ok animate-xc-pulse flex-none group-hover/sp:hidden"
+                title="协作进行中"
+              />
+              <span
+                v-else-if="spaceOutcomeOf(sp) === 'unseen'"
+                class="w-[7px] h-[7px] rounded-full bg-ok flex-none group-hover/sp:hidden"
+                title="有新回复"
+              />
+
+              <div class="hidden group-hover/sp:flex items-center gap-[1px] flex-none">
+                <Tooltip title="新建会话" :mouse-enter-delay="0.3">
+                  <button
+                    type="button"
+                    class="w-5 h-5 rounded-[5px] border-0 p-0 bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer hover:bg-active hover:text-ink"
+                    aria-label="新建会话"
+                    @click.stop="onNewSpaceSession(sp)"
+                  >
+                    <Icon icon="lucide:plus" :width="13" :height="13" />
+                  </button>
+                </Tooltip>
+                <Dropdown :menu="spaceMenuFor(sp)" :trigger="['click']" placement="bottomRight">
+                  <button
+                    type="button"
+                    class="w-5 h-5 rounded-[5px] border-0 p-0 bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer hover:bg-active hover:text-ink"
+                    aria-label="空间操作"
+                    @click.stop
+                  >
+                    <Icon icon="lucide:ellipsis" :width="13" :height="13" />
+                  </button>
+                </Dropdown>
+              </div>
+            </div>
+
+            <!-- Space Sessions List -->
+            <div class="xc-collapse" :class="{ 'is-open': isSpaceExpanded(sp.id) }">
+              <div class="xc-collapse-inner pl-2.5 pt-[2px] pb-[2px] flex flex-col gap-[1px]">
+                <div
+                  v-for="s in activeSpaceSessions(sp)"
+                  :key="s.id"
+                  role="button"
+                  tabindex="0"
+                  class="group/ss relative w-full border-0 pl-2.5 pr-2 py-[6px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-all duration-130"
+                  :class="
+                    store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
+                      ? 'bg-surface text-ink shadow-card border border-solid border-line'
+                      : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink border border-solid border-transparent'
+                  "
+                  @click.stop="selectSpaceSession(sp.id, s.id)"
+                >
+                  <div class="relative flex items-center gap-1.5 min-w-0">
+                    <Icon
+                      icon="lucide:hash"
+                      :width="12"
+                      :height="12"
+                      class="flex-none"
+                      :class="store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id ? 'text-ink-2' : 'text-ink-3/75'"
+                    />
+                    <span
+                      class="flex-1 min-w-0 truncate text-[12.5px]"
+                      :class="store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id ? 'text-ink fw-580' : 'text-ink-2'"
+                    >
+                      {{ s.name }}
+                    </span>
+                    <span
+                      class="font-mono text-[10px] text-ink-3 flex-none transition-opacity duration-120"
+                      :class="{ 'group-hover/ss:opacity-0': (sp.sessions?.length ?? 0) > 1 }"
+                    >
+                      {{ ago(s.updatedAt) }}
+                    </span>
+                    <div
+                      v-if="(sp.sessions?.length ?? 0) > 1"
+                      class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/ss:opacity-100 group-hover/ss:pointer-events-auto transition-opacity"
+                    >
+                      <Tooltip v-if="activeSpaceSessions(sp).length > 1" title="归档会话" :mouse-enter-delay="0.3">
+                        <button
+                          type="button"
+                          class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
+                          aria-label="归档会话"
+                          @click.stop="spaceSessionToArchive = { spaceId: sp.id, sessionId: s.id, name: s.name }"
+                        >
+                          <Icon icon="lucide:archive" :width="11.5" :height="11.5" />
+                        </button>
+                      </Tooltip>
+                      <Tooltip title="删除会话" :mouse-enter-delay="0.3">
+                        <button
+                          type="button"
+                          class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-err-soft hover:text-err"
+                          aria-label="删除会话"
+                          @click.stop="spaceSessionToDelete = { spaceId: sp.id, sessionId: s.id, name: s.name }"
+                        >
+                          <Icon icon="lucide:trash-2" :width="11.5" :height="11.5" />
+                        </button>
+                      </Tooltip>
+                    </div>
+                  </div>
+                  <span v-if="s.preview" class="pl-[18px] text-[10.5px] text-ink-3 truncate">{{ s.preview }}</span>
+                </div>
+
+                <!-- Collapsible Archived Sessions for this Space -->
+                <div v-if="archivedSpaceSessions(sp).length > 0" class="mt-0.5">
+                  <button
+                    type="button"
+                    class="w-full border-0 bg-transparent pl-2 pr-2 py-[4px] rounded-[7px] flex items-center gap-1.5 text-[11px] text-ink-3 cursor-pointer transition-colors hover:bg-hover hover:text-ink-2"
+                    @click.stop="toggleArchivedSpaceSessions(sp.id)"
+                  >
+                    <Icon
+                      icon="lucide:chevron-down"
+                      :width="10.5"
+                      :height="10.5"
+                      class="xc-chevron flex-none"
+                      :class="{ 'is-open': expandedArchivedSessionSpaces.has(sp.id) }"
+                    />
+                    <Icon icon="lucide:archive" :width="11" :height="11" class="flex-none opacity-75" />
+                    <span>已归档</span>
+                    <span class="ml-auto font-mono text-[10px] opacity-75">{{ archivedSpaceSessions(sp).length }}</span>
+                  </button>
+
+                  <div v-if="expandedArchivedSessionSpaces.has(sp.id)" class="flex flex-col gap-[1px] mt-[1px]">
+                    <div
+                      v-for="s in archivedSpaceSessions(sp)"
+                      :key="s.id"
+                      role="button"
+                      tabindex="0"
+                      class="group/ss relative w-full border-0 pl-3 pr-2 py-[5px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-all duration-130 opacity-75 hover:opacity-100"
+                      :class="
+                        store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
+                          ? 'bg-surface text-ink shadow-card border border-solid border-line opacity-100'
+                          : 'bg-transparent text-ink-3 hover:bg-hover hover:text-ink border border-solid border-transparent'
+                      "
+                      @click.stop="selectSpaceSession(sp.id, s.id)"
+                    >
+                      <div class="relative flex items-center gap-1.5 min-w-0">
+                        <Icon icon="lucide:archive" :width="11" :height="11" class="flex-none text-ink-3/70" />
+                        <span class="flex-1 min-w-0 truncate text-[12px]">{{ s.name }}</span>
+                        <span class="font-mono text-[10px] text-ink-3 flex-none transition-opacity duration-120 group-hover/ss:opacity-0">
+                          {{ ago(s.updatedAt) }}
+                        </span>
+                        <div class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/ss:opacity-100 group-hover/ss:pointer-events-auto transition-opacity">
+                          <Tooltip title="恢复会话" :mouse-enter-delay="0.3">
+                            <button
+                              type="button"
+                              class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
+                              aria-label="恢复会话"
+                              @click.stop="onToggleArchiveSpaceSession(sp.id, s.id, false)"
+                            >
+                              <Icon icon="lucide:archive-restore" :width="11.5" :height="11.5" />
+                            </button>
+                          </Tooltip>
+                          <Tooltip title="删除会话" :mouse-enter-delay="0.3">
+                            <button
+                              type="button"
+                              class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-err-soft hover:text-err"
+                              aria-label="删除会话"
+                              @click.stop="spaceSessionToDelete = { spaceId: sp.id, sessionId: s.id, name: s.name }"
+                            >
+                              <Icon icon="lucide:trash-2" :width="11.5" :height="11.5" />
+                            </button>
+                          </Tooltip>
+                        </div>
+                      </div>
+                      <span v-if="s.preview" class="pl-[17px] text-[10px] text-ink-3 truncate">{{ s.preview }}</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-else class="flex flex-col items-center justify-center gap-2 py-12 px-[14px] text-center">
+          <Icon icon="lucide:orbit" :width="22" :height="22" class="text-ink-3 opacity-50" />
+          <div class="text-[12.5px] text-ink-3">
+            {{ spaceSearch ? "没有匹配的协作空间" : showArchivedSpaces ? "还没有归档的协作空间" : "还没有协作空间" }}
+          </div>
+          <button
+            v-if="spaceSearch"
+            class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[3px] cursor-pointer hover:text-ink"
+            @click="spaceSearch = ''"
+          >
+            清空搜索
+          </button>
+          <button
+            v-else-if="!showArchivedSpaces"
+            class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[4px] cursor-pointer hover:text-ink hover:border-line-strong"
+            @click="openSpaceDialog(null)"
+          >
+            + 创建协作空间
+          </button>
+        </div>
+      </div>
+
+      <div v-if="!showArchivedSpaces && archivedSpacesCount > 0" class="flex-none px-[10px] pt-1 pb-[6px]">
+        <button
+          class="w-full h-[30px] flex items-center gap-[7px] px-[9px] border border-solid border-transparent rounded-[8px] bg-transparent text-ink-3 text-[12px] cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line hover:text-ink"
+          @click="showArchivedSpaces = true"
+        >
+          <InboxOutlined class="text-[13px]" />
+          <span>已归档</span>
+          <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedSpacesCount }}</span>
+        </button>
+      </div>
+    </template>
 
     <div class="flex-none px-[10px] pt-2 pb-[10px] border-0 border-t border-solid border-line flex flex-col gap-[5px]">
       <button
@@ -800,7 +2048,7 @@ const needsNode = computed(() => Boolean(store.boot?.nodeError));
       <div class="flex items-center gap-[5px]">
         <Dropdown :menu="avatarMenu" :trigger="['click']" placement="topLeft" root-class="xc-avatar-dropdown">
           <button
-            class="group/avatar relative w-7 h-7 p-0 rounded-full border border-solid border-line-strong bg-surface text-ink-2 grid place-items-center overflow-hidden cursor-pointer flex-none shadow-card transition-colors duration-140 ease-oc hover:border-ink-solid"
+            class="group/avatar relative w-7 h-7 p-0 rounded-full border border-solid border-line-strong bg-surface text-ink-2 grid place-items-center overflow-hidden cursor-pointer flex-none shadow-card transition-colors duration-140 ease-xc hover:border-ink-solid"
             aria-label="用户头像"
           >
             <img v-if="store.userAvatar" :src="store.userAvatar" alt="用户头像" class="w-full h-full object-cover block" />
@@ -836,7 +2084,7 @@ const needsNode = computed(() => Boolean(store.boot?.nodeError));
 
         <Tooltip :title="`设置 (${isMac ? '⌘' : 'Ctrl'} ,)`" :mouse-enter-delay="0.35">
           <button
-            class="inline-grid place-items-center w-7 h-7 rounded-[8px] border border-solid border-transparent bg-transparent text-ink-3 cursor-pointer transition-all duration-140 ease-oc hover:bg-hover hover:border-line hover:text-ink active:scale-[0.94]"
+            class="inline-grid place-items-center w-7 h-7 rounded-[8px] border border-solid border-transparent bg-transparent text-ink-3 cursor-pointer transition-all duration-140 ease-xc hover:bg-hover hover:border-line hover:text-ink active:scale-[0.94] p-0"
             aria-label="设置"
             @click="store.settingsOpen = true"
           >
@@ -858,7 +2106,7 @@ const needsNode = computed(() => Boolean(store.boot?.nodeError));
 
         <Tooltip :title="isDark ? '切换到浅色模式' : '切换到深色模式'" :mouse-enter-delay="0.35">
           <button
-            class="inline-grid place-items-center w-7 h-7 rounded-[8px] border border-solid border-transparent bg-transparent text-ink-3 cursor-pointer transition-all duration-140 ease-oc hover:bg-hover hover:border-line hover:text-ink active:scale-[0.94]"
+            class="inline-grid place-items-center w-7 h-7 rounded-[8px] border border-solid border-transparent bg-transparent text-ink-3 cursor-pointer transition-all duration-140 ease-xc hover:bg-hover hover:border-line hover:text-ink active:scale-[0.94] p-0"
             aria-label="切换主题"
             @click="toggleTheme"
           >
@@ -950,7 +2198,7 @@ const needsNode = computed(() => Boolean(store.boot?.nodeError));
               <Tooltip title="复制目录路径" :mouse-enter-delay="0.3">
                 <button
                   type="button"
-                  class="inline-grid place-items-center w-5 h-5 border-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer flex-none transition-colors duration-120 hover:bg-hover hover:text-ink"
+                  class="inline-grid place-items-center w-5 h-5 border-0 p-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer flex-none transition-colors duration-120 hover:bg-hover hover:text-ink"
                   aria-label="复制目录路径"
                   @click="copyPath(toDelete.cwd)"
                 >
@@ -1021,10 +2269,57 @@ const needsNode = computed(() => Boolean(store.boot?.nodeError));
       </div>
     </Modal>
 
+    <Modal
+      :open="Boolean(spaceToDelete)"
+      title="删除这个协作空间？"
+      :width="380"
+      centered
+      ok-text="删除"
+      cancel-text="取消"
+      :ok-button-props="{ danger: true }"
+      @ok="confirmDeleteSpaceItem"
+      @cancel="spaceToDelete = null"
+    >
+      <p class="m-0 text-[13px] text-ink-2">
+        将删除「{{ spaceToDelete?.name }}」的聊天记录与空间目录（SOUL.md / MEMORY.md / ROSTER.md），各个 Bot 本身不受影响。
+      </p>
+    </Modal>
+
+    <Modal
+      :open="Boolean(spaceSessionToArchive)"
+      title="归档这个会话？"
+      :width="380"
+      centered
+      ok-text="归档"
+      cancel-text="取消"
+      @ok="confirmArchiveSpaceSession"
+      @cancel="spaceSessionToArchive = null"
+    >
+      <p class="m-0 text-[13px] text-ink-2">
+        归档后「{{ spaceSessionToArchive?.name }}」将从活跃列表隐藏，可随时在「已归档」中查看或恢复。
+      </p>
+    </Modal>
+
+    <Modal
+      :open="Boolean(spaceSessionToDelete)"
+      title="删除这个会话？"
+      :width="380"
+      centered
+      ok-text="删除"
+      cancel-text="取消"
+      :ok-button-props="{ danger: true }"
+      @ok="confirmDeleteSpaceSession"
+      @cancel="spaceSessionToDelete = null"
+    >
+      <p class="m-0 text-[13px] text-ink-2">
+        将删除会话「{{ spaceSessionToDelete?.name }}」及其全部聊天记录，空间成员与共享记忆（MEMORY.md）不受影响。
+      </p>
+    </Modal>
+
     <Teleport to="body">
       <div
         v-if="convCtx.open && convCtx.meta"
-        class="fixed z-[2100] min-w-[146px] p-[5px] rounded-[11px] bg-surface-strong glass border border-solid border-line-strong shadow-pop flex flex-col gap-[2px] select-none"
+        class="fixed z-[2100] min-w-[146px] p-[5px] rounded-[11px] bg-modal border border-solid border-line-strong shadow-pop flex flex-col gap-[2px] select-none"
         :style="{ left: `${convCtx.x}px`, top: `${convCtx.y}px` }"
         @pointerdown.stop
         @contextmenu.prevent

@@ -54,6 +54,21 @@ watch(cwd, (p) => {
   if (p !== store.currentCwd) store.currentCwd = p;
 });
 
+watch(
+  () => store.currentCwd,
+  (p) => {
+    if (p !== cwd.value) {
+      cwd.value = p;
+      gitBaseBranch.value = "";
+      worktreeBaseBranch.value = "";
+      existingWorktrees.value = [];
+      worktreeBranchMode.value = "detach";
+      worktreeBranch.value = "";
+      worktreeExistingPath.value = "";
+    }
+  },
+);
+
 onMounted(() => {
   void refreshAgents();
   const preferred = store.preferredAgentId || store.settings?.defaultAgent || "";
@@ -554,7 +569,7 @@ const noAgent = computed(() => agents.value.length === 0);
                           <Tooltip title="删除此 Worktree" :mouse-enter-delay="0.35">
                             <button
                               type="button"
-                              class="inline-grid place-items-center w-6 h-6 mr-1 border-0 rounded-[5px] bg-transparent text-ink-3 opacity-60 cursor-pointer flex-none transition-all duration-120 hover:opacity-100 hover:bg-err-soft hover:text-err"
+                              class="inline-grid place-items-center w-6 h-6 mr-1 border-0 p-0 rounded-[5px] bg-transparent text-ink-3 opacity-60 cursor-pointer flex-none transition-all duration-120 hover:opacity-100 hover:bg-err-soft hover:text-err"
                               aria-label="删除 Worktree"
                               @click.stop="confirmDeleteExistingWorktree(wt)"
                             >

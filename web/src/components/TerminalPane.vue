@@ -578,7 +578,7 @@ defineExpose({ createTerminal });
         <Tooltip title="清屏" :mouse-enter-delay="0.35">
           <button
             type="button"
-            class="inline-grid place-items-center w-6 h-6 border-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12.5px] transition-colors duration-120 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-40 disabled:cursor-not-allowed"
+            class="inline-grid place-items-center w-6 h-6 border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12.5px] transition-colors duration-120 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-40 disabled:cursor-not-allowed"
             :disabled="!activeId"
             @click="clearActive"
           >
@@ -588,7 +588,7 @@ defineExpose({ createTerminal });
         <Tooltip title="新建终端" :mouse-enter-delay="0.35">
           <button
             type="button"
-            class="inline-grid place-items-center w-6 h-6 border-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12.5px] transition-colors duration-120 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-40 disabled:cursor-not-allowed"
+            class="inline-grid place-items-center w-6 h-6 border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12.5px] transition-colors duration-120 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-40 disabled:cursor-not-allowed"
             :disabled="creating"
             @click="createTerminal"
           >

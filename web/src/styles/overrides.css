@@ -1,12 +1,13 @@
 /* Third-party component overrides (antdv-next, @antdv-next/x, x-pro, xterm) */
 
-/* Acrylic overlays for Antdv Next Popovers, Dropdowns, Selects */
+/* Solid opaque overlays for Antdv Next Popovers, Dropdowns, Selects (never transparent over diffuse gradient) */
 .ant-popover .ant-popover-inner,
+.ant-popover .ant-popover-container,
 .ant-dropdown .ant-dropdown-menu,
 .ant-select-dropdown {
-  background: var(--surface-strong) !important;
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  background: var(--modal-bg) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-pop) !important;
 }
@@ -136,6 +137,51 @@
   background: var(--active) !important;
   border-color: var(--border-strong) !important;
   color: var(--text) !important;
+}
+
+/* Two-column macOS-style Settings modal */
+.xc-settings-modal .ant-modal-container,
+.xc-settings-modal .ant-modal-content {
+  padding: 0 !important;
+}
+.xc-settings-modal .ant-modal-body {
+  padding: 0 !important;
+  margin: 0 !important;
+  overflow: hidden !important;
+}
+
+/* Native <details> progressive disclosure with smooth ::details-content reveal */
+.xc-disclosure > summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+}
+.xc-disclosure > summary::-webkit-details-marker {
+  display: none;
+}
+.xc-disclosure > summary .xc-disclosure-chevron {
+  transition: transform 0.2s var(--ease);
+  transform: rotate(-90deg);
+}
+.xc-disclosure[open] > summary .xc-disclosure-chevron {
+  transform: rotate(0deg);
+}
+.xc-disclosure::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+.xc-disclosure:not([open])::details-content {
+  block-size: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .xc-disclosure::details-content {
+    transition: block-size 0.22s var(--ease), content-visibility 0.22s var(--ease);
+    transition-behavior: allow-discrete;
+  }
 }
 
 .xc-provider-popover .ant-popover-container,
@@ -379,6 +425,158 @@
 }
 .xc-convs .antd-conversations-group:first-child .antd-conversations-group-title {
   padding-top: 4px !important;
+}
+.xc-convs .antd-conversations-group-title-collapsible {
+  height: 28px !important;
+  min-height: 28px !important;
+  padding: 0 6px !important;
+  margin: 6px 0 2px !important;
+  border-radius: 8px;
+  gap: 4px;
+  justify-content: flex-start;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 540;
+  letter-spacing: 0;
+  user-select: none;
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+}
+.xc-convs > li:first-child .antd-conversations-group-title-collapsible {
+  margin-top: 2px !important;
+}
+.xc-convs .antd-conversations-group-title-collapsible:hover {
+  background: var(--hover) !important;
+  color: var(--text);
+}
+.xc-convs .antd-conversations-group-title-collapsible .antd-conversations-group-label {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+}
+.xc-convs .antd-conversations-group-title-collapsible .antd-conversations-group-collapse-trigger {
+  order: -1;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 9px;
+  color: var(--text-3);
+  transition: transform 0.16s var(--ease), color 0.14s var(--ease);
+}
+.xc-convs .antd-conversations-group-title-collapsible:hover .antd-conversations-group-collapse-trigger {
+  color: var(--text-2);
+}
+.xc-convs .antd-conversations-group-collapsible-list {
+  padding-top: 1px !important;
+}
+.xc-convs .antd-conversations-group-collapsible-list .antd-conversations-item,
+.xc-convs.xc-bot-convs .antd-conversations-item {
+  padding: 7px 10px 7px 14px !important;
+}
+.xc-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition: grid-template-rows 0.22s var(--ease), opacity 0.18s var(--ease);
+}
+.xc-collapse.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.xc-collapse > .xc-collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+.xc-chevron {
+  transition: transform 0.18s var(--ease), color 0.14s var(--ease);
+  transform: rotate(-90deg);
+}
+.xc-chevron.is-open {
+  transform: rotate(0deg);
+}
+.xc-bot-stack {
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
+}
+.xc-bot-stack > .xc-bot-stack-item {
+  transition: margin-left 0.24s var(--ease);
+  will-change: margin-left;
+  cursor: pointer;
+}
+.xc-bot-stack > .xc-bot-stack-item:not(:first-child) {
+  margin-left: -8px;
+}
+.xc-bot-stack.is-open > .xc-bot-stack-item:not(:first-child) {
+  margin-left: 0px;
+}
+.xc-convs .proj-group-head {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.xc-convs .proj-group-ic {
+  flex: none;
+  color: var(--text-3);
+  transition: color 0.14s var(--ease);
+}
+.xc-convs .antd-conversations-group-title-collapsible:hover .proj-group-ic {
+  color: var(--text-2);
+}
+.xc-convs .proj-group-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 18px;
+}
+.xc-convs .proj-group-tail {
+  position: relative;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  display: inline-grid;
+  place-items: center;
+}
+.xc-convs .proj-group-count {
+  font-size: 10.5px;
+  line-height: 1;
+  color: var(--text-3);
+  opacity: 0.78;
+  transition: opacity 0.14s var(--ease);
+}
+.xc-convs .proj-group-add {
+  position: absolute;
+  inset: 0;
+  border: 0;
+  padding: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s var(--ease), background-color 0.14s var(--ease), color 0.14s var(--ease);
+}
+.xc-convs .antd-conversations-group-title-collapsible:hover .proj-group-head.has-add .proj-group-count,
+.xc-convs .antd-conversations-group-title-collapsible:focus-within .proj-group-head.has-add .proj-group-count {
+  opacity: 0;
+}
+.xc-convs .antd-conversations-group-title-collapsible:hover .proj-group-add,
+.xc-convs .antd-conversations-group-title-collapsible:focus-within .proj-group-add {
+  opacity: 1;
+  pointer-events: auto;
+}
+.xc-convs .proj-group-add:hover {
+  background: var(--active);
+  color: var(--text);
 }
 .xc-convs .antd-conversations-label {
   flex: 1;
@@ -1031,6 +1229,44 @@
   min-height: 24px !important;
   overflow: visible !important;
 }
+/* @ 提及 tag（Sender slot 模式渲染的成员标签，对齐 Chat 风格并在明暗主题下清晰高亮） */
+.xc-sender .antd-sender-slot-tag {
+  display: inline-flex !important;
+  align-items: center !important;
+  gap: 3px !important;
+  vertical-align: middle !important;
+  transform: translateY(-1px);
+  height: 22px !important;
+  padding: 0 8px !important;
+  margin: 0 3px 0 1px !important;
+  border-radius: 6px !important;
+  background: color-mix(in srgb, #6366f1 11%, var(--surface-2)) !important;
+  border: 1px solid color-mix(in srgb, #6366f1 24%, var(--border-strong)) !important;
+  color: #4f46e5 !important;
+  font-size: 12.5px !important;
+  font-weight: 560 !important;
+  letter-spacing: -0.01em !important;
+  line-height: 1 !important;
+  cursor: default !important;
+  user-select: none !important;
+  transition: background 0.15s var(--ease), border-color 0.15s var(--ease), color 0.15s var(--ease) !important;
+}
+.xc-sender .antd-sender-slot-tag:hover {
+  background: color-mix(in srgb, #6366f1 17%, var(--surface-2)) !important;
+  border-color: color-mix(in srgb, #6366f1 38%, var(--border-strong)) !important;
+}
+:root[data-theme="dark"] .xc-sender .antd-sender-slot-tag {
+  background: color-mix(in srgb, #818cf8 16%, var(--surface-2)) !important;
+  border-color: color-mix(in srgb, #818cf8 32%, var(--border-strong)) !important;
+  color: #a5b4fc !important;
+}
+:root[data-theme="dark"] .xc-sender .antd-sender-slot-tag:hover {
+  background: color-mix(in srgb, #818cf8 24%, var(--surface-2)) !important;
+  border-color: color-mix(in srgb, #818cf8 45%, var(--border-strong)) !important;
+}
+.xc-sender .antd-sender-slot-tag > * {
+  line-height: 1 !important;
+}
 .xc-sender textarea:focus-visible,
 .xc-sender .ant-input:focus-visible {
   box-shadow: none !important;
@@ -1269,5 +1505,51 @@
 }
 .xc-mini-cards-group.is-stacked:hover .xc-mini-card:nth-child(4) {
   transform: translate(186px, 2px) rotate(9deg);
+  box-shadow: var(--shadow-pop);
+}
+
+/* Space empty-state stacked Bot avatar fan-out (same spring physics as Composer attachment cards) */
+.xc-space-avatar-deck {
+  position: relative;
+  height: 66px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 66px;
+  transition: width 0.3s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+.xc-space-avatar-deck.is-stacked:hover {
+  width: calc((var(--fan-count, 2) - 1) * 68px + 66px);
+}
+.xc-space-avatar-card {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  margin-left: -32px;
+  transition: transform 0.3s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.24s ease, border-color 0.16s ease;
+  transform-origin: bottom center;
+}
+.xc-space-avatar-deck.is-stacked .xc-space-avatar-card:nth-child(1) {
+  z-index: 5;
+  transform: translate(0, 0) rotate(0deg);
+}
+.xc-space-avatar-deck.is-stacked .xc-space-avatar-card:nth-child(2) {
+  z-index: 4;
+  transform: translate(8px, -3px) rotate(6deg);
+}
+.xc-space-avatar-deck.is-stacked .xc-space-avatar-card:nth-child(3) {
+  z-index: 3;
+  transform: translate(-8px, -4px) rotate(-6deg);
+}
+.xc-space-avatar-deck.is-stacked .xc-space-avatar-card:nth-child(4) {
+  z-index: 2;
+  transform: translate(14px, -6px) rotate(10deg);
+}
+.xc-space-avatar-deck.is-stacked .xc-space-avatar-card:nth-child(5) {
+  z-index: 1;
+  transform: translate(-14px, -6px) rotate(-10deg);
+}
+.xc-space-avatar-deck.is-stacked:hover .xc-space-avatar-card {
+  transform: translate(calc((var(--fan-index, 0) - (var(--fan-count, 2) - 1) / 2) * 68px), -3px) rotate(calc((var(--fan-index, 0) - (var(--fan-count, 2) - 1) / 2) * 2.5deg));
   box-shadow: var(--shadow-pop);
 }

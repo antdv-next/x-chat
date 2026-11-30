@@ -19,12 +19,15 @@ import {
   activeLive,
   activeMeta,
   activeTranscript,
+  botById,
   cancel,
   connect,
   enqueueMessage,
   isArchived,
   isMac,
   newConversationInDir,
+  openBotChat,
+  openBots,
   pin,
   popQueuedToDraft,
   remove,
@@ -43,7 +46,9 @@ import {
   worktreeStatus,
 } from "../store";
 import { answerText, userText } from "../transcript";
+import { getBotPreset, resolveBotAvatar, stateForLiveStatus } from "../botAvatar";
 import type { Block, PermissionOption, WorktreeStatus } from "../types";
+import BotAvatar from "./BotAvatar.vue";
 import Composer from "./Composer.vue";
 import FolderPicker from "./FolderPicker.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -53,6 +58,17 @@ import WindowControls from "./WindowControls.vue";
 const meta = computed(() => activeMeta.value!);
 const live = computed(() => activeLive.value);
 const transcript = computed(() => activeTranscript.value);
+const activeBot = computed(() => botById(meta.value.botId));
+const botDisplayName = computed(() => activeBot.value?.name || meta.value.botName || "Bot");
+const botAvatar = computed(() => activeBot.value?.avatar || "");
+const botPresetDesc = computed(() => {
+  if (!meta.value.botId) return "";
+  const resolved = resolveBotAvatar(botAvatar.value, botDisplayName.value);
+  if (resolved.kind !== "aora") return "";
+  const preset = getBotPreset(resolved.spec);
+  return preset ? `${preset.name.zh} · ${preset.desc.zh}` : "";
+});
+const headerBotState = computed(() => stateForLiveStatus(live.value.status, pendingPerms.value.length > 0));
 
 const scroller = ref<MessageScrollerRef | null>(null);
 const following = ref(true);
@@ -189,9 +205,21 @@ function onRailItemSelect(id: string | number) {
   });
 }
 
+function stripBotContextText(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("<bot-context>")) return raw;
+  const end = trimmed.indexOf("</bot-context>");
+  if (end === -1) return raw;
+  return trimmed.slice(end + "</bot-context>".length).trim() || raw;
+}
+
+function openBotSettings() {
+  openBots("list", meta.value.botId);
+}
+
 const scrollerItems = computed<MessageScrollerItem[]>(() =>
   turns.value.map((t, i) => {
-    const prompt = userText(t.user?.blocks ?? []).replace(/\s+/g, " ").trim();
+    const prompt = stripBotContextText(userText(t.user?.blocks ?? [])).replace(/\s+/g, " ").trim();
     const reply = answerText(t).replace(/\s+/g, " ").trim();
     return {
       id: t.id,
@@ -343,6 +371,12 @@ async function reveal() {
 }
 
 function newSameDir() {
+  if (meta.value.botId) {
+    void openBotChat(meta.value.botId).catch((e) => {
+      message.error(e instanceof Error ? e.message : String(e));
+    });
+    return;
+  }
   newConversationInDir(meta.value.worktreeRepo || meta.value.cwd, meta.value.agentId);
 }
 
@@ -404,8 +438,8 @@ const menu = computed(() => ({
     { key: "rename", label: "重命名" },
     { key: "pin", label: meta.value.pinned ? "取消置顶" : "置顶" },
     { key: "archive", label: archived.value ? "取消归档" : "归档对话" },
-    { key: "new-same", label: meta.value.worktree ? "在源仓库新建对话" : meta.value.cwd ? "在同目录新建对话" : "新建同 Agent 对话" },
-    ...(meta.value.cwd ? [{ key: "reveal", label: "在文件夹中显示" }] : []),
+    { key: "new-same", label: meta.value.botId ? `与「${botDisplayName.value}」新开对话` : meta.value.worktree ? "在源仓库新建对话" : meta.value.cwd ? "在同目录新建对话" : "新建同 Agent 对话" },
+    ...(meta.value.cwd && !meta.value.botId ? [{ key: "reveal", label: "在文件夹中显示" }] : []),
     ...(meta.value.worktree ? [{ key: "clean-worktree", label: "清理 Worktree" }] : []),
     { key: "copy-id", label: "复制会话 ID" },
     { type: "divider" as const },
@@ -618,7 +652,18 @@ async function changeDir(path: string) {
               <span>{{ meta.agentName }}</span>
             </span>
 
-            <Tooltip v-if="!meta.worktree && meta.cwd" :title="`在文件夹中显示：${meta.cwd}`" :mouse-enter-delay="0.4">
+            <Tooltip v-if="meta.botId" :title="`由 Bot「${botDisplayName}」驱动 · 点击管理 Bots`" :mouse-enter-delay="0.35">
+              <button
+                type="button"
+                class="inline-flex items-center gap-[5px] h-[22px] pl-1 pr-2 rounded-full bg-hover border border-solid border-line text-[11px] fw-530 text-ink-2 flex-none cursor-pointer transition-colors duration-140 hover:bg-active hover:text-ink no-drag"
+                @click="openBotSettings"
+              >
+                <BotAvatar :avatar="botAvatar" :name="botDisplayName" :size="16" :state="headerBotState" class="rounded-full" />
+                <span class="max-w-[110px] truncate">{{ botDisplayName }}</span>
+              </button>
+            </Tooltip>
+
+            <Tooltip v-if="!meta.worktree && !meta.botId && meta.cwd" :title="`在文件夹中显示：${meta.cwd}`" :mouse-enter-delay="0.4">
               <button
                 class="xc-cwd-chip inline-flex items-center gap-[5px] h-[22px] px-[7px] rounded-[6px] border-0 bg-transparent text-[11px] text-ink-3 max-w-[240px] min-w-0 flex-[0_1_auto] cursor-pointer font-mono transition-colors duration-140 hover:bg-hover hover:text-ink-2 no-drag"
                 @click="reveal"
@@ -639,7 +684,7 @@ async function changeDir(path: string) {
                   cx="10"
                   cy="10"
                   r="8"
-                  class="fill-none [stroke-dasharray:50.27] transition-[stroke-dashoffset] duration-400 ease-oc"
+                  class="fill-none [stroke-dasharray:50.27] transition-[stroke-dashoffset] duration-400 ease-xc"
                   :class="contextPct > 80 ? 'stroke-warn' : 'stroke-ink-solid'"
                   stroke-width="2.3"
                   stroke-linecap="round"
@@ -649,7 +694,7 @@ async function changeDir(path: string) {
               <span class="text-[11px] font-mono" :class="contextPct > 80 ? 'text-warn' : 'text-ink-3'">{{ contextPct }}%</span>
             </div>
           </Tooltip>
-          <Tooltip :title="meta.worktree ? '在源仓库新建对话' : '在同目录新建对话'" :mouse-enter-delay="0.4">
+          <Tooltip :title="meta.botId ? `与「${botDisplayName}」新开对话` : meta.worktree ? '在源仓库新建对话' : '在同目录新建对话'" :mouse-enter-delay="0.4">
             <button class="icon-btn text-[14px]" @click="newSameDir">
               <PlusOutlined />
             </button>
@@ -718,7 +763,20 @@ async function changeDir(path: string) {
             v-else
             class="flex flex-col items-center gap-3 -mt-6 px-6 py-5 rounded-[16px] bg-surface glass-sm border border-solid border-line shadow-card animate-xc-bubble-in"
           >
-            <div class="relative w-11 h-11 rounded-[13px] bg-modal border border-solid border-line-strong grid place-items-center text-ink">
+            <BotAvatar
+              v-if="meta.botId"
+              :avatar="botAvatar"
+              :name="botDisplayName"
+              :size="48"
+              :halo="false"
+              state="loading"
+              animated
+              interactive
+            />
+            <div
+              v-else
+              class="relative w-12 h-12 rounded-[14px] bg-modal border border-solid border-line-strong grid place-items-center text-ink overflow-hidden"
+            >
               <ProviderIcon :id="meta.agentId" :name="meta.agentName" :size="22" />
               <span
                 class="absolute -inset-[4px] rounded-[16px] border border-solid border-line-strong opacity-60 animate-[xc-pulse_1.6s_ease-in-out_infinite]"
@@ -727,9 +785,34 @@ async function changeDir(path: string) {
             </div>
             <div class="flex flex-col items-center gap-1 text-center">
               <div class="flex items-center gap-2 text-[13.5px] fw-560 text-ink tracking-[-0.01em]">
-                <span class="shimmer-text">正在与 {{ meta.agentName }} 建立连接</span>
+                <span class="shimmer-text">正在与 {{ meta.botId ? botDisplayName : meta.agentName }} 建立连接</span>
               </div>
-              <span v-if="shortCwd" class="text-[11.5px] text-ink-3 font-mono max-w-[260px] truncate">{{ shortCwd }}</span>
+              <span v-if="shortCwd && !meta.botId" class="text-[11.5px] text-ink-3 font-mono max-w-[260px] truncate">{{ shortCwd }}</span>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-else-if="meta.botId && !turns.length"
+          class="absolute inset-0 z-10 flex items-center justify-center px-5 pointer-events-none"
+        >
+          <div class="flex flex-col items-center gap-3 -mt-6 text-center animate-xc-bubble-in pointer-events-auto">
+            <BotAvatar
+              :avatar="botAvatar"
+              :name="botDisplayName"
+              :size="76"
+              :halo="false"
+              :state="live.status === 'error' ? 'sad' : 'happy'"
+              animated
+              interactive
+              antics
+            />
+            <div class="flex flex-col items-center gap-1">
+              <div class="text-[15px] fw-600 text-ink tracking-[-0.01em]">{{ botDisplayName }}</div>
+              <div class="text-[12px] text-ink-3">
+                <template v-if="botPresetDesc">{{ botPresetDesc }} · </template>
+                由 {{ meta.agentName }} 驱动
+              </div>
             </div>
           </div>
         </div>
@@ -774,8 +857,11 @@ async function changeDir(path: string) {
             :conversation-id="meta.id"
             :agent-id="meta.agentId"
             :agent-name="meta.agentName"
+            :bot-name="meta.botId ? botDisplayName : undefined"
+            :bot-avatar="meta.botId ? botAvatar : undefined"
             :live="i === visibleTurns.length - 1 && (running || live.status === 'connecting')"
             :is-last="i === visibleTurns.length - 1"
+            :pending-perm="i === visibleTurns.length - 1 && pendingPerms.length > 0"
             :can-retry="!running"
             @retry="retry"
           />
@@ -794,12 +880,13 @@ async function changeDir(path: string) {
             :agent-name="meta.agentName"
             :cwd="meta.cwd"
             :cwd-locked="turns.length > 0"
+            :hide-cwd="Boolean(meta.botId)"
             :sending="running"
             :disabled="live.status === 'connecting'"
             :pending-perms="pendingPerms"
             :queued-messages="queuedMessages"
             lock-provider
-            :placeholder="running ? '正在生成，输入内容可加入待发队列…' : `让 ${meta.agentName} 做点什么…`"
+            :placeholder="running ? '正在生成，输入内容可加入待发队列…' : meta.botId ? `给 ${botDisplayName} 发消息…` : `让 ${meta.agentName} 做点什么…`"
             @send="onSend"
             @enqueue="onEnqueue"
             @stop="cancel(meta.id)"
@@ -919,7 +1006,7 @@ async function changeDir(path: string) {
                   <button
                     v-if="wtPanelStatus?.branch || meta.worktreeBranch"
                     type="button"
-                    class="inline-grid place-items-center w-5 h-5 border-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer flex-none transition-colors duration-120 hover:bg-hover hover:text-ink"
+                    class="inline-grid place-items-center w-5 h-5 border-0 p-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer flex-none transition-colors duration-120 hover:bg-hover hover:text-ink"
                     aria-label="复制分支名"
                     @click="copyWorktreeBranch"
                   >
@@ -955,7 +1042,7 @@ async function changeDir(path: string) {
               <Tooltip title="复制目录路径" :mouse-enter-delay="0.3">
                 <button
                   type="button"
-                  class="inline-grid place-items-center w-5 h-5 border-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer flex-none transition-colors duration-120 hover:bg-hover hover:text-ink"
+                  class="inline-grid place-items-center w-5 h-5 border-0 p-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer flex-none transition-colors duration-120 hover:bg-hover hover:text-ink"
                   aria-label="复制目录路径"
                   @click="copyWorktreePath(meta.cwd)"
                 >

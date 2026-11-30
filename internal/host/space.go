@@ -1,0 +1,3356 @@
+package host
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	spaceKeyPrefix   = "space:"
+	spaceLeaderBotID = "__leader__"
+	maxSpaceHops     = 6
+	maxSpaceQueue    = 8 // per-bot pending invokes before new ones are dropped
+)
+
+func effectiveLeaderMode(sp Space) string {
+	if sp.LeaderMode == "agent" {
+		return "agent"
+	}
+	if sp.LeaderMode == "bot" {
+		return "bot"
+	}
+	if strings.TrimSpace(sp.LeaderAgentID) != "" {
+		return "agent"
+	}
+	return "bot"
+}
+
+func spaceLeaderTargetID(sp Space) string {
+	if effectiveLeaderMode(sp) == "agent" {
+		return spaceLeaderBotID
+	}
+	if sp.LeadBotID != "" {
+		return sp.LeadBotID
+	}
+	if len(sp.MemberBotIDs) > 0 {
+		return sp.MemberBotIDs[0]
+	}
+	return ""
+}
+
+func (h *Host) spaceLeaderDisplayName(sp Space) string {
+	if effectiveLeaderMode(sp) == "agent" {
+		if n := strings.TrimSpace(sp.LeaderName); n != "" {
+			return n
+		}
+		return "Leader"
+	}
+	return h.botDisplayName(sp.LeadBotID)
+}
+
+func (h *Host) resolveSpaceActor(sp Space, actorID string) (bot Bot, isLead bool, isDedicatedLeader bool, ok bool) {
+	if actorID == spaceLeaderBotID && effectiveLeaderMode(sp) == "agent" {
+		name := strings.TrimSpace(sp.LeaderName)
+		if name == "" {
+			name = "Leader"
+		}
+		return Bot{
+			ID:            spaceLeaderBotID,
+			Name:          name,
+			Description:   "协作空间超级管理员 Bot（Leader），负责任务拆解、调度成员与维护空间记忆",
+			Avatar:        sp.LeaderAvatar,
+			AgentID:       sp.LeaderAgentID,
+			ModelConfigID: sp.LeaderModelConfigID,
+			ModelValue:    sp.LeaderModelValue,
+			Enabled:       true,
+		}, true, true, true
+	}
+	b, found := h.botByID(actorID)
+	if !found {
+		return Bot{}, false, false, false
+	}
+	return b, effectiveLeaderMode(sp) == "bot" && actorID == sp.LeadBotID, false, true
+}
+
+// spaceRunKey identifies one session's transcript/state within a space.
+func spaceRunKey(spaceID, sessionID string) string {
+	return spaceID + "/" + sessionID
+}
+
+func splitSpaceRunKey(runKey string) (spaceID, sessionID string) {
+	if i := strings.IndexByte(runKey, '/'); i > 0 {
+		return runKey[:i], runKey[i+1:]
+	}
+	return runKey, ""
+}
+
+// spaceStore manages spaces_index.json, per-space sessions.json and
+// per-session transcript.json / state.json with atomic writes and 400ms
+// coalescing.
+type spaceStore struct {
+	dir string
+
+	mu       sync.Mutex
+	spaces   map[string]*Space
+	sessions map[string][]*SpaceSession             // spaceID -> sessions (creation order)
+	events   map[string][]Event                     // runKey -> events
+	seqs     map[string]int64                       // runKey -> last seq
+	states   map[string]map[string]SpaceMemberState // runKey -> botID -> member state
+	dirty    map[string]bool                        // "\x00index", "ev:<runKey>", "st:<runKey>", "ss:<spaceID>"
+	gone     map[string]bool
+	timer    *time.Timer
+}
+
+func openSpaceStore(dir string) (*spaceStore, error) {
+	if err := os.MkdirAll(filepath.Join(dir, "spaces"), 0o755); err != nil {
+		return nil, err
+	}
+	s := &spaceStore{
+		dir:      dir,
+		spaces:   map[string]*Space{},
+		sessions: map[string][]*SpaceSession{},
+		events:   map[string][]Event{},
+		seqs:     map[string]int64{},
+		states:   map[string]map[string]SpaceMemberState{},
+		dirty:    map[string]bool{},
+		gone:     map[string]bool{},
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "spaces_index.json"))
+	if err == nil {
+		var list []*Space
+		if json.Unmarshal(b, &list) == nil {
+			for _, sp := range list {
+				if sp != nil && sp.ID != "" {
+					sp.Dir = filepath.Join(dir, "spaces", sp.ID)
+					sp.Status = "idle"
+					sp.RunningBotIDs = nil
+					sp.Pending = 0
+					sp.Sessions = nil
+					if sp.MemberBotIDs == nil {
+						sp.MemberBotIDs = []string{}
+					}
+					s.spaces[sp.ID] = sp
+				}
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *spaceStore) spaceDir(id string) string {
+	return filepath.Join(s.dir, "spaces", id)
+}
+
+func (s *spaceStore) sessionsPath(id string) string {
+	return filepath.Join(s.spaceDir(id), "sessions.json")
+}
+
+func (s *spaceStore) sessionDir(spaceID, sessionID string) string {
+	return filepath.Join(s.spaceDir(spaceID), "sessions", sessionID)
+}
+
+// legacyTranscriptPath is where the pre-multi-session transcript lived; it is
+// folded into the default session on first load.
+func (s *spaceStore) legacyTranscriptPath(id string) string {
+	return filepath.Join(s.spaceDir(id), "transcript.json")
+}
+
+func (s *spaceStore) transcriptPath(runKey string) string {
+	spaceID, sessionID := splitSpaceRunKey(runKey)
+	return filepath.Join(s.sessionDir(spaceID, sessionID), "transcript.json")
+}
+
+func (s *spaceStore) statePath(runKey string) string {
+	spaceID, sessionID := splitSpaceRunKey(runKey)
+	return filepath.Join(s.sessionDir(spaceID, sessionID), "state.json")
+}
+
+// loadSessionsLocked returns the space's session list, creating (and migrating
+// the legacy transcript into) a default session when none exists yet.
+func (s *spaceStore) loadSessionsLocked(spaceID string) []*SpaceSession {
+	if ss, ok := s.sessions[spaceID]; ok {
+		return ss
+	}
+	var ss []*SpaceSession
+	if b, err := os.ReadFile(s.sessionsPath(spaceID)); err == nil {
+		_ = json.Unmarshal(b, &ss)
+	}
+	kept := ss[:0]
+	for _, x := range ss {
+		if x != nil && x.ID != "" {
+			kept = append(kept, x)
+		}
+	}
+	ss = kept
+	if len(ss) == 0 {
+		sid := "ss-" + newID()
+		legacy := s.legacyTranscriptPath(spaceID)
+		if _, err := os.Stat(legacy); err == nil {
+			_ = os.MkdirAll(s.sessionDir(spaceID, sid), 0o755)
+			_ = os.Rename(legacy, filepath.Join(s.sessionDir(spaceID, sid), "transcript.json"))
+			legacyState := filepath.Join(s.spaceDir(spaceID), "state.json")
+			if _, serr := os.Stat(legacyState); serr == nil {
+				_ = os.Rename(legacyState, filepath.Join(s.sessionDir(spaceID, sid), "state.json"))
+			}
+		}
+		t := now()
+		ss = []*SpaceSession{{ID: sid, Name: "会话 1", CreatedAt: t, UpdatedAt: t}}
+		s.dirty["ss:"+spaceID] = true
+		s.schedule()
+	}
+	if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == "" {
+		sp.ActiveSessionID = ss[0].ID
+		s.dirty["\x00index"] = true
+		s.schedule()
+	}
+	s.sessions[spaceID] = ss
+	return ss
+}
+
+// sessionsOf returns a sorted copy (most recently active first).
+func (s *spaceStore) sessionsOf(spaceID string) []SpaceSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ss := s.loadSessionsLocked(spaceID)
+	out := make([]SpaceSession, 0, len(ss))
+	for _, x := range ss {
+		out = append(out, *x)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
+	return out
+}
+
+func cloneSessions(ss []*SpaceSession) []SpaceSession {
+	out := make([]SpaceSession, 0, len(ss))
+	for _, x := range ss {
+		if x != nil {
+			out = append(out, *x)
+		}
+	}
+	return out
+}
+
+func (s *spaceStore) list() []Space {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Space, 0, len(s.spaces))
+	for _, sp := range s.spaces {
+		cp := cloneSpace(*sp)
+		cp.Sessions = cloneSessions(s.loadSessionsLocked(sp.ID))
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
+	return out
+}
+
+func (s *spaceStore) get(id string) (Space, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp, ok := s.spaces[id]
+	if !ok {
+		return Space{}, false
+	}
+	cp := cloneSpace(*sp)
+	cp.Sessions = cloneSessions(s.loadSessionsLocked(id))
+	return cp, true
+}
+
+func (s *spaceStore) create(sp Space) Space {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := cloneSpace(sp)
+	t := now()
+	sid := "ss-" + newID()
+	cp.ActiveSessionID = sid
+	s.sessions[sp.ID] = []*SpaceSession{{ID: sid, Name: "会话 1", CreatedAt: t, UpdatedAt: t}}
+	s.spaces[sp.ID] = &cp
+	runKey := spaceRunKey(sp.ID, sid)
+	s.events[runKey] = []Event{}
+	s.seqs[runKey] = 0
+	s.states[runKey] = map[string]SpaceMemberState{}
+	s.dirty["\x00index"] = true
+	s.dirty["ss:"+sp.ID] = true
+	s.dirty["ev:"+runKey] = true
+	s.dirty["st:"+runKey] = true
+	s.schedule()
+	cp.Sessions = cloneSessions(s.sessions[sp.ID])
+	return cp
+}
+
+func (s *spaceStore) update(id string, fn func(sp *Space)) (Space, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sp, ok := s.spaces[id]
+	if !ok {
+		return Space{}, false
+	}
+	fn(sp)
+	s.dirty["\x00index"] = true
+	s.schedule()
+	cp := cloneSpace(*sp)
+	cp.Sessions = cloneSessions(s.loadSessionsLocked(id))
+	return cp, true
+}
+
+func (s *spaceStore) remove(id string) {
+	s.mu.Lock()
+	delete(s.spaces, id)
+	delete(s.sessions, id)
+	spaceID := id + "/"
+	for runKey := range s.events {
+		if strings.HasPrefix(runKey, spaceID) {
+			delete(s.events, runKey)
+		}
+	}
+	for runKey := range s.seqs {
+		if strings.HasPrefix(runKey, spaceID) {
+			delete(s.seqs, runKey)
+		}
+	}
+	for runKey := range s.states {
+		if strings.HasPrefix(runKey, spaceID) {
+			delete(s.states, runKey)
+		}
+	}
+	for key := range s.dirty {
+		if strings.HasPrefix(key, "ev:"+spaceID) || strings.HasPrefix(key, "st:"+spaceID) || key == "ss:"+id {
+			delete(s.dirty, key)
+		}
+	}
+	s.gone[id] = true
+	s.dirty["\x00index"] = true
+	s.schedule()
+	s.mu.Unlock()
+	_ = os.RemoveAll(s.spaceDir(id))
+}
+
+func (s *spaceStore) loadEventsLocked(runKey string) []Event {
+	if ev, ok := s.events[runKey]; ok {
+		return ev
+	}
+	var ev []Event
+	if b, err := os.ReadFile(s.transcriptPath(runKey)); err == nil {
+		_ = json.Unmarshal(b, &ev)
+	}
+	if ev == nil {
+		ev = []Event{}
+	}
+	var maxSeq int64
+	for _, e := range ev {
+		if v := eventSeq(e); v > maxSeq {
+			maxSeq = v
+		}
+	}
+	if maxSeq == 0 && len(ev) > 0 {
+		maxSeq = int64(len(ev))
+	}
+	s.events[runKey] = ev
+	s.seqs[runKey] = maxSeq
+	return ev
+}
+
+func (s *spaceStore) transcript(runKey string) []Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]Event(nil), s.loadEventsLocked(runKey)...)
+}
+
+func (s *spaceStore) latestSeq(runKey string) int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.loadEventsLocked(runKey)
+	return s.seqs[runKey]
+}
+
+func (s *spaceStore) append(runKey string, events ...Event) []Event {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	spaceID, _ := splitSpaceRunKey(runKey)
+	if _, ok := s.spaces[spaceID]; !ok {
+		return nil
+	}
+	ev := s.loadEventsLocked(runKey)
+	stamped := make([]Event, 0, len(events))
+	for _, e := range events {
+		cp := cloneEvent(e)
+		s.seqs[runKey]++
+		cp["seq"] = s.seqs[runKey]
+		ev = compactSpaceEvent(ev, cp)
+		stamped = append(stamped, cp)
+	}
+	s.events[runKey] = ev
+	s.dirty["ev:"+runKey] = true
+	s.schedule()
+	return stamped
+}
+
+// ------------------------------------------------------------ sessions CRUD
+
+func (s *spaceStore) createSession(spaceID, name string) (SpaceSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.spaces[spaceID]; !ok {
+		return SpaceSession{}, errors.New("协作空间不存在")
+	}
+	ss := s.loadSessionsLocked(spaceID)
+	t := now()
+	sess := SpaceSession{ID: "ss-" + newID(), Name: name, CreatedAt: t, UpdatedAt: t}
+	s.sessions[spaceID] = append(ss, &sess)
+	s.spaces[spaceID].ActiveSessionID = sess.ID
+	runKey := spaceRunKey(spaceID, sess.ID)
+	s.events[runKey] = []Event{}
+	s.seqs[runKey] = 0
+	s.states[runKey] = map[string]SpaceMemberState{}
+	s.dirty["ss:"+spaceID] = true
+	s.dirty["\x00index"] = true
+	s.dirty["ev:"+runKey] = true
+	s.dirty["st:"+runKey] = true
+	s.schedule()
+	return sess, nil
+}
+
+func (s *spaceStore) renameSession(spaceID, sessionID, name string) (SpaceSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ss := s.loadSessionsLocked(spaceID)
+	for _, x := range ss {
+		if x.ID == sessionID {
+			x.Name = name
+			x.UpdatedAt = now()
+			s.dirty["ss:"+spaceID] = true
+			s.schedule()
+			return *x, nil
+		}
+	}
+	return SpaceSession{}, errors.New("协作会话不存在")
+}
+
+func (s *spaceStore) archiveSession(spaceID, sessionID string, archived bool) (SpaceSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ss := s.loadSessionsLocked(spaceID)
+	var target *SpaceSession
+	activeCount := 0
+	for _, x := range ss {
+		if !x.Archived {
+			activeCount++
+		}
+		if x.ID == sessionID {
+			target = x
+		}
+	}
+	if target == nil {
+		return SpaceSession{}, errors.New("协作会话不存在")
+	}
+	if archived && !target.Archived && activeCount <= 1 {
+		return SpaceSession{}, errors.New("空间至少保留一个活跃会话")
+	}
+	target.Archived = archived
+	s.dirty["ss:"+spaceID] = true
+	if archived {
+		if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == sessionID {
+			var next *SpaceSession
+			for _, x := range ss {
+				if x.Archived {
+					continue
+				}
+				if next == nil || x.UpdatedAt > next.UpdatedAt {
+					next = x
+				}
+			}
+			if next != nil {
+				sp.ActiveSessionID = next.ID
+				s.dirty["\x00index"] = true
+			}
+		}
+	}
+	s.schedule()
+	return *target, nil
+}
+
+func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
+	s.mu.Lock()
+	ss := s.loadSessionsLocked(spaceID)
+	if len(ss) <= 1 {
+		s.mu.Unlock()
+		return errors.New("空间至少保留一个会话")
+	}
+	idx := -1
+	for i, x := range ss {
+		if x.ID == sessionID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return errors.New("协作会话不存在")
+	}
+	s.sessions[spaceID] = append(ss[:idx], ss[idx+1:]...)
+	runKey := spaceRunKey(spaceID, sessionID)
+	delete(s.events, runKey)
+	delete(s.seqs, runKey)
+	delete(s.states, runKey)
+	delete(s.dirty, "ev:"+runKey)
+	delete(s.dirty, "st:"+runKey)
+	s.dirty["ss:"+spaceID] = true
+	if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == sessionID {
+		var next *SpaceSession
+		for _, x := range s.sessions[spaceID] {
+			if x.Archived {
+				continue
+			}
+			if next == nil || x.UpdatedAt > next.UpdatedAt {
+				next = x
+			}
+		}
+		if next == nil {
+			next = s.sessions[spaceID][0]
+			for _, x := range s.sessions[spaceID] {
+				if x.UpdatedAt > next.UpdatedAt {
+					next = x
+				}
+			}
+			next.Archived = false
+		}
+		sp.ActiveSessionID = next.ID
+	}
+	s.dirty["\x00index"] = true
+	s.schedule()
+	s.mu.Unlock()
+	_ = os.RemoveAll(s.sessionDir(spaceID, sessionID))
+	return nil
+}
+
+// updateSessionPreview refreshes one session's preview line and activity time.
+func (s *spaceStore) updateSessionPreview(spaceID, sessionID, preview string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ss := s.loadSessionsLocked(spaceID)
+	for _, x := range ss {
+		if x.ID == sessionID {
+			if preview != "" {
+				x.Preview = preview
+			}
+			x.UpdatedAt = now()
+			s.dirty["ss:"+spaceID] = true
+			s.schedule()
+			return true
+		}
+	}
+	return false
+}
+
+func (s *spaceStore) loadStatesLocked(runKey string) map[string]SpaceMemberState {
+	if st, ok := s.states[runKey]; ok {
+		return st
+	}
+	st := map[string]SpaceMemberState{}
+	if b, err := os.ReadFile(s.statePath(runKey)); err == nil {
+		_ = json.Unmarshal(b, &st)
+	}
+	if st == nil {
+		st = map[string]SpaceMemberState{}
+	}
+	s.states[runKey] = st
+	return st
+}
+
+func (s *spaceStore) memberState(spaceID, sessionID, botID string) SpaceMemberState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.loadStatesLocked(spaceRunKey(spaceID, sessionID))
+	if ms, ok := st[botID]; ok {
+		return ms
+	}
+	return SpaceMemberState{BotID: botID}
+}
+
+func (s *spaceStore) setMemberState(spaceID, sessionID, botID string, fn func(*SpaceMemberState)) SpaceMemberState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	runKey := spaceRunKey(spaceID, sessionID)
+	st := s.loadStatesLocked(runKey)
+	ms, ok := st[botID]
+	if !ok {
+		ms = SpaceMemberState{BotID: botID}
+	}
+	fn(&ms)
+	ms.BotID = botID
+	st[botID] = ms
+	s.dirty["st:"+runKey] = true
+	s.schedule()
+	return ms
+}
+
+func (s *spaceStore) schedule() {
+	if s.timer != nil {
+		return
+	}
+	s.timer = time.AfterFunc(400*time.Millisecond, s.flush)
+}
+
+func (s *spaceStore) flush() {
+	s.mu.Lock()
+	s.timer = nil
+	jobs := map[string][]byte{}
+	for key := range s.dirty {
+		if key == "\x00index" {
+			list := make([]*Space, 0, len(s.spaces))
+			for _, sp := range s.spaces {
+				cp := cloneSpace(*sp)
+				cp.Status = "idle"
+				cp.RunningBotIDs = nil
+				cp.Pending = 0
+				cp.Sessions = nil
+				list = append(list, &cp)
+			}
+			sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
+			b, _ := json.MarshalIndent(list, "", "  ")
+			jobs[filepath.Join(s.dir, "spaces_index.json")] = b
+			continue
+		}
+		if strings.HasPrefix(key, "ss:") {
+			id := strings.TrimPrefix(key, "ss:")
+			if ss, ok := s.sessions[id]; ok {
+				b, _ := json.MarshalIndent(ss, "", "  ")
+				jobs[s.sessionsPath(id)] = b
+			}
+			continue
+		}
+		if strings.HasPrefix(key, "ev:") {
+			runKey := strings.TrimPrefix(key, "ev:")
+			if ev, ok := s.events[runKey]; ok {
+				b, _ := json.Marshal(ev)
+				jobs[s.transcriptPath(runKey)] = b
+			}
+			continue
+		}
+		if strings.HasPrefix(key, "st:") {
+			runKey := strings.TrimPrefix(key, "st:")
+			if st, ok := s.states[runKey]; ok {
+				b, _ := json.MarshalIndent(st, "", "  ")
+				jobs[s.statePath(runKey)] = b
+			}
+		}
+	}
+	s.dirty = map[string]bool{}
+	s.mu.Unlock()
+	for path, b := range jobs {
+		_ = os.MkdirAll(filepath.Dir(path), 0o755)
+		_ = writeAtomic(path, b)
+	}
+}
+
+func cloneSpace(sp Space) Space {
+	cp := sp
+	if sp.MemberBotIDs != nil {
+		cp.MemberBotIDs = append([]string(nil), sp.MemberBotIDs...)
+	} else {
+		cp.MemberBotIDs = []string{}
+	}
+	if sp.RunningBotIDs != nil {
+		cp.RunningBotIDs = append([]string(nil), sp.RunningBotIDs...)
+	}
+	if sp.Sessions != nil {
+		cp.Sessions = append([]SpaceSession(nil), sp.Sessions...)
+	}
+	if sp.AutoAllow != nil {
+		v := *sp.AutoAllow
+		cp.AutoAllow = &v
+	}
+	return cp
+}
+
+func eventSeq(e Event) int64 {
+	switch v := e["seq"].(type) {
+	case int64:
+		return v
+	case float64:
+		return int64(v)
+	case int:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+// compactSpaceEvent folds streaming noise within the same runId so concurrent
+// bots never interleave or overwrite each other's deltas or tool calls.
+func compactSpaceEvent(ev []Event, e Event) []Event {
+	t, _ := e["type"].(string)
+	runID, _ := e["runId"].(string)
+	switch t {
+	case "mode_update", "commands_update", "config_update", "raw", "usage":
+		return ev
+	case "message_delta", "thought_delta":
+		// Merge with the last event ONLY if it has the same type and runId.
+		if n := len(ev); n > 0 {
+			last := ev[n-1]
+			lastRun, _ := last["runId"].(string)
+			if last["type"] == t && lastRun == runID {
+				a, _ := last["text"].(string)
+				b, _ := e["text"].(string)
+				merged := cloneEvent(last)
+				merged["text"] = a + b
+				merged["seq"] = e["seq"]
+				ev[n-1] = merged
+				return ev
+			}
+		}
+	case "tool_call_update", "tool_call":
+		call, _ := e["toolCall"].(map[string]any)
+		id, _ := call["toolCallId"].(string)
+		for i := len(ev) - 1; i >= 0; i-- {
+			if ev[i]["type"] == "bot_run_start" && ev[i]["runId"] == runID {
+				break
+			}
+			if ev[i]["type"] != "tool_call" {
+				continue
+			}
+			if r, _ := ev[i]["runId"].(string); r != runID {
+				continue
+			}
+			prev, _ := ev[i]["toolCall"].(map[string]any)
+			if prev["toolCallId"] != id {
+				continue
+			}
+			merged := map[string]any{}
+			for k, v := range prev {
+				merged[k] = v
+			}
+			for k, v := range call {
+				merged[k] = v
+			}
+			next := cloneEvent(ev[i])
+			next["toolCall"] = merged
+			next["seq"] = e["seq"]
+			ev[i] = next
+			return ev
+		}
+		if t == "tool_call_update" {
+			next := cloneEvent(e)
+			next["type"] = "tool_call"
+			return append(ev, next)
+		}
+	case "plan":
+		for i := len(ev) - 1; i >= 0; i-- {
+			if ev[i]["type"] == "bot_run_start" && ev[i]["runId"] == runID {
+				break
+			}
+			if ev[i]["type"] == "plan" && ev[i]["runId"] == runID {
+				ev[i] = e
+				return ev
+			}
+		}
+	case "permission_resolved":
+		for i := len(ev) - 1; i >= 0; i-- {
+			if ev[i]["type"] == "permission_request" && ev[i]["requestId"] == e["requestId"] {
+				next := cloneEvent(ev[i])
+				next["resolved"] = map[string]any{"optionId": e["optionId"], "auto": e["auto"]}
+				ev[i] = next
+				return ev
+			}
+		}
+		return ev
+	}
+	return append(ev, e)
+}
+
+// ------------------------------------------------------------ runtime state
+
+type spaceMemberSession struct {
+	botID        string
+	status       string // idle | connecting | ready | running | error
+	errMsg       string
+	acpSessionID string
+	model        string
+	connecting   chan struct{}
+	connectErr   error
+	pending      map[string]bool
+	activeRun    *spaceRun
+	lastRun      *spaceRun
+	queue        []*spaceInvoke
+	// lastAgentEventAt tracks the member's most recent stream output, so the
+	// empty-turn retry can tell a dropped prompt from a late one in flight.
+	lastAgentEventAt int64
+	// autoRetryUsed caps the empty-end_turn retry at one attempt; cleared as
+	// soon as a run produces real output again.
+	autoRetryUsed bool
+}
+
+// spaceInvoke is one pending prompt for a member, either executing or waiting
+// in the member's queue. Busy members enqueue instead of dropping the request.
+type spaceInvoke struct {
+	spaceID      string
+	sessionID    string
+	botID        string
+	runID        string
+	source       string
+	instruction  string
+	extraBlocks  []Block
+	hop          int
+	batchID      string
+	dispatchedBy string
+	triggerSeq   int64
+}
+
+type spaceRun struct {
+	runID        string
+	spaceID      string
+	sessionID    string
+	botID        string
+	botName      string
+	isLead       bool
+	source       string // mention | lead | dispatch | callback | summarize
+	task         string
+	hop          int
+	batchID      string
+	dispatchedBy string
+	startedAt    int64
+	textBuf      strings.Builder
+	toolCalls    int
+	// Retry inputs snapshotted so a short-circuited empty turn can be
+	// re-invoked with the same instruction and prompt context.
+	triggerSeq  int64
+	extraBlocks []Block
+	cancelGen   int
+}
+
+type spaceDispatchResult struct {
+	botID   string
+	botName string
+	task    string
+	output  string
+	errMsg  string
+	done    bool
+}
+
+type spaceDispatchBatch struct {
+	id        string
+	spaceID   string
+	sessionID string
+	hop       int
+	cancelGen int
+	results   map[string]*spaceDispatchResult // keyed by worker runID
+	order     []string
+}
+
+type spaceRuntime struct {
+	sessions  map[string]*spaceMemberSession // botID -> session (within one space session)
+	batches   map[string]*spaceDispatchBatch // batchID -> batch
+	cancelGen int
+}
+
+// spaceRuntimeLocked returns (creating if needed) the runtime scoped to one
+// space session, so concurrent sessions never share queues or batches.
+func (h *Host) spaceRuntimeLocked(runKey string) *spaceRuntime {
+	if h.spaceRuntimes == nil {
+		h.spaceRuntimes = map[string]*spaceRuntime{}
+	}
+	rt, ok := h.spaceRuntimes[runKey]
+	if !ok {
+		rt = &spaceRuntime{
+			sessions: map[string]*spaceMemberSession{},
+			batches:  map[string]*spaceDispatchBatch{},
+		}
+		h.spaceRuntimes[runKey] = rt
+	}
+	return rt
+}
+
+func spaceSessionKey(spaceID, sessionID, botID string) string {
+	return spaceKeyPrefix + spaceID + ":" + sessionID + ":" + botID
+}
+
+func parseSpaceSessionKey(key string) (spaceID, sessionID, botID string, ok bool) {
+	if !strings.HasPrefix(key, spaceKeyPrefix) {
+		return "", "", "", false
+	}
+	rest := strings.TrimPrefix(key, spaceKeyPrefix)
+	parts := strings.SplitN(rest, ":", 3)
+	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
+}
+
+// ------------------------------------------------------------ files (SOUL / MEMORY / ROSTER)
+
+func validateSpaceID(spaceID string) (string, error) {
+	id := strings.TrimSpace(spaceID)
+	if id == "" || id == "." || id == ".." {
+		return "", errors.New("无效的协作空间 ID")
+	}
+	if strings.ContainsAny(id, "/\\\x00") || filepath.Base(id) != id {
+		return "", fmt.Errorf("无效的协作空间 ID：%s", spaceID)
+	}
+	return id, nil
+}
+
+func defaultSpaceSoul(name, desc string) string {
+	title := strings.TrimSpace(name)
+	if title == "" {
+		title = "协作空间"
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("# %s\n\n", title))
+	if d := strings.TrimSpace(desc); d != "" {
+		b.WriteString(d + "\n\n")
+	}
+	b.WriteString(`## 协作目标与规矩
+- 本空间由多个专长 Bot 协同完成任务，由 Lead Agent 负责任务拆解、派发与汇总。
+- Leader 只做拆解、调度与汇总：不确定该派给谁或缺少关键信息时，先向用户提问澄清，而不是亲自执行。
+- 成员之间保持结论简洁、可验证、避免重复劳动；遇到高风险或破坏性操作先汇报等待确认。
+- 重要决策、约定与阶段性结论统一沉淀到本空间的 MEMORY.md。
+`)
+	return b.String()
+}
+
+const defaultSpaceMemory = `# 共享长期记忆
+
+<!-- 由 Lead Agent 或人工持续维护：项目关键决策、接口约定、已排查结论与待跟进事项 -->
+`
+
+func (h *Host) renderSpaceRoster(sp Space) string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("# %s · 成员花名册\n\n", sp.Name))
+	if strings.TrimSpace(sp.Description) != "" {
+		b.WriteString(fmt.Sprintf("- 空间简介：%s\n", strings.TrimSpace(sp.Description)))
+	}
+	if strings.TrimSpace(sp.Cwd) != "" {
+		b.WriteString(fmt.Sprintf("- 绑定工作目录：`%s`\n", sp.Cwd))
+	} else if sp.Dir != "" {
+		b.WriteString(fmt.Sprintf("- 空间工作目录：`%s`\n", sp.Dir))
+	}
+
+	mode := effectiveLeaderMode(sp)
+	b.WriteString("\n## Leader Agent（主控调度负责人）\n")
+	if mode == "agent" {
+		lname := h.spaceLeaderDisplayName(sp)
+		agentName := sp.LeaderAgentID
+		if a, ok := h.agent(sp.LeaderAgentID); ok {
+			agentName = a.Name
+		}
+		line := fmt.Sprintf("- **%s** (`id: %s`) · 独立 Leader Agent · Agent: %s", lname, spaceLeaderBotID, agentName)
+		if sp.LeaderModelValue != "" {
+			line += fmt.Sprintf(" · Model: %s", sp.LeaderModelValue)
+		}
+		b.WriteString(line + "\n")
+	} else if sp.LeadBotID != "" {
+		leadBot, ok := h.botByID(sp.LeadBotID)
+		name := h.botDisplayName(sp.LeadBotID)
+		agentName := ""
+		desc := ""
+		if ok {
+			desc = strings.TrimSpace(leadBot.Description)
+			if a, aok := h.agent(leadBot.AgentID); aok {
+				agentName = a.Name
+			} else {
+				agentName = leadBot.AgentID
+			}
+		}
+		line := fmt.Sprintf("- **%s** (`id: %s`) · 成员 Bot 担任 Leader", name, sp.LeadBotID)
+		if agentName != "" {
+			line += fmt.Sprintf(" · Agent: %s", agentName)
+		}
+		if desc != "" {
+			line += fmt.Sprintf(" — %s", desc)
+		}
+		b.WriteString(line + "\n")
+	}
+
+	b.WriteString(fmt.Sprintf("\n## 协作专家成员（共 %d 位 Bot）\n", len(sp.MemberBotIDs)))
+	if len(sp.MemberBotIDs) == 0 {
+		b.WriteString("- （暂未拉入协作成员 Bot，可随时在空间设定中邀请 Bot 加入）\n")
+	}
+	for _, botID := range sp.MemberBotIDs {
+		bot, ok := h.botByID(botID)
+		name := botID
+		agentName := ""
+		desc := ""
+		if ok {
+			name = bot.Name
+			desc = strings.TrimSpace(bot.Description)
+			if a, aok := h.agent(bot.AgentID); aok {
+				agentName = a.Name
+			} else {
+				agentName = bot.AgentID
+			}
+		}
+		roleTag := "协作专家"
+		if mode == "bot" && botID == sp.LeadBotID {
+			roleTag = "Lead（调度负责人）"
+		}
+		line := fmt.Sprintf("- **%s** (`id: %s`) · %s", name, botID, roleTag)
+		if agentName != "" {
+			line += fmt.Sprintf(" · Agent: %s", agentName)
+		}
+		if desc != "" {
+			line += fmt.Sprintf(" — %s", desc)
+		}
+		b.WriteString(line + "\n")
+	}
+	return b.String()
+}
+
+func (h *Host) ensureSpaceFiles(sp Space) (SpaceFiles, error) {
+	id, err := validateSpaceID(sp.ID)
+	if err != nil {
+		return SpaceFiles{}, err
+	}
+	dir := filepath.Join(h.opts.DataDir, "spaces", id)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return SpaceFiles{}, fmt.Errorf("创建协作空间目录失败：%w", err)
+	}
+	soulPath := filepath.Join(dir, "SOUL.md")
+	memoryPath := filepath.Join(dir, "MEMORY.md")
+	rosterPath := filepath.Join(dir, "ROSTER.md")
+
+	soulBytes, err := os.ReadFile(soulPath)
+	if errors.Is(err, os.ErrNotExist) {
+		soulBytes = []byte(defaultSpaceSoul(sp.Name, sp.Description))
+		if werr := writeAtomic(soulPath, soulBytes); werr != nil {
+			return SpaceFiles{}, fmt.Errorf("初始化空间 SOUL.md 失败：%w", werr)
+		}
+	} else if err != nil {
+		return SpaceFiles{}, fmt.Errorf("读取空间 SOUL.md 失败：%w", err)
+	}
+
+	memBytes, err := os.ReadFile(memoryPath)
+	if errors.Is(err, os.ErrNotExist) {
+		memBytes = []byte(defaultSpaceMemory)
+		if werr := writeAtomic(memoryPath, memBytes); werr != nil {
+			return SpaceFiles{}, fmt.Errorf("初始化空间 MEMORY.md 失败：%w", werr)
+		}
+	} else if err != nil {
+		return SpaceFiles{}, fmt.Errorf("读取空间 MEMORY.md 失败：%w", err)
+	}
+
+	rosterContent := h.renderSpaceRoster(sp)
+	existingRoster, rerr := os.ReadFile(rosterPath)
+	if rerr != nil || string(existingRoster) != rosterContent {
+		if werr := writeAtomic(rosterPath, []byte(rosterContent)); werr != nil {
+			return SpaceFiles{}, fmt.Errorf("更新空间 ROSTER.md 失败：%w", werr)
+		}
+	}
+
+	return SpaceFiles{
+		SpaceID:    id,
+		Dir:        dir,
+		Soul:       string(soulBytes),
+		Memory:     string(memBytes),
+		Roster:     rosterContent,
+		SoulPath:   soulPath,
+		MemoryPath: memoryPath,
+		RosterPath: rosterPath,
+	}, nil
+}
+
+func (h *Host) getSpaceFiles(spaceID string) (SpaceFiles, error) {
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return SpaceFiles{}, errors.New("协作空间不存在")
+	}
+	return h.ensureSpaceFiles(sp)
+}
+
+func (h *Host) saveSpaceFiles(spaceID, soul, memory string) (SpaceFiles, error) {
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return SpaceFiles{}, errors.New("协作空间不存在")
+	}
+	files, err := h.ensureSpaceFiles(sp)
+	if err != nil {
+		return SpaceFiles{}, err
+	}
+	if err := writeAtomic(files.SoulPath, []byte(soul)); err != nil {
+		return SpaceFiles{}, fmt.Errorf("保存空间 SOUL.md 失败：%w", err)
+	}
+	if err := writeAtomic(files.MemoryPath, []byte(memory)); err != nil {
+		return SpaceFiles{}, fmt.Errorf("保存空间 MEMORY.md 失败：%w", err)
+	}
+	files.Soul = soul
+	files.Memory = memory
+	return files, nil
+}
+
+// syncAllSpaceRosters refreshes ROSTER.md for every space after Bot settings change.
+func (h *Host) syncAllSpaceRosters() {
+	if h.spaces == nil {
+		return
+	}
+	for _, sp := range h.spaces.list() {
+		_, _ = h.ensureSpaceFiles(sp)
+	}
+}
+
+func hashText(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
+}
+
+// ------------------------------------------------------------ CRUD
+
+func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" {
+		return SpaceInput{}, errors.New("协作空间名称不能为空")
+	}
+	in.Description = strings.TrimSpace(in.Description)
+	in.Cwd = expandHome(strings.TrimSpace(in.Cwd))
+	if in.Cwd != "" && !isDir(in.Cwd) {
+		return SpaceInput{}, fmt.Errorf("绑定的工作目录不存在：%s", in.Cwd)
+	}
+	seen := map[string]bool{}
+	members := make([]string, 0, len(in.MemberBotIDs))
+	for _, raw := range in.MemberBotIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] {
+			continue
+		}
+		if _, ok := h.botByID(id); !ok {
+			return SpaceInput{}, fmt.Errorf("成员 Bot 不存在：%s", id)
+		}
+		seen[id] = true
+		members = append(members, id)
+	}
+	in.MemberBotIDs = members
+
+	mode := strings.TrimSpace(in.LeaderMode)
+	if mode != "agent" && mode != "bot" {
+		if strings.TrimSpace(in.LeaderAgentID) != "" {
+			mode = "agent"
+		} else {
+			mode = "bot"
+		}
+	}
+	in.LeaderMode = mode
+
+	if mode == "agent" {
+		in.LeaderAgentID = strings.TrimSpace(in.LeaderAgentID)
+		if in.LeaderAgentID == "" {
+			return SpaceInput{}, errors.New("请为 Leader Agent 选择底层 Agent")
+		}
+		if _, ok := h.agent(in.LeaderAgentID); !ok {
+			return SpaceInput{}, fmt.Errorf("Leader Agent 绑定的 Agent 不存在：%s", in.LeaderAgentID)
+		}
+		in.LeaderName = strings.TrimSpace(in.LeaderName)
+		if in.LeaderName == "" {
+			in.LeaderName = "Leader"
+		}
+		in.LeaderAvatar = strings.TrimSpace(in.LeaderAvatar)
+		in.LeaderModelConfigID = strings.TrimSpace(in.LeaderModelConfigID)
+		in.LeaderModelValue = strings.TrimSpace(in.LeaderModelValue)
+		in.LeadBotID = ""
+		return in, nil
+	}
+
+	if len(members) == 0 {
+		return SpaceInput{}, errors.New("请至少选择 1 个 Bot 加入协作空间，或使用空间超管 Bot")
+	}
+	lead := strings.TrimSpace(in.LeadBotID)
+	if lead == "" || !seen[lead] {
+		lead = members[0]
+	}
+	in.LeadBotID = lead
+	in.LeaderAgentID = ""
+	in.LeaderName = ""
+	in.LeaderAvatar = ""
+	in.LeaderModelConfigID = ""
+	in.LeaderModelValue = ""
+	return in, nil
+}
+
+func (h *Host) createSpace(in SpaceInput) (Space, error) {
+	norm, err := h.normalizeSpaceInput(in)
+	if err != nil {
+		return Space{}, err
+	}
+	id := "sp-" + newID()
+	t := now()
+	sp := Space{
+		ID:                  id,
+		Name:                norm.Name,
+		Description:         norm.Description,
+		Cwd:                 norm.Cwd,
+		Dir:                 filepath.Join(h.opts.DataDir, "spaces", id),
+		LeaderMode:          norm.LeaderMode,
+		LeaderName:          norm.LeaderName,
+		LeaderAvatar:        norm.LeaderAvatar,
+		LeaderAgentID:       norm.LeaderAgentID,
+		LeaderModelConfigID: norm.LeaderModelConfigID,
+		LeaderModelValue:    norm.LeaderModelValue,
+		LeadBotID:           norm.LeadBotID,
+		MemberBotIDs:        norm.MemberBotIDs,
+		AutoAllow:           norm.AutoAllow,
+		CreatedAt:           t,
+		UpdatedAt:           t,
+		Status:              "idle",
+	}
+	if _, err := h.ensureSpaceFiles(sp); err != nil {
+		return Space{}, err
+	}
+	sp = h.spaces.create(sp)
+	h.pushSpaceMeta(sp)
+	return h.decorateSpace(sp), nil
+}
+
+func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
+	prev, ok := h.spaces.get(id)
+	if !ok {
+		return Space{}, errors.New("协作空间不存在")
+	}
+	norm, err := h.normalizeSpaceInput(in)
+	if err != nil {
+		return Space{}, err
+	}
+
+	prevSet := map[string]bool{}
+	for _, m := range prev.MemberBotIDs {
+		prevSet[m] = true
+	}
+	nextSet := map[string]bool{}
+	for _, m := range norm.MemberBotIDs {
+		nextSet[m] = true
+	}
+
+	var addedNames, removedNames []string
+	var removedIDs []string
+	for _, m := range norm.MemberBotIDs {
+		if !prevSet[m] {
+			addedNames = append(addedNames, "@"+h.botDisplayName(m))
+		}
+	}
+	for _, m := range prev.MemberBotIDs {
+		if !nextSet[m] {
+			removedIDs = append(removedIDs, m)
+			removedNames = append(removedNames, "@"+h.botDisplayName(m))
+		}
+	}
+
+	leaderSessionChanged := effectiveLeaderMode(prev) != norm.LeaderMode ||
+		prev.LeaderAgentID != norm.LeaderAgentID ||
+		prev.LeaderModelValue != norm.LeaderModelValue ||
+		prev.Cwd != norm.Cwd
+
+	updated, ok := h.spaces.update(id, func(sp *Space) {
+		sp.Name = norm.Name
+		sp.Description = norm.Description
+		sp.Cwd = norm.Cwd
+		sp.LeaderMode = norm.LeaderMode
+		sp.LeaderName = norm.LeaderName
+		sp.LeaderAvatar = norm.LeaderAvatar
+		sp.LeaderAgentID = norm.LeaderAgentID
+		sp.LeaderModelConfigID = norm.LeaderModelConfigID
+		sp.LeaderModelValue = norm.LeaderModelValue
+		sp.LeadBotID = norm.LeadBotID
+		sp.MemberBotIDs = norm.MemberBotIDs
+		sp.AutoAllow = norm.AutoAllow
+		sp.UpdatedAt = now()
+	})
+	if !ok {
+		return Space{}, errors.New("协作空间不存在")
+	}
+
+	// Close live sessions for removed members (or replaced dedicated Leader Agent)
+	// across every session of the space.
+	for _, botID := range removedIDs {
+		h.closeSpaceBotAllSessions(id, botID)
+	}
+	if leaderSessionChanged {
+		h.closeSpaceBotAllSessions(id, spaceLeaderBotID)
+		h.resetSpaceBotStateAllSessions(id, spaceLeaderBotID)
+	}
+
+	// Always refresh ROSTER.md on disk without touching SOUL.md / MEMORY.md.
+	_, _ = h.ensureSpaceFiles(updated)
+
+	// Emit a concise notice when membership or Leader changed.
+	var parts []string
+	if len(addedNames) > 0 {
+		parts = append(parts, "加入 "+strings.Join(addedNames, "、"))
+	}
+	if len(removedNames) > 0 {
+		parts = append(parts, "移除 "+strings.Join(removedNames, "、"))
+	}
+	leaderChanged := effectiveLeaderMode(prev) != effectiveLeaderMode(updated) ||
+		prev.LeadBotID != updated.LeadBotID ||
+		prev.LeaderAgentID != updated.LeaderAgentID ||
+		prev.LeaderName != updated.LeaderName
+	if leaderChanged {
+		parts = append(parts, "Lead 切换为 @"+h.spaceLeaderDisplayName(updated))
+	}
+	if len(parts) > 0 {
+		// The roster change is announced in the space's active session only;
+		// other sessions pick up the new ROSTER via lazy hash sync on next wake.
+		if updated.ActiveSessionID != "" {
+			h.emitSpace(spaceRunKey(id, updated.ActiveSessionID), Event{
+				"type":  "notice",
+				"level": "info",
+				"text":  "成员更新：" + strings.Join(parts, "；"),
+				"t":     now(),
+			})
+		}
+	}
+
+	// Update live autoAllow for active member sessions if policy changed.
+	h.applySpaceAutoAllowLive(updated)
+
+	h.pushSpaceMeta(updated)
+	h.pushSpaceLive(id, updated.ActiveSessionID)
+	return h.decorateSpace(updated), nil
+}
+
+func (h *Host) deleteSpace(id string) error {
+	_, ok := h.spaces.get(id)
+	if !ok {
+		return nil
+	}
+	h.closeSpaceRuntimeAll(id)
+	h.spaces.remove(id)
+	h.opts.Push(Push{Kind: "space_removed", SpaceID: id})
+	return nil
+}
+
+// closeSpaceRuntimeAll closes every member session of every session in a space
+// (used when the whole space goes away) and drops the runtimes.
+func (h *Host) closeSpaceRuntimeAll(spaceID string) {
+	type ref struct{ sessionID, botID string }
+	h.spaceMu.Lock()
+	prefix := spaceID + "/"
+	var refs []ref
+	for runKey, rt := range h.spaceRuntimes {
+		if !strings.HasPrefix(runKey, prefix) {
+			continue
+		}
+		for botID := range rt.sessions {
+			refs = append(refs, ref{sessionID: runKey[len(prefix):], botID: botID})
+		}
+		delete(h.spaceRuntimes, runKey)
+	}
+	h.spaceMu.Unlock()
+	if len(refs) == 0 {
+		return
+	}
+	if sc, err := h.sidecar(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		for _, r := range refs {
+			_ = sc.call(ctx, "close", map[string]any{"key": spaceSessionKey(spaceID, r.sessionID, r.botID)}, nil)
+		}
+		cancel()
+	}
+}
+
+// closeSpaceBotAllSessions closes one bot's member session across all sessions
+// of a space (membership removal / leader replacement).
+func (h *Host) closeSpaceBotAllSessions(spaceID, botID string) {
+	h.spaceMu.Lock()
+	prefix := spaceID + "/"
+	var sessionIDs []string
+	for runKey, rt := range h.spaceRuntimes {
+		if !strings.HasPrefix(runKey, prefix) {
+			continue
+		}
+		if _, ok := rt.sessions[botID]; ok {
+			sessionIDs = append(sessionIDs, runKey[len(prefix):])
+		}
+	}
+	h.spaceMu.Unlock()
+	for _, sid := range sessionIDs {
+		h.closeSpaceMemberSession(spaceID, sid, botID)
+	}
+}
+
+// resetSpaceBotStateAllSessions clears one bot's persisted member state in
+// every session of a space.
+func (h *Host) resetSpaceBotStateAllSessions(spaceID, botID string) {
+	for _, sess := range h.spaces.sessionsOf(spaceID) {
+		h.spaces.setMemberState(spaceID, sess.ID, botID, func(ms *SpaceMemberState) {
+			ms.AcpSessionID = ""
+		})
+	}
+}
+
+// resolveSpaceSession returns the requested session, falling back to the
+// space's active (or most recent) session when sessionID is empty or unknown.
+func (h *Host) resolveSpaceSession(sp Space, sessionID string) (SpaceSession, []SpaceSession, error) {
+	sessions := h.spaces.sessionsOf(sp.ID)
+	if len(sessions) == 0 {
+		return SpaceSession{}, sessions, errors.New("协作空间没有可用会话")
+	}
+	if sessionID != "" {
+		for _, s := range sessions {
+			if s.ID == sessionID {
+				return s, sessions, nil
+			}
+		}
+		return SpaceSession{}, sessions, errors.New("协作会话不存在")
+	}
+	if sp.ActiveSessionID != "" {
+		for _, s := range sessions {
+			if s.ID == sp.ActiveSessionID && !s.Archived {
+				return s, sessions, nil
+			}
+		}
+	}
+	for _, s := range sessions {
+		if !s.Archived {
+			return s, sessions, nil
+		}
+	}
+	return sessions[0], sessions, nil
+}
+
+func (h *Host) openSpace(id, sessionID string) (SpaceDetail, error) {
+	sp, ok := h.spaces.get(id)
+	if !ok {
+		return SpaceDetail{}, errors.New("协作空间不存在")
+	}
+	_, _ = h.ensureSpaceFiles(sp)
+	sess, _, err := h.resolveSpaceSession(sp, sessionID)
+	if err != nil {
+		return SpaceDetail{}, err
+	}
+	if sp.ActiveSessionID != sess.ID {
+		updated, _ := h.spaces.update(id, func(s *Space) { s.ActiveSessionID = sess.ID })
+		sp = updated
+	}
+	h.healSpaceTranscript(id, sess.ID)
+	dec := h.decorateSpace(sp)
+	return SpaceDetail{
+		Space:    dec,
+		Session:  sess,
+		Sessions: dec.Sessions,
+		Events:   h.spaces.transcript(spaceRunKey(id, sess.ID)),
+		Members:  h.spaceMembersLive(sp, sess.ID),
+	}, nil
+}
+
+// healSpaceTranscript closes runs left without bot_run_end by a previous crash
+// or session close (excluding anything currently live), so replays don't render
+// them as forever-streaming.
+func (h *Host) healSpaceTranscript(spaceID, sessionID string) {
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	live := map[string]bool{}
+	if rt != nil {
+		for _, sess := range rt.sessions {
+			if sess.activeRun != nil {
+				live[sess.activeRun.runID] = true
+			}
+		}
+	}
+	h.spaceMu.Unlock()
+
+	events := h.spaces.transcript(runKey)
+	if len(events) == 0 {
+		return
+	}
+	started := map[string]Event{}
+	ended := map[string]bool{}
+	for _, e := range events {
+		rid, _ := e["runId"].(string)
+		if rid == "" {
+			continue
+		}
+		switch t, _ := e["type"].(string); t {
+		case "bot_run_start":
+			started[rid] = e
+		case "bot_run_end":
+			ended[rid] = true
+		}
+	}
+	var heal []Event
+	for rid, start := range started {
+		if ended[rid] || live[rid] {
+			continue
+		}
+		heal = append(heal, Event{
+			"type":       "bot_run_end",
+			"runId":      rid,
+			"botId":      start["botId"],
+			"botName":    start["botName"],
+			"stopReason": "error",
+			"error":      "上次会话中断，此任务未完成",
+			"t":          now(),
+		})
+	}
+	if len(heal) > 0 {
+		h.emitSpace(runKey, heal...)
+	}
+}
+
+func (h *Host) botDisplayName(botID string) string {
+	if b, ok := h.botByID(botID); ok && strings.TrimSpace(b.Name) != "" {
+		return b.Name
+	}
+	return botID
+}
+
+func (h *Host) decorateSpace(sp Space) Space {
+	sp.Sessions = h.spaces.sessionsOf(sp.ID)
+	// Space-level status aggregates every session of the space.
+	running := []string{}
+	pending := 0
+	hasError := false
+	seenBot := map[string]bool{}
+	h.spaceMu.Lock()
+	prefix := sp.ID + "/"
+	for runKey, rt := range h.spaceRuntimes {
+		if !strings.HasPrefix(runKey, prefix) {
+			continue
+		}
+		for botID, ms := range rt.sessions {
+			if ms.status == "running" || ms.status == "connecting" {
+				if !seenBot[botID] {
+					seenBot[botID] = true
+					running = append(running, botID)
+				}
+			}
+			if ms.status == "error" {
+				hasError = true
+			}
+			pending += len(ms.pending)
+		}
+	}
+	h.spaceMu.Unlock()
+	sp.RunningBotIDs = running
+	sp.Pending = pending
+	switch {
+	case len(running) > 0:
+		sp.Status = "running"
+	case hasError:
+		sp.Status = "error"
+	default:
+		sp.Status = "idle"
+	}
+	return sp
+}
+
+func (h *Host) spaceMembersLive(sp Space, sessionID string) []SpaceMemberLive {
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[spaceRunKey(sp.ID, sessionID)]
+	mode := effectiveLeaderMode(sp)
+	out := make([]SpaceMemberLive, 0, len(sp.MemberBotIDs)+1)
+
+	appendSessionState := func(item *SpaceMemberLive, sessionBotID string) {
+		if rt != nil {
+			if sess, ok := rt.sessions[sessionBotID]; ok {
+				item.Status = sess.status
+				item.Error = sess.errMsg
+				item.Pending = len(sess.pending)
+				item.Queued = len(sess.queue)
+				if sess.model != "" {
+					item.Model = sess.model
+				}
+				if sess.activeRun != nil {
+					item.ActiveRunID = sess.activeRun.runID
+				}
+			}
+		}
+	}
+
+	if mode == "agent" && sp.LeaderAgentID != "" {
+		agentName := sp.LeaderAgentID
+		if a, ok := h.agent(sp.LeaderAgentID); ok {
+			agentName = a.Name
+		}
+		leaderItem := SpaceMemberLive{
+			BotID:     spaceLeaderBotID,
+			BotName:   h.spaceLeaderDisplayName(sp),
+			AgentID:   sp.LeaderAgentID,
+			AgentName: agentName,
+			Model:     sp.LeaderModelValue,
+			IsLead:    true,
+			Status:    "idle",
+		}
+		appendSessionState(&leaderItem, spaceLeaderBotID)
+		out = append(out, leaderItem)
+	}
+
+	for _, botID := range sp.MemberBotIDs {
+		bot, hasBot := h.botByID(botID)
+		agentID := ""
+		agentName := ""
+		modelValue := ""
+		botName := botID
+		if hasBot {
+			botName = bot.Name
+			agentID = bot.AgentID
+			modelValue = bot.ModelValue
+			if a, ok := h.agent(bot.AgentID); ok {
+				agentName = a.Name
+			} else {
+				agentName = bot.AgentID
+			}
+		}
+		item := SpaceMemberLive{
+			BotID:     botID,
+			BotName:   botName,
+			AgentID:   agentID,
+			AgentName: agentName,
+			Model:     modelValue,
+			IsLead:    mode == "bot" && botID == sp.LeadBotID,
+			Status:    "idle",
+		}
+		appendSessionState(&item, botID)
+		out = append(out, item)
+	}
+	h.spaceMu.Unlock()
+	return out
+}
+
+func (h *Host) pushSpaceMeta(sp Space) {
+	dec := h.decorateSpace(sp)
+	h.opts.Push(Push{Kind: "space_meta", SpaceID: sp.ID, Space: &dec})
+}
+
+func (h *Host) pushSpaceLive(spaceID, sessionID string) {
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return
+	}
+	members := h.spaceMembersLive(sp, sessionID)
+	h.opts.Push(Push{Kind: "space_live", SpaceID: spaceID, SessionID: sessionID, SpaceMembers: members})
+	h.pushSpaceMeta(sp)
+}
+
+func (h *Host) emitSpace(runKey string, events ...Event) []Event {
+	stamped := h.spaces.append(runKey, events...)
+	if len(stamped) > 0 {
+		spaceID, sessionID := splitSpaceRunKey(runKey)
+		h.opts.Push(Push{Kind: "space_events", SpaceID: spaceID, SessionID: sessionID, Events: stamped})
+	}
+	return stamped
+}
+
+func (h *Host) effectiveSpaceAutoAllow(sp Space, bot Bot) bool {
+	if sp.AutoAllow != nil {
+		return *sp.AutoAllow
+	}
+	if bot.AutoAllow != nil {
+		return *bot.AutoAllow
+	}
+	return h.getSettings().AutoAllow
+}
+
+func (h *Host) applySpaceAutoAllowLive(sp Space) {
+	h.scMu.Lock()
+	sc := h.sc
+	h.scMu.Unlock()
+	if sc == nil || !sc.alive() {
+		return
+	}
+	type liveRef struct{ sessionID, botID string }
+	h.spaceMu.Lock()
+	prefix := sp.ID + "/"
+	var liveBots []liveRef
+	for runKey, rt := range h.spaceRuntimes {
+		if !strings.HasPrefix(runKey, prefix) {
+			continue
+		}
+		for botID := range rt.sessions {
+			liveBots = append(liveBots, liveRef{sessionID: runKey[len(prefix):], botID: botID})
+		}
+	}
+	h.spaceMu.Unlock()
+	if len(liveBots) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		for _, ref := range liveBots {
+			if bot, _, _, ok := h.resolveSpaceActor(sp, ref.botID); ok {
+				eff := h.effectiveSpaceAutoAllow(sp, bot)
+				_ = sc.call(ctx, "setAutoAllow", map[string]any{
+					"key":       spaceSessionKey(sp.ID, ref.sessionID, ref.botID),
+					"autoAllow": eff,
+				}, nil)
+			}
+		}
+	}()
+}
+
+// ------------------------------------------------------------ @ mentions & <dispatch> parsing
+
+type spaceMention struct {
+	BotID   string `json:"botId"`
+	BotName string `json:"botName"`
+}
+
+func parseSpaceMentions(text string, members []Bot) []spaceMention {
+	if !strings.Contains(text, "@") || len(members) == 0 {
+		return nil
+	}
+	// Sort longest name first so "@前端架构师" wins over "@前端".
+	sorted := append([]Bot(nil), members...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return len([]rune(sorted[i].Name)) > len([]rune(sorted[j].Name))
+	})
+
+	lowerText := strings.ToLower(text)
+	consumed := make([]bool, len(lowerText))
+	seen := map[string]bool{}
+	type hit struct {
+		pos int
+		m   spaceMention
+	}
+	var hits []hit
+
+	for _, b := range sorted {
+		if seen[b.ID] {
+			continue
+		}
+		candidates := []string{strings.ToLower(strings.TrimSpace(b.Name)), strings.ToLower(b.ID)}
+		for _, cand := range candidates {
+			if cand == "" {
+				continue
+			}
+			needle := "@" + cand
+			idx := 0
+			for {
+				pos := strings.Index(lowerText[idx:], needle)
+				if pos < 0 {
+					break
+				}
+				abs := idx + pos
+				end := abs + len(needle)
+				overlap := false
+				for k := abs; k < end; k++ {
+					if consumed[k] {
+						overlap = true
+						break
+					}
+				}
+				// Ensure '@' is at start or preceded by whitespace/punctuation (not email like foo@bar).
+				validLeft := abs == 0
+				if !validLeft {
+					prev := lowerText[abs-1]
+					validLeft = !((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_')
+				}
+				validRight := end >= len(lowerText)
+				if !validRight {
+					next := lowerText[end]
+					validRight = !((next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') || next == '_' || next == '-')
+				}
+				if !overlap && validLeft && validRight {
+					for k := abs; k < end; k++ {
+						consumed[k] = true
+					}
+					seen[b.ID] = true
+					hits = append(hits, hit{pos: abs, m: spaceMention{BotID: b.ID, BotName: b.Name}})
+					break
+				}
+				idx = abs + len(needle)
+			}
+			if seen[b.ID] {
+				break
+			}
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
+	out := make([]spaceMention, 0, len(hits))
+	for _, h := range hits {
+		out = append(out, h.m)
+	}
+	return out
+}
+
+type spaceDispatchItem struct {
+	To   string `json:"to"`
+	Task string `json:"task"`
+}
+
+var dispatchBlockRe = regexp.MustCompile(`(?is)<dispatch>\s*(?:` + "```" + `(?:json)?\s*)?([\s\S]*?)(?:\s*` + "```" + `)?\s*</dispatch>`)
+
+// spaceDispatchDiag explains why a Lead's dispatch blocks produced no (or
+// fewer) runnable tasks, so the host can surface failures instead of dropping
+// them silently.
+type spaceDispatchDiag struct {
+	blocks         int      // number of <dispatch> blocks found in the output
+	invalidTargets []string // targets that did not resolve to a space member
+}
+
+func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchItem, spaceDispatchDiag) {
+	matches := dispatchBlockRe.FindAllStringSubmatch(text, -1)
+	diag := spaceDispatchDiag{blocks: len(matches)}
+	if len(matches) == 0 {
+		return nil, diag
+	}
+	memberSet := map[string]bool{}
+	for _, id := range sp.MemberBotIDs {
+		memberSet[id] = true
+	}
+	byName := map[string]string{}
+	for _, b := range bots {
+		if memberSet[b.ID] {
+			byName[strings.ToLower(strings.TrimSpace(b.Name))] = b.ID
+		}
+	}
+
+	var out []spaceDispatchItem
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		raw := strings.TrimSpace(m[1])
+		if raw == "" {
+			continue
+		}
+		var items []spaceDispatchItem
+		if err := json.Unmarshal([]byte(raw), &items); err != nil {
+			var single spaceDispatchItem
+			if err2 := json.Unmarshal([]byte(raw), &single); err2 == nil && single.To != "" {
+				items = []spaceDispatchItem{single}
+			} else {
+				continue
+			}
+		}
+		for _, it := range items {
+			target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(it.To), "@"))
+			task := strings.TrimSpace(it.Task)
+			if target == "" || task == "" {
+				continue
+			}
+			resolved := ""
+			if memberSet[target] {
+				resolved = target
+			} else if id, ok := byName[strings.ToLower(target)]; ok {
+				resolved = id
+			}
+			// Ignore unknown targets or self-dispatch to Leader.
+			if resolved == "" || resolved == spaceLeaderTargetID(sp) {
+				if resolved == "" {
+					diag.invalidTargets = append(diag.invalidTargets, target)
+				}
+				continue
+			}
+			out = append(out, spaceDispatchItem{To: resolved, Task: task})
+		}
+	}
+	return out, diag
+}
+
+func stripSpaceDispatchBlocks(text string) string {
+	return strings.TrimSpace(dispatchBlockRe.ReplaceAllString(text, ""))
+}
+
+// ------------------------------------------------------------ prompt & lazy hash sync
+
+func extractRecentSpaceDigest(events []Event, afterSeq, beforeSeq int64, maxItems int) string {
+	type line struct {
+		speaker string
+		body    string
+	}
+	// Group final bot text by runId for events after afterSeq (and strictly before beforeSeq if > 0).
+	botTexts := map[string]*strings.Builder{}
+	botNames := map[string]string{}
+	var order []struct {
+		kind  string
+		key   string
+		text  string
+		label string
+	}
+	seenRun := map[string]bool{}
+
+	for _, e := range events {
+		seq := eventSeq(e)
+		if seq <= afterSeq {
+			continue
+		}
+		if beforeSeq > 0 && seq >= beforeSeq {
+			continue
+		}
+		t, _ := e["type"].(string)
+		switch t {
+		case "user_message":
+			blocks, _ := e["blocks"].([]any)
+			var txt strings.Builder
+			for _, raw := range blocks {
+				if bm, ok := raw.(map[string]any); ok && bm["type"] == "text" {
+					if s, _ := bm["text"].(string); s != "" {
+						txt.WriteString(s)
+					}
+				}
+			}
+			s := strings.TrimSpace(txt.String())
+			if s != "" {
+				order = append(order, struct {
+					kind, key, text, label string
+				}{kind: "user", text: s, label: "用户"})
+			}
+		case "bot_run_start":
+			rid, _ := e["runId"].(string)
+			bname, _ := e["botName"].(string)
+			if rid != "" && !seenRun[rid] {
+				seenRun[rid] = true
+				botNames[rid] = bname
+				botTexts[rid] = &strings.Builder{}
+				order = append(order, struct {
+					kind, key, text, label string
+				}{kind: "bot", key: rid, label: bname})
+			}
+		case "message_delta":
+			rid, _ := e["runId"].(string)
+			if rid != "" {
+				if sb, ok := botTexts[rid]; ok {
+					if s, _ := e["text"].(string); s != "" {
+						sb.WriteString(s)
+					}
+				}
+			}
+		case "notice":
+			if s, _ := e["text"].(string); strings.TrimSpace(s) != "" {
+				order = append(order, struct {
+					kind, key, text, label string
+				}{kind: "notice", text: strings.TrimSpace(s), label: "系统通知"})
+			}
+		}
+	}
+
+	var lines []line
+	for _, it := range order {
+		if it.kind == "bot" {
+			sb := botTexts[it.key]
+			if sb == nil {
+				continue
+			}
+			cleaned := stripSpaceDispatchBlocks(sb.String())
+			if cleaned == "" {
+				continue
+			}
+			lines = append(lines, line{speaker: it.label, body: truncateRunes(cleaned, 1200)})
+		} else {
+			lines = append(lines, line{speaker: it.label, body: truncateRunes(it.text, 1200)})
+		}
+	}
+	if maxItems > 0 && len(lines) > maxItems {
+		lines = lines[len(lines)-maxItems:]
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, l := range lines {
+		b.WriteString(fmt.Sprintf("[%s]: %s\n\n", l.speaker, l.body))
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func truncateRunes(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
+}
+
+// spaceRulesText renders the "协作与记忆规则" block for a space member. It is
+// hashed into spacePromptHashes so resumed sessions re-receive the rules via
+// lazy sync whenever they change (e.g. a rules adjustment should reach existing
+// Leader sessions, not only freshly opened ones).
+func spaceRulesText(sp Space, sf SpaceFiles, bf BotFiles, isLead, isDedicatedLeader bool) string {
+	var b strings.Builder
+	if isLead {
+		if len(sp.MemberBotIDs) == 0 {
+			b.WriteString("- 本空间当前没有成员 Bot，所有任务由你直接完成，不需要输出 `<dispatch>`。\n")
+		} else {
+			b.WriteString("- 你是本空间的超管：核心职责是理解目标、拆解任务、在群聊里 `@成员` 派发协作并汇总结论，而不是亲自干活。\n")
+			b.WriteString("- **严禁替用户做决定（铁律）**：只要需求缺少关键前提（如风格、受众、设定、技术选型、范围或验收标准），**绝对禁止**自行脑补「默认设定」后直接派发执行；必须先在群聊里显式 `@你` 列出 2~4 个简明选项或待确认问题（结尾不要输出 `<dispatch>`），等用户拍板后再派发。\n")
+			b.WriteString("- **阶段确认与依赖顺序**：有前后依赖的多阶段任务（例如先出大纲/剧本，再做视觉/分镜/开发），不要把上下游硬塞进同一批并行派发；每一阶段产出后必须先 `@你` 审阅确认，用户同意后再进入下一阶段派发。\n")
+			b.WriteString("- **群聊 `@` 风格与 `@你` 提醒**：正文像真实群聊一样简洁自然——派活时在正文中自然提及 `@成员` 说明分工；凡是需要用户确认、选择、排版或最终拍板的地方，正文必须显式写 `@你`。\n")
+			b.WriteString("- 执行类工作（写代码、改文件、写长文、查资料、产出交付物）派发给专长匹配的成员完成；若现有成员都不合适，直接 `@你` 说明缺口，不要亲自顶上。\n")
+			b.WriteString("- 派发协议：确认需求清晰后，在回复**最末尾**附一个派发块（之后不要再输出任何文字），系统会唤醒对应成员执行并在完成后回传给你：\n")
+			b.WriteString("<dispatch>\n[{\"to\": \"<成员名称或botId>\", \"task\": \"清晰具体的子任务说明，带必要的上下文与验收标准\"}]\n</dispatch>\n")
+			b.WriteString("- `to` 必须逐字使用花名册中的成员名称或 botId，JSON 必须合法；无前后依赖的独立子任务才放在同一个派发块里并行。\n")
+			b.WriteString("- 收到成员回传后，整理简明要点并 `@你` 确认下一步，不要擅自连跳替用户拍板。\n")
+		}
+		b.WriteString(fmt.Sprintf("- **长产物优先落盘**：正式长交付物（剧本、设计方案、长文档等）优先写入空间目录（如 `outputs/` 下的 `.md` 文件），群聊里只发核心结论与相对文件链接（如 `[方案 v1](outputs/plan-v1.md)`），避免刷屏与截断。\n"))
+		b.WriteString(fmt.Sprintf("- 空间共享长期记忆路径：`%s`；空间章程路径：`%s`。作为空间超管，你是共享记忆的唯一维护者：当完成重要阶段决策或用户要求沉淀记忆时，请增量更新 MEMORY.md；仅在用户明确要求修改群规时才更新 SOUL.md。\n", sf.MemoryPath, sf.SoulPath))
+		if !isDedicatedLeader && bf.MemoryPath != "" {
+			b.WriteString(fmt.Sprintf("- 你的个人记忆路径：`%s`。\n", bf.MemoryPath))
+		}
+	} else {
+		b.WriteString("- 你是本空间的协作专家，请基于你的专长高质量完成当前指派或 `@` 提问，给出清晰、可验证的结论。\n")
+		b.WriteString("- 不要替用户做超出指派范围的重大假设；如发现关键歧义或需要用户拍板，请在回复中显式 `@你` 说明。\n")
+		b.WriteString("- **长产物优先落盘**：超过 500 字的正式交付物（剧本、方案、大纲、长文档等）优先写入空间目录（如 `outputs/` 下的 `.md` 文件），群聊回复里给出精简摘要与相对文件链接即可。\n")
+		b.WriteString("- 不要输出 `<dispatch>` 派发块（任务调度由超管负责）。\n")
+		b.WriteString(fmt.Sprintf("- 群共享记忆（只读参考）：`%s`，请不要直接修改群共享记忆，关键结论在回复中汇报给超管即可。\n", sf.MemoryPath))
+		b.WriteString(fmt.Sprintf("- 如需记录个人偏好/经验，可更新你自己的个人记忆：`%s`。\n", bf.MemoryPath))
+	}
+	return b.String()
+}
+
+type spacePromptHashes struct {
+	soulHash     string
+	memoryHash   string
+	rosterHash   string
+	botFilesHash string
+	rulesHash    string
+}
+
+func computeSpacePromptHashes(sp Space, sf SpaceFiles, bf BotFiles, isLead, isDedicatedLeader bool) spacePromptHashes {
+	return spacePromptHashes{
+		soulHash:     hashText(sf.Soul),
+		memoryHash:   hashText(sf.Memory),
+		rosterHash:   hashText(sf.Roster),
+		botFilesHash: hashText(bf.Soul + "\n---\n" + bf.Memory),
+		rulesHash:    hashText(spaceRulesText(sp, sf, bf, isLead, isDedicatedLeader)),
+	}
+}
+
+// buildSpaceMemberPrompt constructs either a full initial context injection (when
+// the ACP session is fresh) or a minimal lazy-synced delta prompt (injecting only
+// files whose hashes changed since the member's last wake + new messages).
+func buildSpaceMemberPrompt(
+	sp Space,
+	bot Bot,
+	sf SpaceFiles,
+	bf BotFiles,
+	ms SpaceMemberState,
+	hashes spacePromptHashes,
+	freshSession bool,
+	deltaDigest string,
+	source string,
+	instruction string,
+) string {
+	isLead := bot.ID == spaceLeaderTargetID(sp)
+	isDedicatedLeader := bot.ID == spaceLeaderBotID && effectiveLeaderMode(sp) == "agent"
+	var b strings.Builder
+
+	if freshSession {
+		b.WriteString("<space-context>\n")
+		b.WriteString(fmt.Sprintf("协作空间: %s (%s)\n", sp.Name, sp.ID))
+		if sp.Cwd != "" {
+			b.WriteString(fmt.Sprintf("当前执行工作目录（项目目录）: %s\n", sp.Cwd))
+		}
+		b.WriteString(fmt.Sprintf("协作空间资料目录: %s\n", sf.Dir))
+		b.WriteString(fmt.Sprintf("你的身份: %s (%s)", bot.Name, bot.ID))
+		if isLead {
+			b.WriteString(" — 本空间超级管理员 Bot（Leader）\n")
+		} else {
+			b.WriteString(" — 本空间协作专家\n")
+		}
+
+		if !isDedicatedLeader {
+			b.WriteString("\n## 你的个人身份 (Bot SOUL.md)\n")
+			if s := strings.TrimSpace(bf.Soul); s != "" {
+				b.WriteString(s + "\n")
+			} else {
+				b.WriteString("（未配置）\n")
+			}
+			b.WriteString("\n## 你的个人长期记忆 (Bot MEMORY.md)\n")
+			if s := strings.TrimSpace(bf.Memory); s != "" {
+				b.WriteString(s + "\n")
+			} else {
+				b.WriteString("（暂无）\n")
+			}
+		}
+
+		b.WriteString("\n## 协作空间章程 (Space SOUL.md)\n")
+		b.WriteString(strings.TrimSpace(sf.Soul) + "\n")
+
+		b.WriteString("\n## 协作空间共享记忆 (Space MEMORY.md)\n")
+		b.WriteString(strings.TrimSpace(sf.Memory) + "\n")
+
+		b.WriteString("\n## 成员花名册 (Space ROSTER.md)\n")
+		b.WriteString(strings.TrimSpace(sf.Roster) + "\n")
+
+		b.WriteString("\n## 协作与记忆规则\n")
+		b.WriteString(spaceRulesText(sp, sf, bf, isLead, isDedicatedLeader))
+		b.WriteString("</space-context>\n\n")
+	} else {
+		// Lazy incremental sync: inject ONLY changed files!
+		var updates strings.Builder
+		if hashes.rosterHash != ms.RosterHash {
+			updates.WriteString("### 成员花名册已更新 (ROSTER.md)\n")
+			updates.WriteString(strings.TrimSpace(sf.Roster) + "\n\n")
+		}
+		if hashes.soulHash != ms.SoulHash {
+			updates.WriteString("### 协作空间章程已更新 (Space SOUL.md)\n")
+			updates.WriteString(strings.TrimSpace(sf.Soul) + "\n\n")
+		}
+		if hashes.memoryHash != ms.MemoryHash {
+			updates.WriteString("### 协作空间共享记忆已更新 (Space MEMORY.md)\n")
+			updates.WriteString(strings.TrimSpace(sf.Memory) + "\n\n")
+		}
+		if hashes.rulesHash != ms.RulesHash {
+			updates.WriteString("### 协作与记忆规则已更新（以本次为准）\n")
+			updates.WriteString(spaceRulesText(sp, sf, bf, isLead, isDedicatedLeader) + "\n\n")
+		}
+		if !isDedicatedLeader && hashes.botFilesHash != ms.BotFilesHash {
+			updates.WriteString("### 你的个人设定/记忆已更新\n")
+			updates.WriteString(strings.TrimSpace(bf.Soul) + "\n\n" + strings.TrimSpace(bf.Memory) + "\n\n")
+		}
+		if updates.Len() > 0 {
+			b.WriteString("<space-context-update>\n")
+			b.WriteString(updates.String())
+			b.WriteString("</space-context-update>\n\n")
+		}
+	}
+
+	if strings.TrimSpace(deltaDigest) != "" {
+		b.WriteString("<space-recent-messages>\n")
+		b.WriteString(deltaDigest)
+		b.WriteString("\n</space-recent-messages>\n\n")
+	}
+
+	switch source {
+	case "mention":
+		b.WriteString("【用户在群聊中显式 @ 了你】\n")
+	case "lead":
+		b.WriteString("【用户向协作空间发来了新消息，你是超管。严禁替用户做决定或脑补默认设定：如果需求有未明确的关键选项/风格/方向，先用 @你 给出简明选项让用户拍板（不要输出 <dispatch>）；只有在需求已明确时，才在群聊里说明分工并在末尾用 <dispatch> 派发给成员】\n")
+	case "dispatch":
+		b.WriteString("【Lead Agent 向你派发了协作任务】\n")
+	case "callback":
+		b.WriteString("【成员协作结果已回报，请你汇总并决定直接回复用户或继续下一步】\n")
+	case "summarize":
+		b.WriteString(fmt.Sprintf("【请整理近期群聊中的关键决策、约定与结论，增量写入群共享记忆 `%s`，并简短汇报更新了哪些内容】\n", sf.MemoryPath))
+	}
+	b.WriteString(strings.TrimSpace(instruction))
+	return b.String()
+}
+
+// ------------------------------------------------------------ sidecar session & execution
+
+func extractModelFromConfigOptions(opts []any, overrideValue string) string {
+	for _, raw := range opts {
+		opt, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := opt["id"].(string)
+		cat, _ := opt["category"].(string)
+		if cat != "model" && !strings.Contains(strings.ToLower(id), "model") {
+			continue
+		}
+		target := strings.TrimSpace(overrideValue)
+		if target == "" {
+			if cur, ok := opt["currentValue"].(string); ok {
+				target = strings.TrimSpace(cur)
+			}
+		}
+		if target == "" {
+			return ""
+		}
+		if rawItems, ok := opt["options"].([]any); ok {
+			for _, item := range rawItems {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				if nested, ok := m["options"].([]any); ok {
+					for _, sub := range nested {
+						sm, ok := sub.(map[string]any)
+						if !ok {
+							continue
+						}
+						if v, _ := sm["value"].(string); v == target {
+							if n, _ := sm["name"].(string); strings.TrimSpace(n) != "" {
+								return strings.TrimSpace(n)
+							}
+							return target
+						}
+					}
+					continue
+				}
+				if v, _ := m["value"].(string); v == target {
+					if n, _ := m["name"].(string); strings.TrimSpace(n) != "" {
+						return strings.TrimSpace(n)
+					}
+					return target
+				}
+			}
+		}
+		return target
+	}
+	return strings.TrimSpace(overrideValue)
+}
+
+// connectSpaceSession opens (or resumes) the ACP session for a bot inside a
+// space. It performs no runtime-state mutation: the caller settles the claimed
+// session entry atomically together with run registration.
+func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID string, bot Bot) (resumed bool, acpSessionID string, modelName string, err error) {
+	a, ok := h.agent(bot.AgentID)
+	if !ok {
+		return false, "", "", fmt.Errorf("Bot「%s」绑定的 Agent 不存在：%s", bot.Name, bot.AgentID)
+	}
+	if !a.Available {
+		return false, "", "", fmt.Errorf("没有找到 %s 的命令行（%s）", a.Name, a.Probe)
+	}
+
+	sc, scErr := h.sidecar()
+	var openRes struct {
+		AcpSessionID  string `json:"acpSessionId"`
+		Resumed       bool   `json:"resumed"`
+		ConfigOptions []any  `json:"configOptions"`
+	}
+	if scErr == nil {
+		openCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		defer cancel()
+		sessionCwd := sp.Cwd
+		if sessionCwd == "" || !isDir(sessionCwd) {
+			sessionCwd = sp.Dir
+		}
+		if sessionCwd == "" || !isDir(sessionCwd) {
+			sessionCwd = h.scratchDir()
+		}
+		ms := h.spaces.memberState(sp.ID, sessionID, bot.ID)
+		params := map[string]any{
+			"key":       spaceSessionKey(sp.ID, sessionID, bot.ID),
+			"agent":     map[string]any{"id": a.ID, "command": a.Command, "args": a.Args, "env": h.effectiveAgentEnv(a)},
+			"cwd":       sessionCwd,
+			"autoAllow": h.effectiveSpaceAutoAllow(sp, bot),
+		}
+		if ms.AcpSessionID != "" {
+			params["resumeId"] = ms.AcpSessionID
+		}
+		if err := sc.call(openCtx, "open", params, &openRes); err != nil {
+			scErr = friendlyError(a, err)
+		} else if bot.ModelConfigID != "" && bot.ModelValue != "" {
+			_ = sc.call(openCtx, "setConfig", map[string]any{
+				"key":      spaceSessionKey(sp.ID, sessionID, bot.ID),
+				"configId": bot.ModelConfigID,
+				"value":    bot.ModelValue,
+			}, nil)
+		}
+	}
+	if scErr != nil {
+		return false, "", "", scErr
+	}
+	h.spaces.setMemberState(sp.ID, sessionID, bot.ID, func(ms *SpaceMemberState) {
+		ms.AcpSessionID = openRes.AcpSessionID
+	})
+	resolvedModel := extractModelFromConfigOptions(openRes.ConfigOptions, bot.ModelValue)
+	return openRes.Resumed, openRes.AcpSessionID, resolvedModel, nil
+}
+
+func (h *Host) closeSpaceMemberSession(spaceID, sessionID, botID string) {
+	key := spaceSessionKey(spaceID, sessionID, botID)
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.failSpaceQueue(spaceID, sessionID, botID, "成员会话已关闭")
+	h.spaceMu.Lock()
+	wasLive := false
+	var run *spaceRun
+	if rt, ok := h.spaceRuntimes[runKey]; ok {
+		if sess, exists := rt.sessions[botID]; exists {
+			wasLive = true
+			run = sess.activeRun
+			delete(rt.sessions, botID)
+		}
+	}
+	h.spaceMu.Unlock()
+	if run != nil {
+		// Compensate the interrupted run so replays don't render it as
+		// forever-streaming after the member is removed or replaced.
+		h.emitSpace(runKey, Event{
+			"type":       "bot_run_end",
+			"runId":      run.runID,
+			"botId":      run.botID,
+			"botName":    run.botName,
+			"stopReason": "error",
+			"error":      "成员会话已关闭",
+			"t":          now(),
+		})
+		if run.batchID != "" {
+			h.recordBatchFailure(spaceID, sessionID, run.batchID, run.runID, "成员会话已关闭")
+		}
+	}
+	if wasLive {
+		if sc, err := h.sidecar(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			_ = sc.call(ctx, "close", map[string]any{"key": key}, nil)
+			cancel()
+		}
+	}
+}
+
+var spaceDefaultSessionNameRe = regexp.MustCompile(`^会话 \d+$`)
+
+func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, blocks []Block) error {
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return errors.New("协作空间不存在")
+	}
+	if len(blocks) == 0 {
+		return errors.New("消息不能为空")
+	}
+	sess, _, err := h.resolveSpaceSession(sp, sessionID)
+	if err != nil {
+		return err
+	}
+	sessionID = sess.ID
+	runKey := spaceRunKey(spaceID, sessionID)
+	var textParts []string
+	var extraBlocks []Block
+	for _, b := range blocks {
+		if b["type"] == "text" {
+			if s, _ := b["text"].(string); s != "" {
+				textParts = append(textParts, s)
+			}
+		} else {
+			extraBlocks = append(extraBlocks, b)
+		}
+	}
+	text := strings.TrimSpace(strings.Join(textParts, "\n"))
+
+	mentionables := make([]Bot, 0, len(sp.MemberBotIDs)+1)
+	if leaderBot, _, _, lok := h.resolveSpaceActor(sp, spaceLeaderBotID); lok {
+		mentionables = append(mentionables, leaderBot)
+	}
+	for _, id := range sp.MemberBotIDs {
+		if b, ok := h.botByID(id); ok {
+			mentionables = append(mentionables, b)
+		}
+	}
+	mentions := parseSpaceMentions(text, mentionables)
+
+	userEv := Event{
+		"type":   "user_message",
+		"id":     newID(),
+		"blocks": blocks,
+		"t":      now(),
+	}
+	if len(mentions) > 0 {
+		userEv["mentions"] = mentions
+	}
+	stamped := h.emitSpace(runKey, userEv)
+	var msgSeq int64
+	if len(stamped) > 0 {
+		msgSeq = eventSeq(stamped[len(stamped)-1])
+	}
+
+	// Auto-name a default-named session from its first user message.
+	if spaceDefaultSessionNameRe.MatchString(sess.Name) {
+		if title := oneLine(text, 24); title != "" {
+			_, _ = h.spaces.renameSession(spaceID, sessionID, title)
+		}
+	}
+	updated, _ := h.spaces.update(spaceID, func(s *Space) {
+		s.UpdatedAt = now()
+		if p := oneLine(text, 80); p != "" {
+			s.Preview = p
+		}
+	})
+	h.pushSpaceMeta(updated)
+
+	// Routing: explicit @ mentions go directly to mentioned actors; otherwise default to Leader Agent.
+	if len(mentions) > 0 {
+		for _, m := range mentions {
+			targetID := m.BotID
+			go h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, targetID, "run-"+newID(), "mention", text, extraBlocks, 0, "", "", msgSeq)
+		}
+		return nil
+	}
+
+	leadID := spaceLeaderTargetID(sp)
+	if leadID == "" {
+		return errors.New("协作空间没有可用的 Leader Agent")
+	}
+	go h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, leadID, "run-"+newID(), "lead", text, extraBlocks, 0, "", "", msgSeq)
+	return nil
+}
+
+func (h *Host) invokeSpaceBot(
+	ctx context.Context,
+	spaceID, sessionID, botID, runID, source, instruction string,
+	extraBlocks []Block,
+	hop int,
+	batchID, dispatchedBy string,
+	triggerSeq int64,
+) {
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return
+	}
+	if runID == "" {
+		runID = "run-" + newID()
+	}
+	runKey := spaceRunKey(spaceID, sessionID)
+	bot, isLead, isDedicatedLeader, ok := h.resolveSpaceActor(sp, botID)
+	if !ok {
+		h.emitSpace(runKey, Event{"type": "notice", "level": "error", "text": fmt.Sprintf("成员不存在：%s", botID), "t": now()})
+		h.recordBatchFailure(spaceID, sessionID, batchID, runID, "成员不存在")
+		return
+	}
+	agentName := bot.AgentID
+	if a, aok := h.agent(bot.AgentID); aok {
+		agentName = a.Name
+	}
+
+	sf, err := h.ensureSpaceFiles(sp)
+	if err != nil {
+		h.emitSpace(runKey, Event{"type": "notice", "level": "error", "text": err.Error(), "t": now()})
+		h.recordBatchFailure(spaceID, sessionID, batchID, runID, err.Error())
+		return
+	}
+	var bf BotFiles
+	if !isDedicatedLeader {
+		bf, err = h.ensureBotFiles(bot.ID)
+		if err != nil {
+			h.emitSpace(runKey, Event{"type": "notice", "level": "error", "text": err.Error(), "t": now()})
+			h.recordBatchFailure(spaceID, sessionID, batchID, runID, err.Error())
+			return
+		}
+	}
+
+	// Atomically claim the member's session. A busy member enqueues the request
+	// instead of dropping it, so user messages, dispatches and callbacks all
+	// survive an ongoing turn.
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	cancelGen := rt.cancelGen
+	sess := rt.sessions[botID]
+	if sess != nil && (sess.activeRun != nil || sess.connecting != nil || sess.status == "running") {
+		if len(sess.queue) >= maxSpaceQueue {
+			h.spaceMu.Unlock()
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("@%s 的任务队列已满（%d 项），本次请求被丢弃", bot.Name, len(sess.queue)),
+				"t":     now(),
+			})
+			h.recordBatchFailure(spaceID, sessionID, batchID, runID, "任务队列已满")
+			return
+		}
+		sess.queue = append(sess.queue, &spaceInvoke{
+			spaceID:      spaceID,
+			sessionID:    sessionID,
+			botID:        botID,
+			runID:        runID,
+			source:       source,
+			instruction:  instruction,
+			extraBlocks:  extraBlocks,
+			hop:          hop,
+			batchID:      batchID,
+			dispatchedBy: dispatchedBy,
+			triggerSeq:   triggerSeq,
+		})
+		h.spaceMu.Unlock()
+		h.emitSpace(runKey, Event{
+			"type":  "notice",
+			"level": "info",
+			"text":  fmt.Sprintf("@%s 正在执行上一项任务，本次请求已排队（第 %d 位）", bot.Name, len(sess.queue)),
+			"t":     now(),
+		})
+		h.pushSpaceLive(spaceID, sessionID)
+		return
+	}
+	wasReady := false
+	readySessionID := ""
+	if sess == nil {
+		sess = &spaceMemberSession{
+			botID:      botID,
+			status:     "connecting",
+			connecting: make(chan struct{}),
+			pending:    map[string]bool{},
+		}
+		rt.sessions[botID] = sess
+	} else {
+		wasReady = sess.status == "ready" && sess.acpSessionID != ""
+		if wasReady {
+			readySessionID = sess.acpSessionID
+		}
+		sess.status = "connecting"
+		sess.errMsg = ""
+		sess.connectErr = nil
+		sess.connecting = make(chan struct{})
+	}
+	h.spaceMu.Unlock()
+	h.pushSpaceLive(spaceID, sessionID)
+	claimed := sess
+
+	resumed := wasReady
+	openSessionID := readySessionID
+	openModel := ""
+	var connErr error
+	if !wasReady {
+		resumed, openSessionID, openModel, connErr = h.connectSpaceSession(ctx, sp, sessionID, bot)
+	}
+	if connErr != nil {
+		// Settle the claim as failed, then report and drain queued requests —
+		// connect failures are usually persistent (agent missing, CLI absent),
+		// so retry-looping the queue would only spam errors.
+		h.spaceMu.Lock()
+		if sess.connecting != nil {
+			sess.status = "error"
+			sess.errMsg = connErr.Error()
+			sess.connectErr = connErr
+			close(sess.connecting)
+			sess.connecting = nil
+		}
+		h.spaceMu.Unlock()
+		h.pushSpaceLive(spaceID, sessionID)
+		h.emitSpace(runKey, Event{
+			"type":      "bot_run_start",
+			"runId":     runID,
+			"botId":     bot.ID,
+			"botName":   bot.Name,
+			"agentId":   bot.AgentID,
+			"agentName": agentName,
+			"isLead":    isLead,
+			"source":    source,
+			"task":      oneLine(instruction, 120),
+			"t":         now(),
+		})
+		h.emitSpace(runKey, Event{
+			"type":       "bot_run_end",
+			"runId":      runID,
+			"botId":      bot.ID,
+			"botName":    bot.Name,
+			"stopReason": "error",
+			"error":      connErr.Error(),
+			"t":          now(),
+		})
+		h.recordBatchFailure(spaceID, sessionID, batchID, runID, connErr.Error())
+		h.failSpaceQueue(spaceID, sessionID, botID, connErr.Error())
+		return
+	}
+
+	// Build prompt with lazy hash sync + delta messages.
+	ms := h.spaces.memberState(spaceID, sessionID, bot.ID)
+	hashes := computeSpacePromptHashes(sp, sf, bf, isLead, isDedicatedLeader)
+	freshSession := !resumed || ms.RosterHash == ""
+	allEvents := h.spaces.transcript(runKey)
+	afterSeq := ms.LastSeenSeq
+	beforeSeq := int64(0)
+	digestLimit := 16
+	switch source {
+	case "mention", "lead":
+		beforeSeq = triggerSeq
+	case "summarize":
+		// Summarize must see recent history regardless of the leader's own read
+		// cursor: right after a turn LastSeenSeq == latestSeq, which used to
+		// produce an empty digest and pointless summarize runs.
+		afterSeq = 0
+		beforeSeq = triggerSeq
+		digestLimit = 40
+	}
+	if freshSession {
+		afterSeq = 0
+	}
+	digest := extractRecentSpaceDigest(allEvents, afterSeq, beforeSeq, digestLimit)
+
+	promptText := buildSpaceMemberPrompt(sp, bot, sf, bf, ms, hashes, freshSession, digest, source, instruction)
+	promptBlocks := append([]Block{{"type": "text", "text": promptText}}, extraBlocks...)
+
+	// Register active run & emit bot_run_start.
+	run := &spaceRun{
+		runID:        runID,
+		spaceID:      spaceID,
+		sessionID:    sessionID,
+		botID:        bot.ID,
+		botName:      bot.Name,
+		isLead:       isLead,
+		source:       source,
+		task:         instruction,
+		hop:          hop,
+		batchID:      batchID,
+		dispatchedBy: dispatchedBy,
+		startedAt:    now(),
+		triggerSeq:   triggerSeq,
+		extraBlocks:  extraBlocks,
+		cancelGen:    cancelGen,
+	}
+
+	// Settle the connect result and register the run in ONE critical section so
+	// no other invoke can slip in between "ready" and "running".
+	h.spaceMu.Lock()
+	rt = h.spaceRuntimeLocked(runKey)
+	registered := false
+	if rt.cancelGen == cancelGen {
+		sess = rt.sessions[bot.ID]
+		if sess == claimed {
+			sess.status = "running"
+			sess.errMsg = ""
+			sess.acpSessionID = openSessionID
+			if openModel != "" {
+				sess.model = openModel
+			}
+			if sess.connecting != nil {
+				close(sess.connecting)
+				sess.connecting = nil
+			}
+			sess.activeRun = run
+			registered = true
+		}
+	} else if sess == claimed {
+		// Cancelled while preparing: release the claim so the member stays usable.
+		if sess.acpSessionID != "" {
+			sess.status = "ready"
+			sess.errMsg = ""
+		}
+		if sess.connecting != nil {
+			close(sess.connecting)
+			sess.connecting = nil
+		}
+	}
+	h.spaceMu.Unlock()
+	if !registered {
+		// The claimed session was closed (member removed / space deleted) and
+		// possibly replaced by another claim in between; do not touch it.
+		return
+	}
+
+	latestSeq := h.spaces.latestSeq(runKey)
+	if triggerSeq > latestSeq {
+		latestSeq = triggerSeq
+	}
+	h.spaces.setMemberState(spaceID, sessionID, bot.ID, func(s *SpaceMemberState) {
+		if openSessionID != "" {
+			s.AcpSessionID = openSessionID
+		}
+		s.LastSeenSeq = latestSeq
+		s.SoulHash = hashes.soulHash
+		s.MemoryHash = hashes.memoryHash
+		s.RosterHash = hashes.rosterHash
+		s.BotFilesHash = hashes.botFilesHash
+		s.RulesHash = hashes.rulesHash
+	})
+
+	startEv := Event{
+		"type":      "bot_run_start",
+		"runId":     runID,
+		"botId":     bot.ID,
+		"botName":   bot.Name,
+		"agentId":   bot.AgentID,
+		"agentName": agentName,
+		"isLead":    run.isLead,
+		"source":    source,
+		"t":         run.startedAt,
+	}
+	if source == "dispatch" {
+		startEv["task"] = oneLine(instruction, 140)
+		startEv["dispatchedBy"] = dispatchedBy
+	}
+	h.emitSpace(runKey, startEv)
+	h.pushSpaceLive(spaceID, sessionID)
+
+	sc, err := h.sidecar()
+	if err == nil {
+		err = sc.call(ctx, "prompt", map[string]any{
+			"key":    spaceSessionKey(spaceID, sessionID, bot.ID),
+			"blocks": promptBlocks,
+		}, nil)
+	}
+	if err != nil {
+		h.finishSpaceRun(spaceID, sessionID, bot.ID, Event{"type": "turn_end", "stopReason": "error", "error": err.Error()})
+	}
+}
+
+func (h *Host) spaceAgentEvents(spaceID, sessionID, botID string, events []Event) {
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return
+	}
+	runKey := spaceRunKey(spaceID, sessionID)
+	liveChanged := false
+	var keep []Event
+	var turnEnd Event
+
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	var sess *spaceMemberSession
+	var run *spaceRun
+	if rt != nil {
+		sess = rt.sessions[botID]
+		if sess != nil {
+			run = sess.activeRun
+		}
+	}
+	runID := ""
+	botName := h.botDisplayName(botID)
+	if botID == spaceLeaderBotID {
+		botName = h.spaceLeaderDisplayName(sp)
+	}
+	if run != nil {
+		runID = run.runID
+		botName = run.botName
+	} else if sess != nil && sess.lastRun != nil {
+		// The agent kept streaming after its run ended (post-turn
+		// continuation): stamp late output with the finished run's id so the
+		// transcript can still attach it to that run's bubble.
+		runID = sess.lastRun.runID
+		botName = sess.lastRun.botName
+	}
+
+	for _, e := range events {
+		e["t"] = now()
+		if runID != "" {
+			e["runId"] = runID
+		}
+		e["botId"] = botID
+		e["botName"] = botName
+		t, _ := e["type"].(string)
+		switch t {
+		case "config_update":
+			if sess != nil {
+				if opts, ok := e["configOptions"].([]any); ok {
+					if m := extractModelFromConfigOptions(opts, ""); m != "" && m != sess.model {
+						sess.model = m
+						liveChanged = true
+					}
+				}
+			}
+			continue
+		case "mode_update", "commands_update", "usage", "raw", "session_info":
+			continue
+		case "message_delta":
+			if run != nil {
+				if s, _ := e["text"].(string); s != "" {
+					run.textBuf.WriteString(s)
+				}
+			}
+		case "tool_call":
+			if run != nil {
+				run.toolCalls++
+			}
+		case "permission_request":
+			if sess != nil {
+				if rid, ok := e["requestId"].(string); ok {
+					sess.pending[rid] = true
+					liveChanged = true
+				}
+			}
+		case "permission_resolved":
+			if sess != nil {
+				if rid, ok := e["requestId"].(string); ok {
+					delete(sess.pending, rid)
+					liveChanged = true
+				}
+			}
+		case "turn_end":
+			turnEnd = e
+			continue
+		}
+		keep = append(keep, e)
+	}
+	if len(keep) > 0 && sess != nil {
+		sess.lastAgentEventAt = now()
+	}
+	h.spaceMu.Unlock()
+
+	if len(keep) > 0 {
+		h.emitSpace(spaceRunKey(spaceID, sessionID), keep...)
+	}
+	if turnEnd != nil {
+		h.finishSpaceRun(spaceID, sessionID, botID, turnEnd)
+	} else if liveChanged {
+		h.pushSpaceLive(spaceID, sessionID)
+	}
+}
+
+func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	var run *spaceRun
+	curCancelGen := 0
+	if rt != nil {
+		curCancelGen = rt.cancelGen
+		if sess, ok := rt.sessions[botID]; ok {
+			run = sess.activeRun
+			sess.activeRun = nil
+			if run != nil {
+				sess.lastRun = run
+			}
+			if sess.status == "running" {
+				sess.status = "ready"
+			}
+			sess.pending = map[string]bool{}
+			if run != nil && run.textBuf.Len() > 0 {
+				sess.autoRetryUsed = false
+			}
+		}
+	}
+	h.spaceMu.Unlock()
+
+	if run == nil {
+		h.pushSpaceLive(spaceID, sessionID)
+		h.pumpSpaceQueue(spaceID, sessionID, botID)
+		return
+	}
+
+	stopReason, _ := turnEnd["stopReason"].(string)
+	errMsg, _ := turnEnd["error"].(string)
+	durationMs := int64(0)
+	if run.startedAt > 0 {
+		durationMs = now() - run.startedAt
+	}
+	endEv := Event{
+		"type":       "bot_run_end",
+		"runId":      run.runID,
+		"botId":      run.botID,
+		"botName":    run.botName,
+		"stopReason": stopReason,
+		"t":          now(),
+	}
+	if errMsg != "" {
+		endEv["error"] = errMsg
+	}
+	if durationMs > 0 {
+		endEv["durationMs"] = durationMs
+	}
+	h.emitSpace(runKey, endEv)
+
+	// Refresh member's LastSeenSeq to include its own output.
+	latestSeq := h.spaces.latestSeq(runKey)
+	h.spaces.setMemberState(spaceID, sessionID, botID, func(s *SpaceMemberState) {
+		if latestSeq > s.LastSeenSeq {
+			s.LastSeenSeq = latestSeq
+		}
+	})
+
+	// A forced kill (silence watchdog or double-stop) disposed the agent-side
+	// session; drop the persisted resume id so the next invoke starts a fresh
+	// session instead of resuming a likely-wedged one.
+	if forced, _ := turnEnd["forced"].(bool); forced {
+		h.spaces.setMemberState(spaceID, sessionID, botID, func(s *SpaceMemberState) {
+			s.AcpSessionID = ""
+		})
+	}
+
+	// Update space preview from clean bot response text.
+	rawOutput := run.textBuf.String()
+	cleanOutput := stripSpaceDispatchBlocks(rawOutput)
+	h.spaces.update(spaceID, func(sp *Space) {
+		sp.UpdatedAt = now()
+		if p := oneLine(cleanOutput, 80); p != "" {
+			sp.Preview = run.botName + ": " + p
+		}
+	})
+	if p := oneLine(cleanOutput, 80); p != "" {
+		// Keep the trailing "名字: " off the preview when a turn produced no
+		// output (e.g. a short-circuited empty end_turn).
+		_ = h.spaces.updateSessionPreview(spaceID, sessionID, run.botName+": "+p)
+	}
+	h.pushSpaceLive(spaceID, sessionID)
+
+	// If cancelled globally, do not orchestrate further hops.
+	if run.cancelGen != curCancelGen || stopReason == "cancelled" {
+		return
+	}
+
+	// Short-circuited empty turn: a sub-second end_turn with no text and no
+	// tool calls is the signature of an agent that resolved a prompt received
+	// while its previous turn was still streaming (CodeBuddy answers mid-turn
+	// prompts this way and replies later via out-of-band updates). Surface it
+	// instead of leaving a silent empty bubble, and retry once if the late
+	// reply never shows up.
+	if stopReason == "end_turn" && errMsg == "" && run.textBuf.Len() == 0 && run.toolCalls == 0 &&
+		durationMs > 0 && durationMs < 5_000 && run.batchID == "" &&
+		(run.source == "mention" || run.source == "lead") {
+		endAt := now()
+		h.emitSpace(runKey, Event{
+			"type":  "notice",
+			"level": "info",
+			"text": fmt.Sprintf("@%s 本次回复为空（%dms 内 end_turn）：它上一回合可能仍在后台执行，回复或将稍后到达；若持续无输出将自动重试一次",
+				run.botName, durationMs),
+			"t": endAt,
+		})
+		h.scheduleSpaceEmptyRetry(run, endAt)
+	}
+
+	// 1) If this was a Worker run inside a dispatch batch, report back to the batch.
+	if run.batchID != "" {
+		h.completeBatchWorker(spaceID, sessionID, run.batchID, run.runID, cleanOutput, errMsg)
+		h.pumpSpaceQueue(spaceID, sessionID, botID)
+		return
+	}
+
+	// 2) If this was Lead finishing cleanly, inspect for structured <dispatch> directives.
+	if run.isLead && stopReason == "end_turn" {
+		sp, ok := h.spaces.get(spaceID)
+		if !ok {
+			return
+		}
+		dispatches, diag := parseSpaceDispatches(rawOutput, sp, h.getSettings().Bots)
+		for _, name := range diag.invalidTargets {
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("派发目标「%s」不是本空间成员，已忽略（Leader 需使用花名册中的成员名称或 botId）", name),
+				"t":     now(),
+			})
+		}
+		if len(dispatches) == 0 {
+			if diag.blocks > 0 {
+				h.emitSpace(runKey, Event{
+					"type":  "notice",
+					"level": "warn",
+					"text":  fmt.Sprintf("检测到 %d 个 <dispatch> 派发块，但未解析出有效任务：to 必须是成员名称或 botId、task 不能为空、JSON 需合法", diag.blocks),
+					"t":     now(),
+				})
+			}
+			h.pumpSpaceQueue(spaceID, sessionID, botID)
+			return
+		}
+		if run.hop >= maxSpaceHops {
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("已达到单轮协作调度上限（%d 跳），已停止继续派发，请人工指示下一步", maxSpaceHops),
+				"t":     now(),
+			})
+			h.pumpSpaceQueue(spaceID, sessionID, botID)
+			return
+		}
+
+		batchID := "batch-" + newID()
+		type plannedWorker struct {
+			runID string
+			item  spaceDispatchItem
+		}
+		planned := make([]plannedWorker, 0, len(dispatches))
+		batch := &spaceDispatchBatch{
+			id:        batchID,
+			spaceID:   spaceID,
+			sessionID: sessionID,
+			hop:       run.hop + 1,
+			cancelGen: curCancelGen,
+			results:   map[string]*spaceDispatchResult{},
+		}
+		for _, d := range dispatches {
+			wid := "run-" + newID()
+			planned = append(planned, plannedWorker{runID: wid, item: d})
+			batch.results[wid] = &spaceDispatchResult{
+				botID:   d.To,
+				botName: h.botDisplayName(d.To),
+				task:    d.Task,
+			}
+			batch.order = append(batch.order, wid)
+		}
+
+		h.spaceMu.Lock()
+		rt2 := h.spaceRuntimeLocked(runKey)
+		if rt2.cancelGen != curCancelGen {
+			h.spaceMu.Unlock()
+			return
+		}
+		rt2.batches[batchID] = batch
+		h.spaceMu.Unlock()
+
+		// Record structured dispatch event for clean UI cards & reload fidelity.
+		dispatchEntries := make([]map[string]any, 0, len(dispatches))
+		for _, p := range planned {
+			dispatchEntries = append(dispatchEntries, map[string]any{
+				"runId":   p.runID,
+				"botId":   p.item.To,
+				"botName": h.botDisplayName(p.item.To),
+				"task":    p.item.Task,
+			})
+		}
+		h.emitSpace(runKey, Event{
+			"type":       "space_dispatch",
+			"runId":      run.runID,
+			"botId":      run.botID,
+			"botName":    run.botName,
+			"batchId":    batchID,
+			"dispatches": dispatchEntries,
+			"t":          now(),
+		})
+
+		// Launch each dispatched Worker bot.
+		seq := h.spaces.latestSeq(runKey)
+		for _, p := range planned {
+			pw := p
+			go h.invokeSpaceBot(
+				context.Background(),
+				spaceID,
+				sessionID,
+				pw.item.To,
+				pw.runID,
+				"dispatch",
+				pw.item.Task,
+				nil,
+				run.hop+1,
+				batchID,
+				run.botName,
+				seq,
+			)
+		}
+	}
+
+	h.pumpSpaceQueue(spaceID, sessionID, botID)
+}
+
+// scheduleSpaceEmptyRetry re-invokes a member whose run ended as a
+// short-circuited empty end_turn. Mid-turn prompts are either queued inside
+// the agent (a late reply will stream in on its own) or silently dropped; if
+// after a grace period nothing has arrived and the member is still idle, the
+// prompt was dropped, so send it again — once, with a fresh run and prompt.
+func (h *Host) scheduleSpaceEmptyRetry(run *spaceRun, endAt int64) {
+	const emptyRetryDelay = 15 * time.Second
+	time.AfterFunc(emptyRetryDelay, func() {
+		runKey := spaceRunKey(run.spaceID, run.sessionID)
+		h.spaceMu.Lock()
+		rt := h.spaceRuntimes[runKey]
+		var sess *spaceMemberSession
+		if rt != nil && rt.cancelGen == run.cancelGen {
+			sess = rt.sessions[run.botID]
+		}
+		skip := sess == nil || sess.activeRun != nil || sess.connecting != nil ||
+			sess.status == "running" || len(sess.queue) > 0 || sess.autoRetryUsed ||
+			sess.lastAgentEventAt > endAt
+		h.spaceMu.Unlock()
+		if skip {
+			// A newer turn took over or the late reply is already streaming.
+			return
+		}
+		h.spaceMu.Lock()
+		sess.autoRetryUsed = true
+		h.spaceMu.Unlock()
+		h.emitSpace(runKey, Event{
+			"type":  "notice",
+			"level": "info",
+			"text":  fmt.Sprintf("@%s 空回复后持续无输出，已自动重试「%s」", run.botName, oneLine(run.task, 60)),
+			"t":     now(),
+		})
+		h.pushSpaceLive(run.spaceID, run.sessionID)
+		go h.invokeSpaceBot(context.Background(), run.spaceID, run.sessionID, run.botID, "run-"+newID(),
+			run.source, run.task, run.extraBlocks, run.hop, run.batchID, run.dispatchedBy, run.triggerSeq)
+	})
+}
+
+func (h *Host) recordBatchFailure(spaceID, sessionID, batchID, runID, errMsg string) {
+	if batchID == "" || runID == "" {
+		return
+	}
+	h.completeBatchWorker(spaceID, sessionID, batchID, runID, "", errMsg)
+}
+
+// pumpSpaceQueue starts the next queued invoke for a member whose run just
+// finished. One item at a time; the following item is pumped when that run ends.
+func (h *Host) pumpSpaceQueue(spaceID, sessionID, botID string) {
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[spaceRunKey(spaceID, sessionID)]
+	var next *spaceInvoke
+	if rt != nil {
+		if sess, ok := rt.sessions[botID]; ok && len(sess.queue) > 0 &&
+			sess.activeRun == nil && sess.connecting == nil && sess.status != "running" {
+			next = sess.queue[0]
+			sess.queue = sess.queue[1:]
+		}
+	}
+	h.spaceMu.Unlock()
+	if next == nil {
+		return
+	}
+	go h.invokeSpaceBot(context.Background(), next.spaceID, next.sessionID, next.botID, next.runID, next.source, next.instruction, next.extraBlocks, next.hop, next.batchID, next.dispatchedBy, next.triggerSeq)
+}
+
+// failSpaceQueue drains a member's queued invokes, reporting each pending
+// batch item as failed and telling the user why nothing will run.
+func (h *Host) failSpaceQueue(spaceID, sessionID, botID, errMsg string) {
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	var dropped []*spaceInvoke
+	if rt != nil {
+		if sess, ok := rt.sessions[botID]; ok {
+			dropped = sess.queue
+			sess.queue = nil
+		}
+	}
+	h.spaceMu.Unlock()
+	if len(dropped) == 0 {
+		return
+	}
+	for _, it := range dropped {
+		h.recordBatchFailure(spaceID, sessionID, it.batchID, it.runID, errMsg)
+	}
+	h.emitSpace(runKey, Event{
+		"type":  "notice",
+		"level": "warn",
+		"text":  fmt.Sprintf("@%s 的 %d 个排队任务已取消：%s", h.botDisplayName(botID), len(dropped), errMsg),
+		"t":     now(),
+	})
+}
+
+func (h *Host) completeBatchWorker(spaceID, sessionID, batchID, runID, output, errMsg string) {
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	if rt == nil {
+		h.spaceMu.Unlock()
+		return
+	}
+	b := rt.batches[batchID]
+	if b == nil || b.cancelGen != rt.cancelGen {
+		h.spaceMu.Unlock()
+		return
+	}
+	res := b.results[runID]
+	if res == nil {
+		h.spaceMu.Unlock()
+		return
+	}
+	res.output = output
+	res.errMsg = errMsg
+	res.done = true
+
+	allDone := true
+	for _, r := range b.results {
+		if !r.done {
+			allDone = false
+			break
+		}
+	}
+	if !allDone {
+		h.spaceMu.Unlock()
+		return
+	}
+	delete(rt.batches, batchID)
+	ordered := make([]spaceDispatchResult, 0, len(b.order))
+	for _, rid := range b.order {
+		if r := b.results[rid]; r != nil {
+			ordered = append(ordered, *r)
+		}
+	}
+	hop := b.hop
+	h.spaceMu.Unlock()
+
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return
+	}
+	leadID := spaceLeaderTargetID(sp)
+	if leadID == "" {
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString("你之前派发的协作子任务已全部执行完毕，以下是各成员回报：\n\n")
+	for _, r := range ordered {
+		sb.WriteString(fmt.Sprintf("### @%s（任务：%s）\n", r.botName, oneLine(r.task, 80)))
+		if r.errMsg != "" {
+			sb.WriteString(fmt.Sprintf("状态：执行失败（%s）\n\n", r.errMsg))
+		} else if strings.TrimSpace(r.output) != "" {
+			sb.WriteString(truncateRunes(strings.TrimSpace(r.output), 2000) + "\n\n")
+		} else {
+			sb.WriteString("（无正文输出）\n\n")
+		}
+	}
+	sb.WriteString("请综合以上结果给出简明总结（如有落盘文件请附链接），并在需要用户审阅、选择方向或进入下一依赖阶段时显式 `@你` 请求确认，不要替用户拍板或擅自继续派发下一阶段。")
+
+	seq := h.spaces.latestSeq(runKey)
+	go h.invokeSpaceBot(context.Background(), spaceID, sessionID, leadID, "run-"+newID(), "callback", sb.String(), nil, hop, "", "", seq)
+}
+
+func (h *Host) spaceSessionClosed(spaceID, sessionID, botID, reason string) {
+	runKey := spaceRunKey(spaceID, sessionID)
+	msg := "成员会话中断了"
+	if reason != "" {
+		msg += "：" + reason
+	}
+	h.failSpaceQueue(spaceID, sessionID, botID, msg)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	var run *spaceRun
+	if rt != nil {
+		if sess, ok := rt.sessions[botID]; ok {
+			run = sess.activeRun
+			if sess.connecting == nil {
+				delete(rt.sessions, botID)
+			}
+		}
+	}
+	h.spaceMu.Unlock()
+
+	if run != nil {
+		h.emitSpace(runKey, Event{
+			"type":       "bot_run_end",
+			"runId":      run.runID,
+			"botId":      run.botID,
+			"botName":    run.botName,
+			"stopReason": "error",
+			"error":      msg,
+			"t":          now(),
+		})
+		if run.batchID != "" {
+			h.recordBatchFailure(spaceID, sessionID, run.batchID, run.runID, msg)
+		}
+		// The session died mid-turn, so its CLI-side state is suspect. Drop the
+		// persisted resume id; the next invoke opens a fresh session.
+		h.spaces.setMemberState(spaceID, sessionID, botID, func(s *SpaceMemberState) {
+			s.AcpSessionID = ""
+		})
+	}
+	h.pushSpaceLive(spaceID, sessionID)
+}
+
+// cancelSpaceSession stops every running member and drops queues/batches of
+// one space session.
+func (h *Host) cancelSpaceSession(ctx context.Context, spaceID, sessionID string) error {
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	var runningBots []string
+	if rt != nil {
+		rt.cancelGen++
+		rt.batches = map[string]*spaceDispatchBatch{}
+		for botID, sess := range rt.sessions {
+			sess.queue = nil
+			if sess.status == "running" {
+				runningBots = append(runningBots, botID)
+			}
+		}
+	}
+	h.spaceMu.Unlock()
+
+	if len(runningBots) == 0 {
+		return nil
+	}
+	sc, err := h.sidecar()
+	if err != nil {
+		return err
+	}
+	for _, botID := range runningBots {
+		_ = sc.call(ctx, "cancel", map[string]any{"key": spaceSessionKey(spaceID, sessionID, botID)}, nil)
+	}
+	return nil
+}
+
+func (h *Host) cancelSpaceBot(ctx context.Context, spaceID, sessionID, botID string) error {
+	// Stopping a member also drops whatever is queued behind the current run.
+	h.failSpaceQueue(spaceID, sessionID, botID, "已手动停止")
+	sc, err := h.sidecar()
+	if err != nil {
+		return err
+	}
+	return sc.call(ctx, "cancel", map[string]any{"key": spaceSessionKey(spaceID, sessionID, botID)}, nil)
+}
+
+func (h *Host) respondSpacePermission(ctx context.Context, spaceID, sessionID, botID, requestID, optionID string) error {
+	sc, err := h.sidecar()
+	if err != nil {
+		return err
+	}
+	params := map[string]any{
+		"key":       spaceSessionKey(spaceID, sessionID, botID),
+		"requestId": requestID,
+	}
+	if optionID != "" {
+		params["optionId"] = optionID
+	}
+	return sc.call(ctx, "permission", params, nil)
+}
+
+// ------------------------------------------------------------ space sessions
+
+// newSpaceSession appends a fresh collaboration thread to a space.
+func (h *Host) newSpaceSession(spaceID, name string) (SpaceSession, error) {
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return SpaceSession{}, errors.New("协作空间不存在")
+	}
+	norm := strings.TrimSpace(name)
+	if norm == "" {
+		used := make(map[string]bool, len(sp.Sessions))
+		for _, s := range sp.Sessions {
+			used[s.Name] = true
+		}
+		for n := 1; ; n++ {
+			cand := fmt.Sprintf("会话 %d", n)
+			if !used[cand] {
+				norm = cand
+				break
+			}
+		}
+	}
+	sess, err := h.spaces.createSession(spaceID, norm)
+	if err != nil {
+		return SpaceSession{}, err
+	}
+	updated, _ := h.spaces.update(spaceID, func(s *Space) { s.UpdatedAt = now() })
+	h.pushSpaceMeta(updated)
+	return sess, nil
+}
+
+func (h *Host) renameSpaceSession(spaceID, sessionID, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return errors.New("会话名称不能为空")
+	}
+	if _, err := h.spaces.renameSession(spaceID, sessionID, name); err != nil {
+		return err
+	}
+	sp, _ := h.spaces.get(spaceID)
+	if sp.ID != "" {
+		h.pushSpaceMeta(sp)
+	}
+	return nil
+}
+
+func (h *Host) archiveSpaceSession(spaceID, sessionID string, archived bool) error {
+	if _, err := h.spaces.archiveSession(spaceID, sessionID, archived); err != nil {
+		return err
+	}
+	sp, _ := h.spaces.get(spaceID)
+	if sp.ID != "" {
+		h.pushSpaceMeta(sp)
+	}
+	return nil
+}
+
+func (h *Host) deleteSpaceSession(spaceID, sessionID string) error {
+	if _, ok := h.spaces.get(spaceID); !ok {
+		return errors.New("协作空间不存在")
+	}
+	// Tear down the session's runtime first: close member connections and
+	// compensate queued batch items.
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	var bots []string
+	if rt != nil {
+		for botID := range rt.sessions {
+			bots = append(bots, botID)
+		}
+		delete(h.spaceRuntimes, runKey)
+	}
+	h.spaceMu.Unlock()
+	for _, botID := range bots {
+		h.closeSpaceMemberSession(spaceID, sessionID, botID)
+	}
+	if err := h.spaces.deleteSession(spaceID, sessionID); err != nil {
+		return err
+	}
+	sp, _ := h.spaces.get(spaceID)
+	if sp.ID != "" {
+		h.pushSpaceMeta(sp)
+	}
+	h.opts.Push(Push{Kind: "space_session_removed", SpaceID: spaceID, SessionID: sessionID})
+	return nil
+}
+
+func (h *Host) closeAllSpaceSessions(reason string) {
+	h.spaceMu.Lock()
+	type ref struct{ spaceID, sessionID, botID string }
+	var refs []ref
+	for runKey, rt := range h.spaceRuntimes {
+		spaceID, sessionID := splitSpaceRunKey(runKey)
+		for botID := range rt.sessions {
+			refs = append(refs, ref{spaceID, sessionID, botID})
+		}
+	}
+	h.spaceMu.Unlock()
+	for _, r := range refs {
+		h.spaceSessionClosed(r.spaceID, r.sessionID, r.botID, reason)
+	}
+}

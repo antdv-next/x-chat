@@ -11,7 +11,7 @@ const show = computed(() => inApp && !isMac.value);
 <template>
   <div v-if="show" class="flex items-center ml-1 no-drag">
     <button
-      class="w-[30px] h-[26px] border-0 bg-transparent rounded-[6px] grid place-items-center cursor-pointer text-ink-2 transition-colors duration-130 hover:bg-hover hover:text-ink"
+      class="w-[30px] h-[26px] border-0 p-0 bg-transparent rounded-[6px] grid place-items-center cursor-pointer text-ink-2 transition-colors duration-130 hover:bg-hover hover:text-ink"
       title="最小化"
       @click="currentWindow.minimize()"
     >
@@ -20,7 +20,7 @@ const show = computed(() => inApp && !isMac.value);
       </svg>
     </button>
     <button
-      class="w-[30px] h-[26px] border-0 bg-transparent rounded-[6px] grid place-items-center cursor-pointer text-ink-2 transition-colors duration-130 hover:bg-hover hover:text-ink"
+      class="w-[30px] h-[26px] border-0 p-0 bg-transparent rounded-[6px] grid place-items-center cursor-pointer text-ink-2 transition-colors duration-130 hover:bg-hover hover:text-ink"
       title="最大化"
       @click="currentWindow.toggleMaximize()"
     >
@@ -29,7 +29,7 @@ const show = computed(() => inApp && !isMac.value);
       </svg>
     </button>
     <button
-      class="w-[30px] h-[26px] border-0 bg-transparent rounded-[6px] grid place-items-center cursor-pointer text-ink-2 transition-colors duration-130 hover:bg-[#e5484d] hover:text-white"
+      class="w-[30px] h-[26px] border-0 p-0 bg-transparent rounded-[6px] grid place-items-center cursor-pointer text-ink-2 transition-colors duration-130 hover:bg-[#e5484d] hover:text-white"
       title="关闭"
       @click="currentWindow.close()"
     >

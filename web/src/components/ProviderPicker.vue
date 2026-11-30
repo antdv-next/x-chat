@@ -293,7 +293,7 @@ async function refreshCurrent() {
         <!-- Left vertical rail: Favorites + Agent Provider Icons -->
         <div class="w-[46px] flex-none flex flex-col items-center gap-1 py-[10px] border-0 border-r border-solid border-line bg-[color-mix(in_srgb,var(--ink)_3.5%,var(--modal-bg))]">
           <button
-            class="relative w-[34px] h-8 border-0 rounded-[8px] grid place-items-center cursor-pointer transition-all duration-140"
+            class="relative w-[34px] h-8 border-0 p-0 rounded-[8px] grid place-items-center cursor-pointer transition-all duration-140"
             :class="activeRail === 'fav' ? 'bg-active text-ink' : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink'"
             title="收藏的模型"
             @click="activeRail = 'fav'"
@@ -309,7 +309,7 @@ async function refreshCurrent() {
           <button
             v-for="a in agents"
             :key="a.id"
-            class="relative w-[34px] h-8 border-0 rounded-[8px] grid place-items-center transition-all duration-140"
+            class="relative w-[34px] h-8 border-0 p-0 rounded-[8px] grid place-items-center transition-all duration-140"
             :class="[
               activeRail === a.id ? 'bg-active text-ink' : 'bg-transparent text-ink-2 hover:not-disabled:bg-hover hover:not-disabled:text-ink',
               !a.available || (locked && a.id !== modelValue) ? 'opacity-35' : '',
@@ -442,7 +442,7 @@ async function refreshCurrent() {
               <span>刷新模型</span>
             </button>
             <button
-              class="flex-none inline-grid place-items-center w-7 h-7 border-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer transition-colors duration-120 hover:bg-hover hover:text-ink"
+              class="flex-none inline-grid place-items-center w-7 h-7 border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer transition-colors duration-120 hover:bg-hover hover:text-ink"
               title="管理 ACP 供应商"
               aria-label="管理 ACP 供应商"
               @click="openSettings"

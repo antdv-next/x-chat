@@ -163,11 +163,15 @@ interface Live {
   promptSeq: number;
   /** Grace timer set on cancel() to force-stop a hung prompt if the agent ignores session/cancel. */
   cancelTimer: NodeJS.Timeout | null;
+  /** Two-stage silence watchdog while a turn is in flight (see armWatchdog). */
+  watchdog: { timer: NodeJS.Timeout; stage: 1 | 2 } | null;
+  /** True between an accepted prompt and its turn_end, for the silence watchdog. */
+  turnActive: boolean;
 }
 
 const adapters = new Map<
   string,
-  { adapter: AcpAgentAdapter; caps: AgentCapabilities; users: number; stderrTail: string[]; baseKey: string; retired?: boolean }
+  { adapter: AcpAgentAdapter; caps: AgentCapabilities; users: number; stderrTail: string[]; baseKey: string }
 >();
 const lives = new Map<string, Live>();
 
@@ -176,9 +180,9 @@ const TURN_END = "__x_chat_turn_end__";
 
 /**
  * Cache key for a shared agent process. A per-launch generation counter lets
- * "refresh model list" force a fresh process: bump the generation, and the
- * next adapterFor spawns anew while already-live sessions keep their old
- * process (they hold the old key) until they close naturally.
+ * "refresh model list" or a forced cancel force a fresh process: bump the
+ * generation, and the next adapterFor spawns anew while already-live sessions
+ * keep their old process (they hold the old key) until they close naturally.
  */
 const launchGeneration = new Map<string, number>();
 
@@ -186,19 +190,12 @@ function launchBase(agent: AgentLaunch, cwd: string): string {
   return JSON.stringify([agent.command, agent.args ?? [], agent.env ?? {}, cwd]);
 }
 
-function bumpGeneration(agent: AgentLaunch, cwd: string): void {
-  const base = launchBase(agent, cwd);
+function bumpGenerationBase(base: string): void {
   launchGeneration.set(base, (launchGeneration.get(base) ?? 0) + 1);
 }
 
-function nativeSpawnCwd(command: string, cwd: string): string | undefined {
-  const name = basename(command).toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, "");
-  if (["npm", "npx", "pnpm", "yarn", "bunx"].includes(name)) return;
-  try {
-    if (cwd && statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) return cwd;
-  } catch {
-    return;
-  }
+function bumpGeneration(agent: AgentLaunch, cwd: string): void {
+  bumpGenerationBase(launchBase(agent, cwd));
 }
 
 function isPnpmShimDir(dir: string): boolean {
@@ -256,14 +253,33 @@ async function withStderrContext(error: unknown, stderrTail: string[]): Promise<
   throw error;
 }
 
-async function adapterFor(agent: AgentLaunch, cwd: string): Promise<{
+function isPackageRunner(command: string): boolean {
+  const base = basename(command).toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, "");
+  return base === "npx" || base === "npm" || base === "pnpm" || base === "yarn" || base === "bunx";
+}
+
+function isExistingDir(dir: string): boolean {
+  if (!dir) return false;
+  try {
+    return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<{
   key: string;
   adapter: AcpAgentAdapter;
   caps: AgentCapabilities;
   stderrTail: string[];
 }> {
   const baseKey = launchBase(agent, cwd);
-  const key = `${baseKey}#${launchGeneration.get(baseKey) ?? 0}`;
+  // `scope` isolates one agent process per session. Some CLI agents (CodeBuddy
+  // verified) address session/update notifications with a session id different
+  // from the one session/new returned; the connection can only adopt such
+  // mis-addressed updates unambiguously when it hosts exactly ONE session, so
+  // sharing a process across sessions wedges every later session.
+  const key = `${baseKey}|${scope}#${launchGeneration.get(baseKey) ?? 0}`;
   const cached = adapters.get(key);
   if (cached && cached.adapter.rawConnection?.isConnected) return { key, ...cached };
   if (cached) adapters.delete(key);
@@ -274,17 +290,22 @@ async function adapterFor(agent: AgentLaunch, cwd: string): Promise<{
   if ("CODEBUDDY_INTERNET_ENVIRONMENT" in cleanEnv && cleanEnv.CODEBUDDY_INTERNET_ENVIRONMENT === "") {
     (cleanEnv as Record<string, string | undefined>).CODEBUDDY_INTERNET_ENVIRONMENT = undefined;
   }
+  // Prevent pnpm/npm INIT_CWD from leaking x-chat's launch directory into child agents.
+  (cleanEnv as Record<string, string | undefined>).INIT_CWD = undefined;
   // Avoid nested Claude Code rejection when x-chat is launched from inside Claude Code.
   if ("CLAUDECODE" in process.env) delete process.env.CLAUDECODE;
   const resolved = resolveLaunch(agent, cleanEnv);
-  (cleanEnv as Record<string, string | undefined>).INIT_CWD = undefined;
-  const spawnCwd = nativeSpawnCwd(resolved.command, cwd);
-  if (spawnCwd && process.platform !== "win32") cleanEnv.PWD = spawnCwd;
+  // Native CLI agents (CodeBuddy, Qoder, Oh My Pi, DSH, custom binaries) bind
+  // process.cwd() / $PWD at startup for project config, watchers, and default
+  // tool paths. Package runners (npx/pnpm/npm/yarn/bunx) must stay out of the
+  // project cwd so npm/npx doesn't read devEngines there and fail with
+  // EBADDEVENGINES; they still receive cwd via createSession({ cwd }).
+  const spawnCwd = !isPackageRunner(resolved.command) && isExistingDir(cwd) ? cwd : undefined;
+  if (spawnCwd && process.platform !== "win32") {
+    cleanEnv.PWD = spawnCwd;
+  }
   const adapter = new AcpAgentAdapter(
     agent.id,
-    // Package runners stay outside the project: npm/npx reads devEngines there and
-    // fails with EBADDEVENGINES if the project pins a different node version.
-    // The session cwd is still passed via createSession({ cwd }).
     { command: resolved.command, args: resolved.args, env: cleanEnv, ...(spawnCwd ? { cwd: spawnCwd } : {}) },
     {
       clientInfo: { name: "x-chat", version },
@@ -294,8 +315,10 @@ async function adapterFor(agent: AgentLaunch, cwd: string): Promise<{
           stderrTail.push(message);
           if (stderrTail.length > 8) stderrTail.shift();
           log("stderr", `${agent.id}: ${message}`);
-        } else if (level !== "debug") {
-          log(level, `${agent.id}: ${message}`);
+        } else if (level !== "debug" || message.includes("sessionUpdate for unknown session")) {
+          // Session-routing anomalies are silent multi-session wedges otherwise
+          // (the SDK drops unknown-session updates at debug level).
+          log(level === "debug" ? "warn" : level, `${agent.id}: ${message}`);
         }
       },
     },
@@ -323,6 +346,10 @@ function flush(live: Live): void {
 
 /** Coalesce adjacent deltas; a 24ms window keeps the page at ~40 updates/s while streaming. */
 function enqueue(live: Live, event: SessionEvent): void {
+  // Any agent activity resets the silence watchdog.
+  if (live.turnActive) armWatchdog(live, 1);
+  // A permission request blocks the turn on the user, not on a wedged agent.
+  if (event.type === "permission_request") disarmWatchdog(live);
   const last = live.buffer[live.buffer.length - 1];
   if (
     last &&
@@ -334,6 +361,80 @@ function enqueue(live: Live, event: SessionEvent): void {
     live.buffer.push(event);
   }
   if (!live.timer) live.timer = setTimeout(() => flush(live), 24);
+}
+
+// ------------------------------------------------------ per-agent turn lock
+
+/**
+ * Serialize turns per shared agent process. Most CLI agents (the Claude Code
+ * family, CodeBuddy included) process one session/prompt at a time per process:
+ * firing concurrent prompts wedges the connection and every turn goes silent
+ * with no error. Sessions of different agent processes still run in parallel.
+ */
+const agentTurnTails = new Map<string, Promise<void>>();
+const AGENT_TURN_CAP_MS = 30 * 60_000;
+
+function runAgentTurnLocked<T>(agentKey: string, fn: () => Promise<T>): Promise<T> {
+  const wait = (agentTurnTails.get(agentKey) ?? Promise.resolve()).then(
+    () => undefined,
+    () => undefined,
+  );
+  let release!: () => void;
+  const myTurn = new Promise<void>((resolve) => (release = resolve));
+  agentTurnTails.set(agentKey, wait.then(() => myTurn));
+  return wait.then(async () => {
+    // Hard cap so a wedged turn cannot block the queue forever; the dangling
+    // prompt's late completion is ignored via live.promptSeq.
+    const cap = setTimeout(release, AGENT_TURN_CAP_MS);
+    cap.unref?.();
+    try {
+      return await fn();
+    } finally {
+      clearTimeout(cap);
+      release();
+    }
+  });
+}
+
+// ------------------------------------------------------ silence watchdog
+
+const SILENCE_NOTICE_MS = 10 * 60_000;
+const SILENCE_KILL_MS = 20 * 60_000; // additional silence after the notice (30 min total)
+
+function disarmWatchdog(live: Live): void {
+  if (live.watchdog) {
+    clearTimeout(live.watchdog.timer);
+    live.watchdog = null;
+  }
+}
+
+function armWatchdog(live: Live, stage: 1 | 2 = 1): void {
+  if (!live.turnActive || lives.get(live.key) !== live) return;
+  disarmWatchdog(live);
+  const timer = setTimeout(
+    () => {
+      live.watchdog = null;
+      if (lives.get(live.key) !== live || !live.turnActive) return;
+      if (stage === 1) {
+        notify("events", {
+          key: live.key,
+          events: [
+            {
+              type: "notice",
+              level: "warn",
+              text: "该 Agent 已 10 分钟没有任何输出，可能已卡住；若仍无输出将在 20 分钟后自动中断本次回合",
+            },
+          ],
+        });
+        armWatchdog(live, 2);
+      } else {
+        forceCancel(live, "Agent 长时间没有任何输出（30 分钟），已自动中断本次回合，可重试或停止该成员");
+      }
+    },
+    stage === 1 ? SILENCE_NOTICE_MS : SILENCE_KILL_MS,
+  );
+  timer.unref?.();
+  live.watchdog = { timer, stage };
 }
 
 function normalize(event: SessionEvent): SessionEvent | Record<string, unknown> | null {
@@ -368,11 +469,12 @@ function pump(live: Live): void {
     let failure: string | undefined;
     try {
       for await (const event of live.session.events) {
-        if (lives.get(live.key) !== live) return;
         if (event.type === "raw") {
           const update = event.update as Record<string, unknown> | null;
           const end = update?.[TURN_END] as Record<string, unknown> | undefined;
           if (end) {
+            disarmWatchdog(live);
+            live.turnActive = false;
             flush(live);
             notify("events", { key: live.key, events: [{ type: "turn_end", ...end }] });
             continue;
@@ -413,10 +515,13 @@ function pump(live: Live): void {
       clearTimeout(live.cancelTimer);
       live.cancelTimer = null;
     }
-    if (lives.get(live.key) !== live) return;
+    disarmWatchdog(live);
+    live.turnActive = false;
     flush(live);
-    lives.delete(live.key);
-    release(live.agentKey);
+    if (lives.get(live.key) === live) {
+      lives.delete(live.key);
+      release(live.agentKey);
+    }
     notify("closed", { key: live.key, ...(failure ? { error: failure } : {}) });
   })();
 }
@@ -426,11 +531,6 @@ function release(agentKey: string): void {
   if (!entry) return;
   entry.users -= 1;
   if (entry.users > 0) return;
-  if (entry.retired) {
-    adapters.delete(agentKey);
-    void entry.adapter.dispose().catch(() => {});
-    return;
-  }
   // Idle agent processes are reclaimed after a grace period, so switching
   // between conversations of one agent doesn't respawn it every time.
   setTimeout(() => {
@@ -524,6 +624,9 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     const cwd = String(params?.cwd ?? process.cwd());
     const resumeId = typeof params?.resumeId === "string" ? params.resumeId : undefined;
     if (!key || !agent?.command) throw new AdapterError("unknown", "open 需要 key 与 agent");
+    // scope=key gives this session its own agent process: see adapterFor's note
+    // on mis-addressed session/update notifications.
+    const { key: agentKey, adapter, caps, stderrTail } = await adapterFor(agent, cwd, key);
     const existing = lives.get(key);
     if (existing) {
       lives.delete(key);
@@ -531,7 +634,6 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       release(existing.agentKey);
     }
 
-    const { key: agentKey, adapter, caps, stderrTail } = await adapterFor(agent, cwd);
     let session: AcpSession;
     let resumed = false;
     try {
@@ -570,6 +672,8 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       pendingPermissions: new Set(),
       promptSeq: 0,
       cancelTimer: null,
+      watchdog: null,
+      turnActive: false,
     };
     lives.set(key, live);
     pump(live);
@@ -586,11 +690,14 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     }
     const seq = ++live.promptSeq;
     const rawConn = adapters.get(live.agentKey)?.adapter.rawConnection;
-    const runPrompt = rawConn
-      ? rawConn.prompt(live.session.id, blocks)
-      : live.session.prompt(blocks);
-    // Answer at once: the turn's progress and its end arrive as events.
-    void runPrompt
+    // The request itself is only SENT once this turn's slot on the shared agent
+    // process is acquired — creating the promise inside the lock is the point.
+    // The silence watchdog starts on send too, not while queued on the lock.
+    void runAgentTurnLocked(live.agentKey, () => {
+      live.turnActive = true;
+      armWatchdog(live, 1);
+      return rawConn ? rawConn.prompt(live.session.id, blocks) : live.session.prompt(blocks);
+    })
       .then((result) => {
         if (live.promptSeq !== seq) return;
         if (live.cancelTimer) {
@@ -631,21 +738,25 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     const key = String(params?.key ?? "");
     const live = lives.get(key);
     if (!live) {
-      if (key) notify("events", { key, events: [{ type: "turn_end", stopReason: "cancelled" }] });
+      // Reconcile host state if the Go side still thinks the turn is running.
+      if (key) {
+        notify("events", { key, events: [{ type: "turn_end", stopReason: "cancelled" }] });
+      }
       return { ok: true };
     }
+    for (const requestId of live.pendingPermissions) {
+      await live.session.cancelPermission(requestId).catch(() => {});
+      enqueue(live, { type: "permission_resolved", requestId, optionId: null } as never);
+    }
+    live.pendingPermissions.clear();
     // Second click while already cancelling immediately force-stops the hung session.
     if (live.cancelTimer) {
       forceCancel(live);
       return { ok: true };
     }
+    // Arm the grace timer before interrupt() so a blocked RPC pipe cannot prevent forceCancel.
     live.cancelTimer = setTimeout(() => forceCancel(live), 3_000);
-    for (const requestId of live.pendingPermissions) {
-      void live.session.cancelPermission(requestId).catch(() => {});
-      enqueue(live, { type: "permission_resolved", requestId, optionId: null } as never);
-    }
-    live.pendingPermissions.clear();
-    void live.session.interrupt().catch(() => {});
+    await live.session.interrupt().catch(() => {});
     return { ok: true };
   },
 
@@ -703,6 +814,7 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     const live = lives.get(key);
     if (!live) return { ok: true };
     lives.delete(key);
+    disarmWatchdog(live);
     await live.session.dispose().catch(() => {});
     release(live.agentKey);
     return { ok: true };
@@ -715,29 +827,49 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
   },
 };
 
-function forceCancel(live: Live): void {
+function forceCancel(live: Live, reason?: string): void {
   if (live.cancelTimer) {
     clearTimeout(live.cancelTimer);
     live.cancelTimer = null;
   }
-  if (lives.get(live.key) !== live) return;
+  disarmWatchdog(live);
+  live.turnActive = false;
   live.promptSeq += 1;
   flush(live);
-  notify("events", { key: live.key, events: [{ type: "turn_end", stopReason: "cancelled" }] });
-  lives.delete(live.key);
-  const entry = adapters.get(live.agentKey);
-  if (entry && !entry.retired) {
-    entry.retired = true;
-    launchGeneration.set(entry.baseKey, (launchGeneration.get(entry.baseKey) ?? 0) + 1);
+  notify("events", {
+    key: live.key,
+    events: [
+      {
+        type: "turn_end",
+        // Tells the host the session was disposed hard, so it drops the
+        // persisted resume id instead of resuming a likely-wedged session.
+        forced: true,
+        ...(reason ? { stopReason: "error", error: reason } : { stopReason: "cancelled" }),
+      },
+    ],
+  });
+  if (lives.get(live.key) === live) {
+    lives.delete(live.key);
+    void live.session.dispose().catch(() => {});
+    // A forced cancel means the agent ignored session/cancel and is likely wedged.
+    // Bump the launch generation and dispose immediately if no other session shares it,
+    // so the next turn spawns a fresh process instead of reusing the hung one.
+    const entry = adapters.get(live.agentKey);
+    if (entry) {
+      entry.users -= 1;
+      bumpGenerationBase(entry.baseKey);
+      if (entry.users <= 0) {
+        adapters.delete(live.agentKey);
+        void entry.adapter.dispose().catch(() => {});
+      }
+    }
   }
-  void live.session.dispose().catch(() => {});
-  release(live.agentKey);
-  notify("closed", { key: live.key });
 }
 
 async function disposeAll(): Promise<void> {
   for (const live of lives.values()) {
     if (live.cancelTimer) clearTimeout(live.cancelTimer);
+    disarmWatchdog(live);
     await live.session.dispose().catch(() => {});
   }
   lives.clear();

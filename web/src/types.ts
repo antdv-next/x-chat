@@ -17,9 +17,176 @@ export interface CustomAgent {
   env?: Record<string, string>;
 }
 
+export interface Bot {
+  id: string;
+  name: string;
+  description?: string;
+  avatar?: string;
+  agentId: string;
+  modelConfigId?: string;
+  modelValue?: string;
+  schedule?: string;
+  prompt?: string;
+  enabled: boolean;
+  autoAllow?: boolean | null;
+}
+
+export interface Space {
+  id: string;
+  name: string;
+  description?: string;
+  cwd?: string;
+  dir?: string;
+  leaderMode?: "agent" | "bot";
+  leaderName?: string;
+  leaderAvatar?: string;
+  leaderAgentId?: string;
+  leaderModelConfigId?: string;
+  leaderModelValue?: string;
+  leadBotId?: string;
+  memberBotIds: string[];
+  autoAllow?: boolean | null;
+  createdAt: number;
+  updatedAt: number;
+  pinned?: boolean;
+  archived?: boolean;
+  preview?: string;
+  activeSessionId?: string;
+  status: Status;
+  runningBotIds?: string[];
+  pending?: number;
+  sessions?: SpaceSession[];
+}
+
+export interface SpaceSession {
+  id: string;
+  name: string;
+  preview?: string;
+  archived?: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SpaceInput {
+  name: string;
+  description?: string;
+  cwd?: string;
+  leaderMode?: "agent" | "bot";
+  leaderName?: string;
+  leaderAvatar?: string;
+  leaderAgentId?: string;
+  leaderModelConfigId?: string;
+  leaderModelValue?: string;
+  leadBotId?: string;
+  memberBotIds: string[];
+  autoAllow?: boolean | null;
+}
+
+export interface SpaceFiles {
+  spaceId: string;
+  dir: string;
+  soul: string;
+  memory: string;
+  roster: string;
+  soulPath: string;
+  memoryPath: string;
+  rosterPath: string;
+}
+
+export interface SpaceMemberLive {
+  botId: string;
+  botName: string;
+  agentId: string;
+  agentName: string;
+  model?: string;
+  isLead: boolean;
+  status: Status;
+  error?: string;
+  pending?: number;
+  queued?: number;
+  activeRunId?: string;
+}
+
+export interface SpaceMention {
+  botId: string;
+  botName: string;
+}
+
+export interface SpaceDispatchEntry {
+  runId?: string;
+  botId: string;
+  botName: string;
+  task: string;
+}
+
+export type SpaceEvent = { t?: number; seq?: number; runId?: string; botId?: string; botName?: string } & (
+  | { type: "user_message"; id: string; blocks: Block[]; mentions?: SpaceMention[] }
+  | {
+      type: "bot_run_start";
+      runId: string;
+      botId: string;
+      botName: string;
+      agentId?: string;
+      agentName?: string;
+      isLead?: boolean;
+      source?: string;
+      task?: string;
+      dispatchedBy?: string;
+    }
+  | {
+      type: "bot_run_end";
+      runId: string;
+      botId: string;
+      botName: string;
+      stopReason: string;
+      error?: string;
+      durationMs?: number;
+    }
+  | {
+      type: "space_dispatch";
+      runId: string;
+      botId: string;
+      botName: string;
+      batchId?: string;
+      dispatches: SpaceDispatchEntry[];
+    }
+  | { type: "message_delta"; text: string }
+  | { type: "thought_delta"; text: string }
+  | { type: "tool_call" | "tool_call_update"; toolCall: ToolCall }
+  | { type: "plan"; entries: PlanEntry[] }
+  | {
+      type: "permission_request";
+      requestId: string;
+      toolCall?: ToolCall;
+      options: PermissionOption[];
+      resolved?: { optionId: string | null; auto?: boolean };
+    }
+  | { type: "permission_resolved"; requestId: string; optionId: string | null; auto?: boolean }
+  | { type: "notice"; level: "info" | "warn" | "error"; text: string }
+  | { type: "agent_error"; message: string }
+);
+
+export interface SpaceDetail {
+  space: Space;
+  session: SpaceSession;
+  sessions: SpaceSession[];
+  events: SpaceEvent[] | null;
+  members: SpaceMemberLive[];
+}
+
+export interface BotFiles {
+  botId: string;
+  dir: string;
+  soul: string;
+  memory: string;
+  soulPath: string;
+  memoryPath: string;
+}
+
 export interface Settings {
   theme: "system" | "light" | "dark";
   themeBackground?: "acrylic" | "solid";
+  conversationGroupBy?: "time" | "project";
   sendKey: "enter" | "modEnter";
   autoAllow: boolean;
   notifyNeedYou: boolean;
@@ -30,6 +197,7 @@ export interface Settings {
   nodePath?: string;
   agents: Record<string, AgentOverride>;
   customAgents: CustomAgent[] | null;
+  bots?: Bot[] | null;
 }
 
 export interface AgentInfo {
@@ -58,6 +226,8 @@ export interface Meta {
   worktreeRepo?: string;
   worktreeBranch?: string;
   worktreeBase?: string;
+  botId?: string;
+  botName?: string;
   createdAt: number;
   updatedAt: number;
   pinned?: boolean;
@@ -187,6 +357,7 @@ export interface Bootstrap {
   settings: Settings;
   agents: AgentInfo[];
   conversations: Meta[] | null;
+  spaces?: Space[] | null;
   nodeVersion: string;
   nodeError?: string;
 }
@@ -277,7 +448,12 @@ export type Push =
   | { kind: "settings"; settings: Settings }
   | { kind: "agent_update"; agentUpdate: AgentUpdateProgress }
   | { kind: "term_out"; termOut: TermOut }
-  | { kind: "term_exit"; termExit: TermExit };
+  | { kind: "term_exit"; termExit: TermExit }
+  | { kind: "space_events"; spaceId: string; sessionId?: string; events: SpaceEvent[] }
+  | { kind: "space_meta"; spaceId: string; space: Space }
+  | { kind: "space_live"; spaceId: string; sessionId?: string; spaceMembers: SpaceMemberLive[] }
+  | { kind: "space_session_removed"; spaceId: string; sessionId: string }
+  | { kind: "space_removed"; spaceId: string };
 
 export type AgentUpdateChannel = "mise" | "npm" | "bun" | "pnpm" | "brew" | "native" | "unknown";
 

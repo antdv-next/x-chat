@@ -33,6 +33,14 @@ func (a *API) Bootstrap() Bootstrap {
 		st := h.liveState(metas[i].ID)
 		metas[i].Status = st.Status
 	}
+	spaces := []Space{}
+	if h.spaces != nil {
+		rawSpaces := h.spaces.list()
+		spaces = make([]Space, 0, len(rawSpaces))
+		for _, sp := range rawSpaces {
+			spaces = append(spaces, h.decorateSpace(sp))
+		}
+	}
 	return Bootstrap{
 		Version:       h.opts.Version,
 		Platform:      runtime.GOOS,
@@ -41,6 +49,7 @@ func (a *API) Bootstrap() Bootstrap {
 		Settings:      h.getSettings(),
 		Agents:        agents,
 		Conversations: metas,
+		Spaces:        spaces,
 		NodeVersion:   nodeVersion,
 		NodeError:     nodeErr,
 	}
@@ -293,6 +302,9 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	if s.Agents == nil {
 		s.Agents = map[string]AgentOverride{}
 	}
+	if s.ConversationGroupBy != "project" {
+		s.ConversationGroupBy = "time"
+	}
 	for i, c := range s.CustomAgents {
 		c.ID = strings.TrimSpace(c.ID)
 		if c.ID == "" {
@@ -303,12 +315,21 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 		}
 		s.CustomAgents[i] = c
 	}
+	bots, err := normalizeBots(s.Bots)
+	if err != nil {
+		return Settings{}, err
+	}
+	s.Bots = bots
 	h.settingsMu.Lock()
 	h.settings = s
 	h.settingsMu.Unlock()
 	if err := saveSettings(h.opts.DataDir, s); err != nil {
 		return Settings{}, err
 	}
+	for _, b := range s.Bots {
+		_, _ = h.ensureBotFiles(b.ID)
+	}
+	h.syncAllSpaceRosters()
 	h.scMu.Lock()
 	sc := h.sc
 	h.scMu.Unlock()
@@ -317,10 +338,141 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			_ = sc.call(ctx, "setAutoAllow", map[string]any{"autoAllow": autoAllow}, nil)
+			// Re-apply explicit per-bot autoAllow overrides to any live bot sessions.
+			h.liveMu.Lock()
+			liveIDs := make([]string, 0, len(h.lives))
+			for id := range h.lives {
+				liveIDs = append(liveIDs, id)
+			}
+			h.liveMu.Unlock()
+			for _, id := range liveIDs {
+				if m, ok := h.store.meta(id); ok && m.BotID != "" {
+					if eff := h.effectiveAutoAllow(m); eff != autoAllow {
+						_ = sc.call(ctx, "setAutoAllow", map[string]any{"key": id, "autoAllow": eff}, nil)
+					}
+				}
+			}
 		}(s.AutoAllow)
 	}
 	h.opts.Push(Push{Kind: "settings", Settings: &s})
 	return s, nil
+}
+
+// StartBot wakes a bot in a fresh conversation and immediately sends its prompt with SOUL + MEMORY.
+func (a *API) StartBot(ctx context.Context, botID, promptOverride string) (Meta, error) {
+	return a.h.startBot(context.WithoutCancel(ctx), botID, promptOverride)
+}
+
+// OpenBotChat opens a fresh interactive conversation with a bot (SOUL + MEMORY
+// are automatically injected when the user sends the first message).
+func (a *API) OpenBotChat(botID string) (Meta, error) {
+	return a.h.openBotChat(botID)
+}
+
+// GetBotFiles returns a bot's on-disk SOUL.md and MEMORY.md, creating defaults if missing.
+func (a *API) GetBotFiles(botID string) (BotFiles, error) {
+	return a.h.ensureBotFiles(botID)
+}
+
+// SaveBotFiles writes a bot's SOUL.md and MEMORY.md atomically to disk.
+func (a *API) SaveBotFiles(botID, soul, memory string) (BotFiles, error) {
+	return a.h.saveBotFiles(botID, soul, memory)
+}
+
+// CreateSpace creates a new multi-bot collaboration space and initializes its SOUL.md, MEMORY.md, and ROSTER.md.
+func (a *API) CreateSpace(in SpaceInput) (Space, error) {
+	return a.h.createSpace(in)
+}
+
+// UpdateSpace updates a space's name, members, lead, directory, or permission policy and refreshes ROSTER.md.
+func (a *API) UpdateSpace(id string, in SpaceInput) (Space, error) {
+	return a.h.updateSpace(id, in)
+}
+
+// DeleteSpace deletes a space, closes its member sessions, and removes its directory.
+func (a *API) DeleteSpace(id string) error {
+	return a.h.deleteSpace(id)
+}
+
+// OpenSpace returns a space's metadata, one session's transcript, the session
+// list, and live member states. An empty sessionID opens the space's active
+// (or most recent) session.
+func (a *API) OpenSpace(id, sessionID string) (SpaceDetail, error) {
+	return a.h.openSpace(id, sessionID)
+}
+
+// SendSpace sends a user message to one session of a space, routing to
+// explicitly @-mentioned bots or the Lead Agent.
+func (a *API) SendSpace(ctx context.Context, id, sessionID string, blocks []Block) error {
+	return a.h.sendSpaceMessage(context.WithoutCancel(ctx), id, sessionID, blocks)
+}
+
+// CancelSpaceSession stops all running bots in one space session and cancels
+// its pending Lead callbacks.
+func (a *API) CancelSpaceSession(ctx context.Context, id, sessionID string) error {
+	return a.h.cancelSpaceSession(context.WithoutCancel(ctx), id, sessionID)
+}
+
+// CancelSpaceBot stops a single running bot inside one space session.
+func (a *API) CancelSpaceBot(ctx context.Context, id, sessionID, botID string) error {
+	return a.h.cancelSpaceBot(context.WithoutCancel(ctx), id, sessionID, botID)
+}
+
+// RespondSpace answers a permission request raised by a specific bot inside one
+// space session.
+func (a *API) RespondSpace(ctx context.Context, id, sessionID, botID, requestID, optionID string) error {
+	return a.h.respondSpacePermission(context.WithoutCancel(ctx), id, sessionID, botID, requestID, optionID)
+}
+
+// NewSpaceSession appends a fresh collaboration thread to a space.
+func (a *API) NewSpaceSession(id, name string) (SpaceSession, error) {
+	return a.h.newSpaceSession(id, name)
+}
+
+// RenameSpaceSession renames one session of a space.
+func (a *API) RenameSpaceSession(id, sessionID, name string) error {
+	return a.h.renameSpaceSession(id, sessionID, name)
+}
+
+// ArchiveSpaceSession archives or unarchives one session of a space.
+func (a *API) ArchiveSpaceSession(id, sessionID string, archived bool) error {
+	return a.h.archiveSpaceSession(id, sessionID, archived)
+}
+
+// DeleteSpaceSession removes one session (never the last remaining one) and
+// closes its member connections.
+func (a *API) DeleteSpaceSession(id, sessionID string) error {
+	return a.h.deleteSpaceSession(id, sessionID)
+}
+
+// GetSpaceFiles returns a space's on-disk SOUL.md, MEMORY.md, and ROSTER.md.
+func (a *API) GetSpaceFiles(id string) (SpaceFiles, error) {
+	return a.h.getSpaceFiles(id)
+}
+
+// SaveSpaceFiles saves edits to a space's SOUL.md and MEMORY.md.
+func (a *API) SaveSpaceFiles(id, soul, memory string) (SpaceFiles, error) {
+	return a.h.saveSpaceFiles(id, soul, memory)
+}
+
+// PinSpace pins or unpins a space in the sidebar.
+func (a *API) PinSpace(id string, pinned bool) (Space, error) {
+	sp, ok := a.h.spaces.update(id, func(s *Space) { s.Pinned = pinned })
+	if !ok {
+		return Space{}, errors.New("协作空间不存在")
+	}
+	a.h.pushSpaceMeta(sp)
+	return a.h.decorateSpace(sp), nil
+}
+
+// ArchiveSpace archives or unarchives a space.
+func (a *API) ArchiveSpace(id string, archived bool) (Space, error) {
+	sp, ok := a.h.spaces.update(id, func(s *Space) { s.Archived = archived })
+	if !ok {
+		return Space{}, errors.New("协作空间不存在")
+	}
+	a.h.pushSpaceMeta(sp)
+	return a.h.decorateSpace(sp), nil
 }
 
 // ListDir lists the subdirectories of path, for the folder picker.
