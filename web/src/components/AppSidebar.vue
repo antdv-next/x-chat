@@ -1413,7 +1413,7 @@ async function confirmDeleteSpaceSession() {
 
     <!-- ==================== MODE 1: CHAT ==================== -->
     <template v-if="store.navMode === 'chat'">
-      <div class="px-[10px] pt-[2px] pb-2 flex flex-col gap-[6px]">
+      <div class="pl-[10px] pr-[14px] pt-[2px] pb-2 flex flex-col gap-[6px]">
         <button
           class="group/new w-full h-[34px] flex items-center gap-2 px-[10px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_4.5%,transparent)] text-ink text-[13px] fw-530 whitespace-nowrap cursor-pointer transition-all duration-140 ease-xc hover:bg-surface hover:border-line active:scale-[0.99]"
           @click="newConversation()"
