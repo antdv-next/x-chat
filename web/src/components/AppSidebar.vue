@@ -1168,6 +1168,28 @@ const filteredSpaces = computed(() => {
     );
 });
 
+const openSpaceMenuId = ref<string | null>(null);
+
+function onSpaceMenuOpenChange(spaceId: string, open: boolean) {
+  if (open) {
+    openSpaceMenuId.value = spaceId;
+  } else if (openSpaceMenuId.value === spaceId) {
+    openSpaceMenuId.value = null;
+  }
+}
+
+function spaceHasStatusDot(sp: Space): boolean {
+  return (sp.pending ?? 0) > 0 || sp.status === "running" || spaceOutcomeOf(sp) === "unseen";
+}
+
+function spaceNamePadClass(sp: Space): string {
+  if (openSpaceMenuId.value === sp.id) return "!pr-[42px]";
+  const hasDot = spaceHasStatusDot(sp);
+  if (sp.pinned && hasDot) return "pr-[26px]";
+  if (sp.pinned || hasDot) return "pr-[16px]";
+  return "";
+}
+
 function spaceMenuFor(sp: Space) {
   const item = (key: string, icon: () => unknown, label: string, danger = false) => ({
     key,
@@ -1189,6 +1211,7 @@ function spaceMenuFor(sp: Space) {
       item("delete", () => h(DeleteOutlined), "删除协作空间", true),
     ],
     onClick: ({ key }: { key: string }) => {
+      if (openSpaceMenuId.value === sp.id) openSpaceMenuId.value = null;
       if (key === "settings") openSpaceDialog(sp.id);
       if (key === "pin") void pinSpace(sp.id, !sp.pinned);
       if (key === "archive") {
@@ -1205,6 +1228,14 @@ function spaceMenuFor(sp: Space) {
     },
   };
 }
+
+const spaceMenus = computed(() => {
+  const map: Record<string, ReturnType<typeof spaceMenuFor>> = {};
+  for (const sp of filteredSpaces.value) {
+    map[sp.id] = spaceMenuFor(sp);
+  }
+  return map;
+});
 
 async function confirmDeleteSpaceItem() {
   const sp = spaceToDelete.value;
@@ -1777,7 +1808,7 @@ async function confirmDeleteSpaceSession() {
               tabindex="0"
               class="group/sp relative min-h-[34px] px-2 py-1.5 rounded-[9px] flex items-center gap-1.5 cursor-pointer select-none transition-colors duration-140"
               :class="
-                store.activeSpaceId === sp.id
+                store.activeSpaceId === sp.id || openSpaceMenuId === sp.id
                   ? 'bg-hover/90 text-ink'
                   : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink'
               "
@@ -1819,44 +1850,67 @@ async function confirmDeleteSpaceSession() {
                 </span>
               </div>
 
-              <span class="flex-1 min-w-0 truncate text-[12.5px] fw-600" :class="store.activeSpaceId === sp.id ? 'text-ink' : ''">
+              <span
+                class="flex-1 min-w-0 truncate text-[12.5px] fw-600 group-hover/sp:pr-[42px] group-focus-within/sp:pr-[42px]"
+                :class="[store.activeSpaceId === sp.id ? 'text-ink' : '', spaceNamePadClass(sp)]"
+              >
                 {{ sp.name }}
               </span>
 
-              <PushpinFilled v-if="sp.pinned" class="text-[10px] text-ink-3 flex-none" />
+              <!-- Compact Pin & Status Indicator (fades out on hover / open menu; never uses display:none) -->
+              <div
+                v-if="sp.pinned || spaceHasStatusDot(sp)"
+                class="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 pointer-events-none transition-opacity duration-140 group-hover/sp:opacity-0 group-focus-within/sp:opacity-0"
+                :class="{ 'opacity-0': openSpaceMenuId === sp.id }"
+              >
+                <PushpinFilled v-if="sp.pinned" class="text-[10px] text-ink-3 flex-none" />
+                <span
+                  v-if="(sp.pending ?? 0) > 0"
+                  class="w-[7px] h-[7px] rounded-full bg-warn animate-xc-pulse flex-none"
+                  title="有成员等待确认"
+                />
+                <span
+                  v-else-if="sp.status === 'running'"
+                  class="w-[7px] h-[7px] rounded-full bg-ok animate-xc-pulse flex-none"
+                  title="协作进行中"
+                />
+                <span
+                  v-else-if="spaceOutcomeOf(sp) === 'unseen'"
+                  class="w-[7px] h-[7px] rounded-full bg-ok flex-none"
+                  title="有新回复"
+                />
+              </div>
 
-              <!-- Compact Status Indicator (hides on hover to make room for actions) -->
-              <span
-                v-if="(sp.pending ?? 0) > 0"
-                class="w-[7px] h-[7px] rounded-full bg-warn animate-xc-pulse flex-none group-hover/sp:hidden"
-                title="有成员等待确认"
-              />
-              <span
-                v-else-if="sp.status === 'running'"
-                class="w-[7px] h-[7px] rounded-full bg-ok animate-xc-pulse flex-none group-hover/sp:hidden"
-                title="协作进行中"
-              />
-              <span
-                v-else-if="spaceOutcomeOf(sp) === 'unseen'"
-                class="w-[7px] h-[7px] rounded-full bg-ok flex-none group-hover/sp:hidden"
-                title="有新回复"
-              />
-
-              <div class="hidden group-hover/sp:flex items-center gap-[1px] flex-none">
+              <!-- Hover Actions: always mounted in layout so Tooltip & Dropdown anchors never collapse to (0,0) -->
+              <div
+                class="absolute right-[6px] top-1/2 -translate-y-1/2 flex items-center gap-[1px] transition-opacity duration-140"
+                :class="
+                  openSpaceMenuId === sp.id
+                    ? 'opacity-100 pointer-events-auto'
+                    : 'opacity-0 pointer-events-none group-hover/sp:opacity-100 group-hover/sp:pointer-events-auto group-focus-within/sp:opacity-100 group-focus-within/sp:pointer-events-auto'
+                "
+              >
                 <Tooltip title="新建会话" :mouse-enter-delay="0.3">
                   <button
                     type="button"
-                    class="w-5 h-5 rounded-[5px] border-0 p-0 bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer hover:bg-active hover:text-ink"
+                    class="w-5 h-5 rounded-[5px] border-0 p-0 bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
                     aria-label="新建会话"
                     @click.stop="onNewSpaceSession(sp)"
                   >
                     <Icon icon="lucide:plus" :width="13" :height="13" />
                   </button>
                 </Tooltip>
-                <Dropdown :menu="spaceMenuFor(sp)" :trigger="['click']" placement="bottomRight">
+                <Dropdown
+                  :menu="spaceMenus[sp.id]"
+                  :trigger="['click']"
+                  placement="bottomRight"
+                  destroy-on-hidden
+                  @open-change="(open: boolean) => onSpaceMenuOpenChange(sp.id, open)"
+                >
                   <button
                     type="button"
-                    class="w-5 h-5 rounded-[5px] border-0 p-0 bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer hover:bg-active hover:text-ink"
+                    class="w-5 h-5 rounded-[5px] border-0 p-0 bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
+                    :class="{ 'bg-active text-ink': openSpaceMenuId === sp.id }"
                     aria-label="空间操作"
                     @click.stop
                   >
