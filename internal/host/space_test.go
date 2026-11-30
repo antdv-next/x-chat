@@ -410,3 +410,49 @@ func TestSpaceSessionMigrationAndIsolation(t *testing.T) {
 		t.Fatal("deleting the last remaining session should be rejected")
 	}
 }
+
+func TestNewSpaceSessionReusesEmptyAndPopulatesPreview(t *testing.T) {
+	_, api := newTestSpaceHost(t)
+
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:         "复用测试空间",
+		LeaderMode:   "bot",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	initialID := sp.ActiveSessionID
+
+	// Clicking "新建会话" while the initial session is still empty should reuse it
+	reused, err := api.NewSpaceSession(sp.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused.ID != initialID {
+		t.Fatalf("expected empty session %s to be reused, got %s", initialID, reused.ID)
+	}
+
+	// Sending a message immediately stamps the session preview and auto-renames it
+	if err := api.SendSpace(context.Background(), sp.ID, initialID, []Block{{"type": "text", "text": "优化终端高度问题"}}); err != nil {
+		t.Fatal(err)
+	}
+	detail, err := api.OpenSpace(sp.ID, initialID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Session.Preview != "优化终端高度问题" || detail.Session.Name != "优化终端高度问题" {
+		t.Fatalf("expected preview and name to be populated immediately, got name=%q preview=%q", detail.Session.Name, detail.Session.Preview)
+	}
+
+	// Now that the first session has content, NewSpaceSession creates a fresh one
+	fresh, err := api.NewSpaceSession(sp.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fresh.ID == initialID {
+		t.Fatalf("expected fresh session after previous session received messages")
+	}
+}
+

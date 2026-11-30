@@ -7,7 +7,7 @@ import { Tooltip, message } from "antdv-next";
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { ILink, ILinkProvider } from "@xterm/xterm";
 import { api, inApp } from "../api";
-import { isDark, onTermExit, onTermOut, openWorkspaceFile } from "../store";
+import { isDark, onTermExit, onTermOut, openWorkspaceFile, themeBackground } from "../store";
 
 const props = defineProps<{
   cwd: string;
@@ -54,13 +54,14 @@ function folderLabel(cwd: string, fallback: string): string {
   return last || clean;
 }
 
-function termTheme(dark: boolean) {
+function termTheme(dark: boolean, solid: boolean) {
   if (dark) {
+    const bg = solid ? "#111215" : "#0d1017";
     return {
-      background: "#0d1017",
+      background: bg,
       foreground: "#e6edf3",
       cursor: "#f4f6fb",
-      cursorAccent: "#0d1017",
+      cursorAccent: bg,
       selectionBackground: "rgba(148, 163, 184, 0.28)",
       black: "#161b22",
       red: "#f87171",
@@ -80,11 +81,12 @@ function termTheme(dark: boolean) {
       brightWhite: "#f8fafc",
     };
   }
+  const bg = solid ? "#ffffff" : "#f8fafc";
   return {
-    background: "#f8fafc",
+    background: bg,
     foreground: "#111318",
     cursor: "#14161c",
-    cursorAccent: "#f8fafc",
+    cursorAccent: bg,
     selectionBackground: "rgba(15, 23, 42, 0.16)",
     black: "#1e293b",
     red: "#dc2626",
@@ -351,7 +353,7 @@ function ensureMounted(id: string) {
     cursorStyle: "bar",
     scrollback: 5000,
     allowProposedApi: false,
-    theme: termTheme(isDark.value),
+    theme: termTheme(isDark.value, themeBackground.value === "solid"),
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
@@ -382,23 +384,31 @@ function ensureMounted(id: string) {
   }
 
   requestAnimationFrame(() => fitActive(true));
+  // Re-fit once fonts settle or panel width transition completes.
+  void document.fonts?.ready?.then(() => fitActive(true));
 }
 
 function fitActive(force = false) {
   if (!props.visible || !activeId.value) return;
   const stage = stageRef.value;
+  let w = 0;
+  let h = 0;
   if (stage) {
-    const w = stage.clientWidth;
-    const h = stage.clientHeight;
+    w = stage.clientWidth;
+    h = stage.clientHeight;
     if (w <= 0 || h <= 0) return;
     if (!force && w === lastStageW && h === lastStageH) return;
-    lastStageW = w;
-    lastStageH = h;
   }
   const inst = instances.get(activeId.value);
   if (!inst) return;
   try {
+    const dims = inst.fit.proposeDimensions();
+    if (!dims || !Number.isFinite(dims.cols) || !Number.isFinite(dims.rows)) return;
     inst.fit.fit();
+    if (stage) {
+      lastStageW = w;
+      lastStageH = h;
+    }
   } catch {
     /* ignore while hidden or zero-sized */
   }
@@ -493,12 +503,14 @@ watch(
       fitActive(true);
       if (activeId.value) instances.get(activeId.value)?.term.focus();
     });
+    // WorkspacePanel animates open over 240ms; ensure final dimensions are fitted.
+    window.setTimeout(() => fitActive(true), 260);
   },
   { immediate: true },
 );
 
-watch(isDark, (dark) => {
-  const th = termTheme(dark);
+watch([isDark, themeBackground], ([dark, bg]) => {
+  const th = termTheme(dark, bg === "solid");
   for (const { term } of instances.values()) {
     term.options.theme = th;
   }
@@ -598,13 +610,13 @@ defineExpose({ createTerminal });
       </div>
     </div>
 
-    <div ref="stageRef" class="flex-1 min-h-0 relative bg-term px-2 py-[6px] overflow-hidden">
+    <div ref="stageRef" class="flex-1 min-h-0 relative bg-term overflow-hidden">
       <div
         v-for="tab in tabs"
         :key="tab.id"
         v-show="tab.id === activeId"
         :ref="(el) => setMountRef(tab.id, el)"
-        class="xc-term-mount w-full h-full"
+        class="xc-term-mount absolute inset-x-2 inset-y-[6px]"
       />
       <div v-if="tabs.length === 0 && !creating" class="absolute inset-0 flex flex-col items-center justify-center gap-[10px] text-[12.5px]">
         <span class="text-ink-3">还没有打开终端</span>

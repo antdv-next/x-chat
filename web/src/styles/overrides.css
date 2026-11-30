@@ -290,6 +290,7 @@
 
 /* TerminalPane xterm container */
 .xc-term-mount .xterm {
+  width: 100%;
   height: 100%;
   background: var(--term-bg);
 }

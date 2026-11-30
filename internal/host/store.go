@@ -44,12 +44,25 @@ func openStore(dir string) (*store, error) {
 	if err == nil {
 		var list []*Meta
 		if json.Unmarshal(b, &list) == nil {
+			healed := false
 			for _, m := range list {
 				if m != nil && m.ID != "" {
 					m.Status = "idle"
 					m.Pending = 0
+					if !m.TitleLocked && sanitizeSessionTitle(m.Title, m.BotID != "") == "" && m.Title != "" {
+						if p := oneLine(stripBotContext(m.Preview), 28); p != "" {
+							m.Title = p
+						} else {
+							m.Title = "新对话"
+						}
+						healed = true
+					}
 					s.metas[m.ID] = m
 				}
+			}
+			if healed {
+				s.dirty[indexKey] = true
+				s.schedule(flushDelay)
 			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {

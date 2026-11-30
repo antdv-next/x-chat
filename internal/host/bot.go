@@ -449,6 +449,38 @@ func stripBotContext(text string) string {
 	return text
 }
 
+// sanitizeSessionTitle cleans an ACP session_info title so injected
+// <bot-context> headers (often truncated by agents like Codex before the
+// closing tag) never overwrite a conversation's real title.
+func sanitizeSessionTitle(raw string, isBot bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	openLower := strings.ToLower(botContextOpenTag)
+	closeLower := strings.ToLower(botContextCloseTag)
+	if strings.HasPrefix(lower, openLower) {
+		if idx := strings.Index(lower, closeLower); idx >= 0 {
+			trimmed = strings.TrimSpace(trimmed[idx+len(botContextCloseTag):])
+			lower = strings.ToLower(trimmed)
+		} else {
+			return ""
+		}
+	}
+	if trimmed == "" || strings.Contains(lower, openLower) || strings.Contains(lower, closeLower) {
+		return ""
+	}
+	if isBot {
+		for _, prefix := range []string{"bot:", "唤醒时间:", "bot 工作目录:", "## 身份与守则", "## 长期记忆"} {
+			if strings.HasPrefix(lower, prefix) {
+				return ""
+			}
+		}
+	}
+	return oneLine(trimmed, 40)
+}
+
 func (h *Host) ensureBotMapsLocked() {
 	if h.botRunning == nil {
 		h.botRunning = map[string]string{}

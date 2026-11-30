@@ -52,8 +52,12 @@ const HERO_MASCOTS = [
   { key: "pie", avatar: "aora:c=dot&f=pie", name: "复古派眼" },
 ] as const;
 
+const DEFAULT_SPACE_SESSION_NAME_RE = /^会话 \d+$/;
+
 function activeSessionCountOf(sp: Space): number {
-  return (sp.sessions ?? []).filter((s) => !s.archived).length;
+  return (sp.sessions ?? []).filter(
+    (s) => !s.archived && (Boolean(s.preview) || !DEFAULT_SPACE_SESSION_NAME_RE.test(s.name)),
+  ).length;
 }
 
 async function enterSpace(spaceId: string) {

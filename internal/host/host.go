@@ -704,14 +704,28 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 	h.emit(id, Event{"type": "user_message", "id": newID(), "blocks": blocks, "t": now()})
 	first := m.Preview == ""
 	displayText := stripBotContext(text)
+	fallbackPreview := ""
+	if strings.TrimSpace(displayText) == "" && len(blocks) > 0 {
+		fallbackPreview = "[图片]"
+		for _, b := range blocks {
+			if b["type"] != "image" && b["type"] != "text" {
+				fallbackPreview = "[附件]"
+				break
+			}
+		}
+	}
 	m, _ = h.store.update(id, func(mm *Meta) {
 		mm.UpdatedAt = now()
 		if p := oneLine(displayText, 80); p != "" {
 			mm.Preview = p
+		} else if fallbackPreview != "" {
+			mm.Preview = fallbackPreview
 		}
 		if first && !mm.TitleLocked && mm.Title == "新对话" {
 			if t := oneLine(displayText, 28); t != "" {
 				mm.Title = t
+			} else if fallbackPreview != "" {
+				mm.Title = fallbackPreview
 			}
 		}
 	})
@@ -825,11 +839,18 @@ func (h *Host) agentEvents(id string, events []Event) {
 		if t == "session_info" {
 			if title, ok := e["title"].(string); ok && strings.TrimSpace(title) != "" {
 				go func(title string) {
+					changed := false
 					if m, ok := h.store.update(id, func(mm *Meta) {
-						if !mm.TitleLocked {
-							mm.Title = oneLine(title, 40)
+						if mm.TitleLocked {
+							return
 						}
-					}); ok {
+						clean := sanitizeSessionTitle(title, mm.BotID != "")
+						if clean == "" || clean == mm.Title {
+							return
+						}
+						mm.Title = clean
+						changed = true
+					}); ok && changed {
 						h.pushMeta(m)
 					}
 				}(title)

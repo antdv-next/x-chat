@@ -2336,16 +2336,25 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 		msgSeq = eventSeq(stamped[len(stamped)-1])
 	}
 
-	// Auto-name a default-named session from its first user message.
+	// Auto-name a default-named session from its first user message and stamp its preview immediately.
+	preview := oneLine(text, 80)
+	if preview == "" && len(extraBlocks) > 0 {
+		preview = "[图片消息]"
+	}
 	if spaceDefaultSessionNameRe.MatchString(sess.Name) {
 		if title := oneLine(text, 24); title != "" {
 			_, _ = h.spaces.renameSession(spaceID, sessionID, title)
+		} else if preview != "" {
+			_, _ = h.spaces.renameSession(spaceID, sessionID, preview)
 		}
+	}
+	if preview != "" {
+		_ = h.spaces.updateSessionPreview(spaceID, sessionID, preview)
 	}
 	updated, _ := h.spaces.update(spaceID, func(s *Space) {
 		s.UpdatedAt = now()
-		if p := oneLine(text, 80); p != "" {
-			s.Preview = p
+		if preview != "" {
+			s.Preview = preview
 		}
 	})
 	h.pushSpaceMeta(updated)
@@ -3253,7 +3262,9 @@ func (h *Host) respondSpacePermission(ctx context.Context, spaceID, sessionID, b
 
 // ------------------------------------------------------------ space sessions
 
-// newSpaceSession appends a fresh collaboration thread to a space.
+// newSpaceSession appends a fresh collaboration thread to a space. When no
+// explicit name is supplied and the space already has an unused empty session,
+// reuse it so repeated clicks do not pile up blank threads.
 func (h *Host) newSpaceSession(spaceID, name string) (SpaceSession, error) {
 	sp, ok := h.spaces.get(spaceID)
 	if !ok {
@@ -3261,6 +3272,17 @@ func (h *Host) newSpaceSession(spaceID, name string) (SpaceSession, error) {
 	}
 	norm := strings.TrimSpace(name)
 	if norm == "" {
+		for _, existing := range sp.Sessions {
+			if existing.Archived || existing.Preview != "" || !spaceDefaultSessionNameRe.MatchString(existing.Name) {
+				continue
+			}
+			if len(h.spaces.transcript(spaceRunKey(spaceID, existing.ID))) > 0 {
+				continue
+			}
+			updated, _ := h.spaces.update(spaceID, func(s *Space) { s.ActiveSessionID = existing.ID })
+			h.pushSpaceMeta(updated)
+			return existing, nil
+		}
 		used := make(map[string]bool, len(sp.Sessions))
 		for _, s := range sp.Sessions {
 			used[s.Name] = true

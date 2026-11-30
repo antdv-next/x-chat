@@ -421,3 +421,67 @@ func TestOpenBotChatReusesEmptyConversation(t *testing.T) {
 	delete(h.lives, m3.ID)
 	h.liveMu.Unlock()
 }
+
+func TestSanitizeSessionTitleAndHealOnLoad(t *testing.T) {
+	cases := []struct {
+		raw   string
+		isBot bool
+		want  string
+	}{
+		{"<bot-context> Bot: 代码审查 (bot-123)", true, ""},
+		{"<bot-context>\nBot: 代码审查\n</bot-context>\n\n帮我审查 PR #12", true, "帮我审查 PR #12"},
+		{"Bot: 代码审查 (bot-123)", true, ""},
+		{"唤醒时间: 2026-11-30 16:00:00", true, ""},
+		{"## 身份与守则 (SOUL.md)", true, ""},
+		{"审查支付模块边界条件", true, "审查支付模块边界条件"},
+		{"普通对话标题", false, "普通对话标题"},
+	}
+	for _, tc := range cases {
+		if got := sanitizeSessionTitle(tc.raw, tc.isBot); got != tc.want {
+			t.Fatalf("sanitizeSessionTitle(%q, %v) = %q, want %q", tc.raw, tc.isBot, got, tc.want)
+		}
+	}
+
+	// agentEvents must not overwrite a Bot conversation's real title with a <bot-context> session_info title
+	dataDir := t.TempDir()
+	st, err := openStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &Host{
+		store: st,
+		opts:  Options{DataDir: dataDir, Push: func(Push) {}},
+		lives: map[string]*live{},
+	}
+	st.create(Meta{
+		ID:      "c-bot-title",
+		BotID:   "bot-1",
+		Title:   "检查登录接口幂等性",
+		Preview: "检查登录接口幂等性",
+	})
+	h.agentEvents("c-bot-title", []Event{
+		{"type": "session_info", "title": "<bot-context> Bot: 代码审查 (bot-1)"},
+	})
+	time.Sleep(50 * time.Millisecond)
+	m, _ := st.meta("c-bot-title")
+	if m.Title != "检查登录接口幂等性" {
+		t.Fatalf("bot title overwritten by injected context: got %q", m.Title)
+	}
+
+	// openStore should automatically heal persisted <bot-context> titles using Preview
+	st.update("c-bot-title", func(mm *Meta) {
+		mm.Title = "<bot-context> Bot: 代码审…"
+		mm.Preview = "检查登录接口幂等性"
+	})
+	st.flush()
+
+	reopened, err := openStore(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	healed, ok := reopened.meta("c-bot-title")
+	if !ok || healed.Title != "检查登录接口幂等性" {
+		t.Fatalf("expected openStore to heal corrupted bot title, got %q", healed.Title)
+	}
+}
+
