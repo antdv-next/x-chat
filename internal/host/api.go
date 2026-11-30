@@ -228,16 +228,36 @@ func (a *API) SetMode(ctx context.Context, id, modeID string) error {
 
 // SetConfig changes a session config option, such as the model.
 func (a *API) SetConfig(ctx context.Context, id, configID string, value any) error {
+	prevOpts := a.h.liveState(id).ConfigOptions
+	prevVal := currentConfigOptionValue(configID, prevOpts)
 	if err := a.h.callLive(ctx, id, "setConfig", map[string]any{"configId": configID, "value": value}); err != nil {
 		return err
 	}
 	// ACP keeps config options in the session only. Remember the model choice
 	// on the conversation so open() can re-apply it after a restart or resume.
-	if chosen, ok := value.(string); ok && isModelConfigOption(configID, a.h.liveState(id).ConfigOptions) {
+	opts := a.h.liveState(id).ConfigOptions
+	if len(opts) == 0 {
+		opts = prevOpts
+	}
+	if chosen, ok := value.(string); ok && isModelConfigOption(configID, opts) {
+		if prevVal == "" {
+			if m, ok := a.h.store.meta(id); ok {
+				prevVal = m.ModelValue
+			}
+		}
 		a.h.store.update(id, func(m *Meta) {
 			m.ModelConfigID = configID
 			m.ModelValue = chosen
 		})
+		if chosen != "" && chosen != prevVal && a.h.hasConversationMessages(id) {
+			prevLabel := configOptionLabel(configID, prevVal, opts)
+			nextLabel := configOptionLabel(configID, chosen, opts)
+			noticeText := fmt.Sprintf("模型已切换为 %s", nextLabel)
+			if prevLabel != "" && prevLabel != nextLabel {
+				noticeText = fmt.Sprintf("模型已切换：%s → %s", prevLabel, nextLabel)
+			}
+			a.h.emit(id, Event{"type": "notice", "level": "info", "text": noticeText, "t": now()})
+		}
 	}
 	return nil
 }
@@ -254,6 +274,68 @@ func isModelConfigOption(configID string, options []any) bool {
 		break
 	}
 	return strings.Contains(strings.ToLower(configID), "model")
+}
+
+func currentConfigOptionValue(configID string, options []any) string {
+	for _, raw := range options {
+		opt, ok := raw.(map[string]any)
+		if !ok || opt["id"] != configID {
+			continue
+		}
+		if cur, ok := opt["currentValue"].(string); ok {
+			return cur
+		}
+		break
+	}
+	return ""
+}
+
+func configOptionLabel(configID, value string, options []any) string {
+	if value == "" {
+		return ""
+	}
+	for _, raw := range options {
+		opt, ok := raw.(map[string]any)
+		if !ok || opt["id"] != configID {
+			continue
+		}
+		rawList, ok := opt["options"].([]any)
+		if !ok {
+			break
+		}
+		for _, item := range rawList {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if groupOpts, ok := m["options"].([]any); ok {
+				for _, sub := range groupOpts {
+					if sm, ok := sub.(map[string]any); ok && sm["value"] == value {
+						if name, _ := sm["name"].(string); name != "" {
+							return name
+						}
+					}
+				}
+				continue
+			}
+			if m["value"] == value {
+				if name, _ := m["name"].(string); name != "" {
+					return name
+				}
+			}
+		}
+		break
+	}
+	return value
+}
+
+func (h *Host) hasConversationMessages(id string) bool {
+	for _, ev := range h.store.transcript(id) {
+		if t, _ := ev["type"].(string); t == "user_message" {
+			return true
+		}
+	}
+	return false
 }
 
 // Rename sets a conversation's title; agents no longer retitle it.

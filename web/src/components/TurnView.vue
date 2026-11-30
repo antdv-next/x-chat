@@ -6,7 +6,7 @@ import { Image } from "antdv-next";
 import { computed, h, ref } from "vue";
 import { store } from "../store";
 import { stateForTurn } from "../botAvatar";
-import { answerText, userText, type Turn } from "../transcript";
+import { answerText, userText, type Segment, type Turn } from "../transcript";
 import type { Block } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
@@ -123,6 +123,19 @@ const reasoningSeconds = computed(() => {
   return Math.max(1, Math.round((thought.endedAt - thought.startedAt) / 1000));
 });
 
+const isStandaloneNotice = computed(
+  () =>
+    !props.turn.user &&
+    props.turn.end?.stopReason === "notice" &&
+    props.turn.segments.length > 0 &&
+    props.turn.segments.every((s) => s.kind === "notice"),
+);
+const standaloneNotices = computed(() =>
+  isStandaloneNotice.value
+    ? props.turn.segments.filter((s): s is Extract<Segment, { kind: "notice" }> => s.kind === "notice")
+    : [],
+);
+
 const hasAnswer = computed(() => text.value.length > 0);
 const hasAgentContent = computed(() => props.turn.segments.length > 0 || streaming.value || failed.value);
 
@@ -222,8 +235,41 @@ const actionItems = computed<ActionItemType[]>(() => {
       </Bubble>
     </div>
 
+    <!-- Standalone system notice divider (e.g. model switched / session reset) -->
+    <div v-if="isStandaloneNotice" class="flex flex-col gap-1.5 my-1">
+      <div
+        v-for="seg in standaloneNotices"
+        :key="seg.id"
+        class="flex items-center gap-3.5 select-none animate-xc-bubble-in"
+      >
+        <div class="flex-1 h-[1px] bg-gradient-to-r from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
+        <div
+          class="inline-flex items-center gap-1.5 text-[11.5px] leading-none"
+          :class="seg.level === 'error' ? 'text-err' : seg.level === 'warn' ? 'text-warn' : 'text-ink-3'"
+        >
+          <svg
+            v-if="seg.text.startsWith('模型已切换')"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.9"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="w-[12px] h-[12px] opacity-80 flex-none"
+          >
+            <path d="m16 3 4 4-4 4" />
+            <path d="M20 7H4" />
+            <path d="m8 21-4-4 4-4" />
+            <path d="M4 17h16" />
+          </svg>
+          <span class="tracking-[0.01em]">{{ seg.text }}</span>
+        </div>
+        <div class="flex-1 h-[1px] bg-gradient-to-l from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
+      </div>
+    </div>
+
     <!-- Agent Bubble with provider logo avatar, XMarkdown rendering, and @antdv-next/x Actions -->
-    <div v-if="hasAgentContent" class="min-w-0 animate-xc-bubble-in">
+    <div v-else-if="hasAgentContent" class="min-w-0 animate-xc-bubble-in">
       <Bubble
         placement="start"
         variant="borderless"
