@@ -12,6 +12,7 @@ import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import ReasoningBlock from "./ReasoningBlock.vue";
+import TaskDurationDivider, { type TaskRunStatus } from "./TaskDurationDivider.vue";
 import TextBlock from "./TextBlock.vue";
 import ToolChain from "./ToolChain.vue";
 
@@ -89,11 +90,31 @@ const botState = computed(() =>
   }),
 );
 
-const durationText = computed(() => {
+const toolCallCount = computed(() =>
+  props.turn.segments.reduce((n, seg) => (seg.kind === "tools" ? n + seg.calls.length : n), 0),
+);
+
+const taskDurationMs = computed<number | undefined>(() => {
   const d = props.turn.end?.durationMs;
-  if (!d || d < 1000) return "";
-  const s = Math.round(d / 1000);
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (typeof d === "number" && d >= 0) return d;
+  if (props.turn.end && props.turn.startedAt) {
+    return Math.max(0, props.turn.end.t - props.turn.startedAt);
+  }
+  return undefined;
+});
+
+const taskStatus = computed<TaskRunStatus>(() => {
+  const reason = props.turn.end?.stopReason;
+  if (reason === "cancelled") return "cancelled";
+  if (reason === "max_tokens") return "truncated";
+  if (failed.value) return "error";
+  return "done";
+});
+
+const showTaskDuration = computed(() => {
+  if (!hasAgentContent.value || streaming.value || !ended.value) return false;
+  if (props.turn.end?.stopReason === "notice") return false;
+  return true;
 });
 
 const reasoningSeconds = computed(() => {
@@ -304,10 +325,17 @@ const actionItems = computed<ActionItemType[]>(() => {
             :class="isLast ? 'opacity-72' : 'opacity-0'"
           >
             <Actions :items="actionItems" variant="borderless" class="xc-actions" />
-            <span v-if="durationText" class="text-[11px] text-ink-3 ml-1 font-mono">{{ durationText }}</span>
           </div>
         </template>
       </Bubble>
     </div>
+
+    <!-- Codex-style per-turn task duration & status divider -->
+    <TaskDurationDivider
+      v-if="showTaskDuration"
+      :status="taskStatus"
+      :duration-ms="taskDurationMs"
+      :tool-count="toolCallCount"
+    />
   </div>
 </template>

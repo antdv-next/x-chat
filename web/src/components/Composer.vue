@@ -533,11 +533,15 @@ const skillFilterTabs = computed(() => {
   return tabs;
 });
 
-const slashQuery = computed(() => {
-  if (selectedSkill.value) return null;
-  const m = /^\/([^\s]*)$/.exec(props.value);
-  return m ? m[1] : null;
+const slashMatch = computed<{ start: number; end: number; query: string } | null>(() => {
+  const val = props.value;
+  const m = /(?:^|[\s\u3000])\/([^\s/]*)$/.exec(val);
+  if (!m) return null;
+  const query = m[1] ?? "";
+  const start = val.length - query.length - 1;
+  return { start, end: val.length, query };
 });
+const slashQuery = computed(() => (slashMatch.value ? slashMatch.value.query : null));
 const slashDismissed = ref(false);
 watch(
   () => props.value,
@@ -557,7 +561,14 @@ const slashItems = computed<SkillEntry[]>(() => {
   });
 });
 const slashIndex = ref(0);
+const slashListRef = ref<HTMLElement | null>(null);
 watch(slashItems, () => (slashIndex.value = 0));
+watch(slashIndex, (idx) => {
+  void nextTick(() => {
+    const el = slashListRef.value?.children[idx] as HTMLElement | undefined;
+    el?.scrollIntoView({ block: "nearest" });
+  });
+});
 watch(slashOpen, (open) => {
   if (open) {
     skillFilter.value = "all";
@@ -595,9 +606,19 @@ const senderSkill = computed<SkillType | undefined>(() => {
 });
 
 function pickSkill(entry: SkillEntry) {
+  const match = slashMatch.value;
   slashDismissed.value = true;
-  selectedSkill.value = entry;
-  emit("update:value", "");
+  if (!selectedSkill.value && match && match.start === 0) {
+    selectedSkill.value = entry;
+    emit("update:value", "");
+  } else if (match) {
+    const before = props.value.slice(0, match.start);
+    const after = props.value.slice(match.end);
+    emit("update:value", `${before}/${entry.name} ${after}`);
+  } else {
+    const sep = props.value && !/\s$/.test(props.value) ? " " : "";
+    emit("update:value", `${props.value}${sep}/${entry.name} `);
+  }
   void nextTick(() => {
     senderRef.value?.focus({ cursor: "end" });
   });
@@ -690,12 +711,12 @@ function onKeydown(e: KeyboardEvent): void | false {
       return false;
     }
     if (count > 0) {
-      if (e.key === "ArrowDown" || e.key === "ArrowRight") {
+      if (e.key === "ArrowDown") {
         e.preventDefault();
         slashIndex.value = (slashIndex.value + 1) % count;
         return false;
       }
-      if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+      if (e.key === "ArrowUp") {
         e.preventDefault();
         slashIndex.value = (slashIndex.value - 1 + count) % count;
         return false;
@@ -1042,39 +1063,37 @@ defineExpose({ addFiles });
           </button>
         </div>
 
-        <div v-if="slashItems.length" class="grid [grid-template-columns:repeat(auto-fill,minmax(168px,1fr))] gap-2 max-h-[168px] overflow-y-auto p-[1px]">
+        <div ref="slashListRef" v-if="slashItems.length" class="flex flex-col gap-[2px] max-h-[220px] overflow-y-auto pr-[2px]">
           <button
             v-for="(c, i) in slashItems"
             :key="c.name"
             type="button"
-            class="flex flex-col gap-1 px-[10px] py-2 rounded-[11px] border border-solid shadow-card text-left cursor-pointer min-w-0 transition-all duration-150 ease-xc hover:-translate-y-[1px] hover:border-[color-mix(in_srgb,#6366f1_34%,var(--border-strong))] hover:shadow-pop"
+            class="flex items-center gap-2.5 w-full px-2.5 py-[6px] rounded-[8px] border border-solid text-left cursor-pointer min-w-0 transition-colors duration-120"
             :class="
               i === slashIndex
-                ? 'border-[color-mix(in_srgb,#6366f1_52%,var(--border-strong))] bg-[color-mix(in_srgb,#6366f1_7%,var(--surface-strong))]'
-                : 'border-line bg-surface-strong'
+                ? 'border-[color-mix(in_srgb,#6366f1_36%,var(--border-strong))] bg-[color-mix(in_srgb,#6366f1_9%,var(--surface-strong))]'
+                : 'border-transparent bg-transparent hover:bg-hover'
             "
             :title="c.description || c.name"
             @mouseenter="slashIndex = i"
             @mousedown.prevent="pickSkill(c)"
           >
-            <div class="flex items-center gap-[6px] min-w-0">
-              <span
-                class="w-[5px] h-[5px] rounded-full flex-none"
-                :class="c.kind === 'command' ? 'bg-ink-3' : c.source === 'project' ? 'bg-[#6366f1]' : 'bg-[#10b981]'"
-              />
-              <span class="flex-1 min-w-0 text-[12px] fw-580 text-ink truncate font-mono">/{{ c.name }}</span>
-              <span
-                class="flex-none text-[10px] leading-[15px] px-[5px] rounded-[4px]"
-                :class="
-                  c.kind === 'skill' && c.source === 'project'
-                    ? 'xc-skill-tag-project bg-[color-mix(in_srgb,#6366f1_11%,transparent)]'
-                    : 'bg-hover text-ink-3'
-                "
-              >
-                {{ skillBadgeText(c) }}
-              </span>
-            </div>
-            <div class="text-[11px] leading-[1.4] text-ink-3 truncate">{{ c.description || '点击或按 Enter 唤起' }}</div>
+            <span
+              class="w-[5px] h-[5px] rounded-full flex-none"
+              :class="c.kind === 'command' ? 'bg-ink-3' : c.source === 'project' ? 'bg-[#6366f1]' : 'bg-[#10b981]'"
+            />
+            <span class="flex-none max-w-[200px] text-[12.5px] fw-560 text-ink truncate font-mono">/{{ c.name }}</span>
+            <span class="flex-1 min-w-0 text-[11.5px] text-ink-3 truncate">{{ c.description || '点击或按 Enter 唤起' }}</span>
+            <span
+              class="flex-none text-[10px] leading-[16px] px-[6px] rounded-[4px]"
+              :class="
+                c.kind === 'skill' && c.source === 'project'
+                  ? 'xc-skill-tag-project bg-[color-mix(in_srgb,#6366f1_11%,transparent)]'
+                  : 'bg-hover text-ink-3'
+              "
+            >
+              {{ skillBadgeText(c) }}
+            </span>
           </button>
         </div>
         <div v-else class="py-3 px-2 text-center text-[12px] text-ink-3">
