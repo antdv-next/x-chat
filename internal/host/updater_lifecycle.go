@@ -134,13 +134,7 @@ func auInstall(
 	case res.TimedOut:
 		return nil, fmt.Errorf("安装 %s 超时：%d 分钟仍未完成，请检查网络或换用镜像后重试", spec.Name, int(auInstallTimeout.Minutes()))
 	case res.Code != 0:
-		msg := auFirstNonEmptyLine(res.Stderr)
-		if msg == "" {
-			msg = auFirstNonEmptyLine(res.Stdout)
-		}
-		if msg == "" {
-			msg = fmt.Sprintf("退出码 %d", res.Code)
-		}
+		msg := auExtractErrorSummary(res.Stderr, res.Stdout, res.Code)
 		return nil, fmt.Errorf("安装 %s 失败：%s", spec.Name, msg)
 	}
 
@@ -332,13 +326,7 @@ func auUninstall(
 	}
 
 	if res.Code != 0 {
-		msg := auFirstNonEmptyLine(res.Stderr)
-		if msg == "" {
-			msg = auFirstNonEmptyLine(res.Stdout)
-		}
-		if msg == "" {
-			msg = fmt.Sprintf("退出码 %d", res.Code)
-		}
+		msg := auExtractErrorSummary(res.Stderr, res.Stdout, res.Code)
 		return nil, fmt.Errorf("卸载 %s 失败：%s", spec.Name, msg)
 	}
 

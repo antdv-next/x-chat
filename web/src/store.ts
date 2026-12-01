@@ -291,8 +291,10 @@ export function openWorkspaceFile(target: string, cwd?: string): boolean {
 
 type TermOutListener = (id: string, data: string) => void;
 type TermExitListener = (id: string, exitCode: number) => void;
+type AgentUpdateListener = (progress: AgentUpdateProgress) => void;
 const termOutListeners = new Set<TermOutListener>();
 const termExitListeners = new Set<TermExitListener>();
+const agentUpdateListeners = new Set<AgentUpdateListener>();
 
 export function onTermOut(fn: TermOutListener): () => void {
   termOutListeners.add(fn);
@@ -302,6 +304,11 @@ export function onTermOut(fn: TermOutListener): () => void {
 export function onTermExit(fn: TermExitListener): () => void {
   termExitListeners.add(fn);
   return () => termExitListeners.delete(fn);
+}
+
+export function onAgentUpdate(fn: AgentUpdateListener): () => void {
+  agentUpdateListeners.add(fn);
+  return () => agentUpdateListeners.delete(fn);
 }
 
 // ------------------------------------------------------------------ theme
@@ -516,6 +523,7 @@ function onPush(p: Push) {
           store.agentUpdateLogsById[p.agentUpdate.agentId] = logs;
         }
       }
+      for (const fn of agentUpdateListeners) fn(p.agentUpdate);
       return;
     case "term_out":
       for (const fn of termOutListeners) fn(p.termOut.id, p.termOut.data);

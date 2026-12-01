@@ -546,7 +546,59 @@ func auLogLine(raw string) string {
 	return line
 }
 
-var auStripANSI = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+var (
+	auStripANSI        = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	auErrLineRe        = regexp.MustCompile(`(?i)(?:mise\s+ERROR|npm\s+(?:ERR!|error)|\bERR_[A-Z0-9_]+\b|\berror\b|\bfatal\b|\bpanic\b)`)
+	auErrBoilerplateRe = regexp.MustCompile(`(?i)^(?:mise\s+ERROR\s+(?:Version:|Run\s+with\s+--verbose)|npm\s+(?:ERR!|error)\s+A\s+complete\s+log\s+of\s+this\s+run)`)
+	auErrFailedLineRe  = regexp.MustCompile(`(?i)\bfailed\b`)
+	auMiseSummaryRe    = regexp.MustCompile(`(?i)^mise\b.*\binstalled\s+\d+\s+tools?\b.*\bfailed\b`)
+)
+
+// auExtractErrorSummary picks the most actionable error line from a failed
+// command's stderr/stdout instead of blindly taking the first banner line.
+func auExtractErrorSummary(stderr, stdout string, exitCode int) string {
+	collectLines := func(s string) []string {
+		normalized := strings.ReplaceAll(s, "\r\n", "\n")
+		normalized = strings.ReplaceAll(normalized, "\r", "\n")
+		var out []string
+		for _, raw := range strings.Split(normalized, "\n") {
+			if line := strings.TrimSpace(auLogLine(raw)); line != "" {
+				out = append(out, line)
+			}
+		}
+		return out
+	}
+
+	sources := [][]string{collectLines(stderr), collectLines(stdout)}
+	for _, lines := range sources {
+		for _, line := range lines {
+			if auErrBoilerplateRe.MatchString(line) {
+				continue
+			}
+			if auErrLineRe.MatchString(line) {
+				return line
+			}
+		}
+	}
+	for _, lines := range sources {
+		for _, line := range lines {
+			if auErrBoilerplateRe.MatchString(line) || auMiseSummaryRe.MatchString(line) {
+				continue
+			}
+			if auErrFailedLineRe.MatchString(line) {
+				return line
+			}
+		}
+	}
+	for _, lines := range sources {
+		for i := len(lines) - 1; i >= 0; i-- {
+			if !auErrBoilerplateRe.MatchString(lines[i]) {
+				return lines[i]
+			}
+		}
+	}
+	return fmt.Sprintf("退出码 %d", exitCode)
+}
 
 // ------------------------------------------------------------------ latest
 

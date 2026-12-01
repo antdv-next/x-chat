@@ -285,3 +285,27 @@ func TestCancelInstallAndBatch(t *testing.T) {
 		t.Fatalf("allCanceled = %d, want 2", allCanceled)
 	}
 }
+
+func TestExtractErrorSummary(t *testing.T) {
+	miseStderr := "mise by @jdx - resolving 15 tools\n" +
+		"mise ██████████ 1/1 · installed 0 tools · 1 failed in 52.3s\n" +
+		"\x1b[31mmise ERROR Failed to install npm:@deepseek-ai/dsh@0.2.3-alpha.3: stream error\x1b[0m\n" +
+		"mise ERROR Version: 2026.10.17 windows-x64 (2026-10-21)\n" +
+		"mise ERROR Run with --verbose or MISE_VERBOSE=1 for more information\n"
+	got := auExtractErrorSummary(miseStderr, "", 1)
+	want := "mise ERROR Failed to install npm:@deepseek-ai/dsh@0.2.3-alpha.3: stream error"
+	if got != want {
+		t.Fatalf("mise summary = %q, want %q", got, want)
+	}
+
+	npmStderr := "npm http fetch GET 200 https://registry.npmjs.org/foo\n" +
+		"npm error code ECONNRESET\n" +
+		"npm error A complete log of this run can be found in: /tmp/log\n"
+	if got := auExtractErrorSummary(npmStderr, "", 1); got != "npm error code ECONNRESET" {
+		t.Fatalf("npm summary = %q", got)
+	}
+
+	if got := auExtractErrorSummary("", "", 2); got != "退出码 2" {
+		t.Fatalf("empty summary = %q, want 退出码 2", got)
+	}
+}

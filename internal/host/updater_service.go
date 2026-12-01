@@ -1156,13 +1156,7 @@ func auUpgrade(ctx context.Context, env []string, opts AgentUpdateOptions, onPro
 			if res.TimedOut {
 				note = fmt.Sprintf("更新超时：%d 分钟仍未完成，请检查网络或换用镜像后重试", int(auInstallTimeout.Minutes()))
 			} else {
-				note = auFirstNonEmptyLine(res.Stderr)
-				if note == "" {
-					note = auFirstNonEmptyLine(res.Stdout)
-				}
-				if note == "" {
-					note = fmt.Sprintf("退出码 %d", res.Code)
-				}
+				note = auExtractErrorSummary(res.Stderr, res.Stdout, res.Code)
 			}
 			r.Status = auStatusFailed
 			r.Note = note
@@ -1234,10 +1228,7 @@ func auUpgrade(ctx context.Context, env []string, opts AgentUpdateOptions, onPro
 			Message:   "正在刷新 mise shims…",
 		})
 		if res := mise.reshim(ctx); res.Code != 0 {
-			msg := auFirstNonEmptyLine(res.Stderr)
-			if msg == "" {
-				msg = "未知错误"
-			}
+			msg := auExtractErrorSummary(res.Stderr, res.Stdout, res.Code)
 			report.Warnings = auDedupeStrings(append(report.Warnings, "reshim 失败："+msg))
 		}
 	}

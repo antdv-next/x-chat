@@ -14,7 +14,7 @@ import { Button, Dropdown, Input, Modal, Switch, Tag, Tooltip, message } from "a
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api } from "../api";
 import { sendTestNotification } from "../notify";
-import { refreshAgents, saveSettings, store } from "../store";
+import { onAgentUpdate, refreshAgents, saveSettings, store } from "../store";
 import type { AgentUpdateChannel, AgentUpdateReport, AgentUpdateResult, CustomAgent, Settings } from "../types";
 import ProviderIcon from "./ProviderIcon.vue";
 
@@ -106,6 +106,14 @@ const initialManagedAgents = computed(() =>
   }),
 );
 const outdatedCount = computed(() => updateReport.value?.summary.outdated ?? 0);
+const failedCount = computed(() => updateReport.value?.summary.failed ?? 0);
+const retryableResults = computed(() =>
+  (updateReport.value?.results ?? []).filter((r) => r.status === "outdated" || r.status === "failed"),
+);
+const batchActionLabel = computed(() => {
+  if (outdatedCount.value === 0 && failedCount.value > 0) return `重试失败 (${failedCount.value})`;
+  return `全部更新 (${retryableResults.value.length})`;
+});
 const anyUpgrading = computed(
   () =>
     upgradingAll.value ||
@@ -115,7 +123,9 @@ const anyUpgrading = computed(
 );
 const batchProgress = computed(() => (upgradingAll.value ? store.agentUpdateProgress : null));
 const activeBatchId = computed(() =>
-  upgradingAll.value && store.agentUpdateProgress?.stage !== "done"
+  upgradingAll.value &&
+  store.agentUpdateProgress?.stage !== "done" &&
+  !store.agentUpdateProgress?.result
     ? store.agentUpdateProgress?.agentId ?? ""
     : "",
 );
@@ -210,41 +220,67 @@ watch(
   { immediate: true },
 );
 
+const unsubAgentUpdate = onAgentUpdate((p) => {
+  if (p.agentId) {
+    if (!opStartedAt.value[p.agentId] && (p.stage === "installing" || p.stage === "upgrading")) {
+      opStartedAt.value = { ...opStartedAt.value, [p.agentId]: Date.now() };
+    }
+    if (p.line) {
+      lastLogAt.value = { ...lastLogAt.value, [p.agentId]: Date.now() };
+    }
+  }
+  if (!p.result) return;
+  const updated = p.result;
+  patchReportResult(updated);
+  if (updated.status === "updated") {
+    clearInstallLog(updated.id);
+    if (upgradingAll.value) void refreshAgents();
+  } else if (updated.status === "failed") {
+    const errMsg = `${updated.agent} 更新失败：${updated.note || "请检查终端输出"}`;
+    installErrorById.value = { ...installErrorById.value, [updated.id]: errMsg };
+  }
+  if (!upgradingIds.value[updated.id] && !installingIds.value[updated.id] && !uninstallingIds.value[updated.id]) {
+    delete store.agentUpdateProgressById[updated.id];
+    if (opStartedAt.value[updated.id]) {
+      const nextStarted = { ...opStartedAt.value };
+      delete nextStarted[updated.id];
+      opStartedAt.value = nextStarted;
+    }
+    if (lastLogAt.value[updated.id]) {
+      const nextLast = { ...lastLogAt.value };
+      delete nextLast[updated.id];
+      lastLogAt.value = nextLast;
+    }
+  }
+});
+
 onBeforeUnmount(() => {
+  unsubAgentUpdate();
   if (tickTimer !== null) {
     window.clearInterval(tickTimer);
     tickTimer = null;
   }
 });
 
-watch(
-  () => store.agentUpdateProgress,
-  (p) => {
-    if (!p) return;
-    if (p.agentId) {
-      if (!opStartedAt.value[p.agentId] && (p.stage === "installing" || p.stage === "upgrading")) {
-        opStartedAt.value = { ...opStartedAt.value, [p.agentId]: Date.now() };
-      }
-      if (p.line) {
-        lastLogAt.value = { ...lastLogAt.value, [p.agentId]: Date.now() };
-      }
-    }
-    if (!p.result || !updateReport.value) return;
-    const updated = p.result;
-    const nextResults = updateReport.value.results.map((r) => (r.id === updated.id ? updated : r));
-    updateReport.value = {
-      ...updateReport.value,
-      results: nextResults,
-      summary: summarizeResults(nextResults),
-    };
-  },
-);
+function footerNoteOf(r: AgentUpdateResult): string {
+  if (!r.note) return "";
+  // Avoid duplicating the same failure summary when it is already shown in the log card's error bar.
+  if (r.status === "failed" && installErrorOf(r.id)) return "";
+  return r.note;
+}
 
 async function inspectUpdates() {
   if (inspectingUpdates.value) return;
   inspectingUpdates.value = true;
   try {
-    updateReport.value = await api.inspectAgentUpdates({ bump: miseBump.value });
+    const report = await api.inspectAgentUpdates({ bump: miseBump.value });
+    updateReport.value = report;
+    installErrorById.value = {};
+    for (const r of report.results ?? []) {
+      if (r.status === "up-to-date" || r.status === "ahead" || r.status === "updated") {
+        delete store.agentUpdateLogsById[r.id];
+      }
+    }
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   } finally {
@@ -266,7 +302,7 @@ async function upgradeOne(item: AgentUpdateResult) {
     completed: 0,
     total: 1,
     percent: 10,
-    message: "准备更新…",
+    message: item.status === "failed" ? "准备重试更新…" : "准备更新…",
   };
   try {
     const res = await api.upgradeAgents({ only: [item.id], bump: miseBump.value });
@@ -285,6 +321,11 @@ async function upgradeOne(item: AgentUpdateResult) {
       message.success(`${item.agent} 已更新到 ${updated.current ?? updated.target ?? "最新版"}`);
       clearInstallLog(item.id);
       void refreshAgents();
+    } else if (updated?.status === "up-to-date" || updated?.status === "ahead") {
+      clearInstallLog(item.id);
+      if (updated.note) message.info(`${item.agent}：${updated.note}`);
+      else message.success(`${item.agent} 已是最新版本`);
+      void refreshAgents();
     } else if (updated?.status === "failed") {
       const errMsg = `${item.agent} 更新失败：${updated.note || "请检查终端输出"}`;
       installErrorById.value = { ...installErrorById.value, [item.id]: errMsg };
@@ -294,9 +335,12 @@ async function upgradeOne(item: AgentUpdateResult) {
     }
   } catch (e) {
     const text = e instanceof Error ? e.message : String(e);
-    installErrorById.value = { ...installErrorById.value, [item.id]: text };
-    if (text.includes("已取消")) message.info(text);
-    else message.error(text);
+    if (text.includes("已取消")) {
+      message.info(text);
+    } else {
+      installErrorById.value = { ...installErrorById.value, [item.id]: text };
+      message.error(text);
+    }
   } finally {
     upgradingIds.value = { ...upgradingIds.value, [item.id]: false };
     delete store.agentUpdateProgressById[item.id];
@@ -307,30 +351,60 @@ async function upgradeOne(item: AgentUpdateResult) {
 }
 
 async function upgradeAll() {
-  if (upgradingAll.value || outdatedCount.value === 0) return;
+  if (upgradingAll.value) return;
+  const targets = retryableResults.value;
+  if (targets.length === 0) return;
+  // Single remaining item: reuse the row-level flow so progress and cancel stay on that card.
+  if (targets.length === 1) {
+    await upgradeOne(targets[0]);
+    return;
+  }
+  const targetIds = targets.map((r) => r.id);
   upgradingAll.value = true;
   opStartedAt.value = { ...opStartedAt.value, __batch__: Date.now() };
-  for (const r of updateReport.value?.results ?? []) {
-    if (r.status === "outdated") clearInstallLog(r.id);
+  for (const id of targetIds) {
+    clearInstallLog(id);
   }
   store.agentUpdateProgress = {
     stage: "inspecting",
     completed: 0,
-    total: outdatedCount.value,
+    total: targetIds.length,
     percent: 4,
-    message: "准备更新…",
+    message: outdatedCount.value === 0 ? "准备重试失败项…" : "准备更新…",
   };
   try {
-    const res = await api.upgradeAgents({ bump: miseBump.value });
-    updateReport.value = res;
-    if (res.summary.updated > 0) {
-      message.success(`已更新 ${res.summary.updated} 个 Agent`);
-      for (const r of res.results ?? []) {
-        if (r.status === "updated") clearInstallLog(r.id);
+    const res = await api.upgradeAgents({ only: targetIds, bump: miseBump.value });
+    if (updateReport.value) {
+      const byId = new Map((res.results ?? []).map((r) => [r.id, r]));
+      const nextResults = updateReport.value.results.map((r) => byId.get(r.id) ?? r);
+      updateReport.value = {
+        ...updateReport.value,
+        mise: res.mise ?? updateReport.value.mise,
+        results: nextResults,
+        summary: summarizeResults(nextResults),
+        warnings: res.warnings?.length ? res.warnings : updateReport.value.warnings,
+      };
+    } else {
+      updateReport.value = res;
+    }
+    for (const r of res.results ?? []) {
+      if (r.status === "updated" || r.status === "up-to-date" || r.status === "ahead") {
+        clearInstallLog(r.id);
+      } else if (r.status === "failed") {
+        installErrorById.value = {
+          ...installErrorById.value,
+          [r.id]: `${r.agent} 更新失败：${r.note || "请检查终端输出"}`,
+        };
       }
+    }
+    if (res.summary.updated > 0 && res.summary.failed > 0) {
+      message.warning(`已更新 ${res.summary.updated} 个，${res.summary.failed} 个失败，可点击重试`);
+      void refreshAgents();
+    } else if (res.summary.updated > 0) {
+      message.success(`已更新 ${res.summary.updated} 个 Agent`);
       void refreshAgents();
     } else if (res.summary.failed > 0) {
-      message.error(`${res.summary.failed} 个 Agent 更新失败`);
+      message.error(`${res.summary.failed} 个 Agent 更新失败，可点击重试`);
     } else {
       message.info("没有需要更新的 Agent");
     }
@@ -341,8 +415,18 @@ async function upgradeAll() {
   } finally {
     upgradingAll.value = false;
     cancellingBatch.value = false;
+    for (const r of updateReport.value?.results ?? []) {
+      if (!upgradingIds.value[r.id] && !installingIds.value[r.id] && !uninstallingIds.value[r.id]) {
+        delete store.agentUpdateProgressById[r.id];
+      }
+    }
     const nextStarted = { ...opStartedAt.value };
     delete nextStarted.__batch__;
+    for (const id of Object.keys(nextStarted)) {
+      if (!upgradingIds.value[id] && !installingIds.value[id] && !uninstallingIds.value[id]) {
+        delete nextStarted[id];
+      }
+    }
     opStartedAt.value = nextStarted;
   }
 }
@@ -351,7 +435,7 @@ async function cancelBatchUpgrade() {
   if (cancellingBatch.value) return;
   cancellingBatch.value = true;
   try {
-    await api.cancelAgentInstall("");
+    await api.cancelAgentInstall(activeBatchId.value || "");
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   } finally {
@@ -406,10 +490,13 @@ async function installOne(item: AgentUpdateResult, channel: AgentUpdateChannel) 
     void refreshAgents();
   } catch (e) {
     const text = e instanceof Error ? e.message : String(e);
-    // Keep the log on screen: it is the only place that says why it failed.
-    installErrorById.value = { ...installErrorById.value, [item.id]: text };
-    if (text.includes("已取消")) message.info(text);
-    else message.error(text);
+    if (text.includes("已取消")) {
+      message.info(text);
+    } else {
+      // Keep the log on screen: it is the only place that says why it failed.
+      installErrorById.value = { ...installErrorById.value, [item.id]: text };
+      message.error(text);
+    }
   } finally {
     installingIds.value = { ...installingIds.value, [item.id]: false };
     delete store.agentUpdateProgressById[item.id];
@@ -614,6 +701,12 @@ const activeNav = computed(() => {
               >
                 {{ outdatedCount }}
               </span>
+              <span
+                v-else-if="item.key === 'updates' && failedCount > 0"
+                class="px-1.5 h-[17px] rounded-full bg-err-soft text-err text-[10.5px] font-mono inline-flex items-center justify-center flex-none"
+              >
+                {{ failedCount }}
+              </span>
             </button>
           </div>
         </nav>
@@ -748,14 +841,14 @@ const activeNav = computed(() => {
                 <ReloadOutlined :spin="inspectingUpdates" /> 检查
               </button>
               <Button
-                v-if="outdatedCount > 0"
+                v-if="retryableResults.length > 0"
                 size="small"
                 type="primary"
                 :loading="upgradingAll"
                 :disabled="inspectingUpdates || anyUpgrading"
                 @click="upgradeAll"
               >
-                全部更新 ({{ outdatedCount }})
+                {{ batchActionLabel }}
               </Button>
             </div>
           </div>
@@ -874,14 +967,14 @@ const activeNav = computed(() => {
                   <template v-if="r.target && r.target !== r.current"> → {{ r.target }}</template>
                 </span>
                 <Button
-                  v-if="r.status === 'outdated'"
+                  v-if="r.status === 'outdated' || r.status === 'failed'"
                   size="small"
-                  type="primary"
+                  :type="r.status === 'failed' ? 'default' : 'primary'"
                   :loading="Boolean(upgradingIds[r.id])"
                   :disabled="upgradingAll || inspectingUpdates || isAgentUpdating(r.id)"
                   @click="upgradeOne(r)"
                 >
-                  更新
+                  {{ r.status === "failed" ? "重试" : "更新" }}
                 </Button>
                 <template v-if="r.status === 'not-installed'">
                   <Dropdown
@@ -896,7 +989,7 @@ const activeNav = computed(() => {
                       :loading="Boolean(installingIds[r.id])"
                       :disabled="upgradingAll || inspectingUpdates"
                     >
-                      安装 ▾
+                      {{ installErrorOf(r.id) ? "重试安装 ▾" : "安装 ▾" }}
                     </Button>
                   </Dropdown>
                   <Button
@@ -906,7 +999,7 @@ const activeNav = computed(() => {
                     :disabled="upgradingAll || inspectingUpdates"
                     @click="installOne(r, r.installChannels[0])"
                   >
-                    安装 ({{ channelText(r.installChannels[0]) }})
+                    {{ installErrorOf(r.id) ? "重试安装" : "安装" }} ({{ channelText(r.installChannels[0]) }})
                   </Button>
                   <Tooltip v-else title="未检测到可用的包管理器（mise / npm / pnpm / bun / brew）">
                     <Button size="small" disabled>无可用环境</Button>
@@ -1004,8 +1097,10 @@ const activeNav = computed(() => {
                 </div>
               </div>
 
-              <div v-if="r.note || (r.shadowed && r.shadowed.length > 0)" class="mt-[6px] pt-[6px] border-0 border-t border-dashed border-line flex flex-col gap-[3px] text-[11.5px] text-ink-3 leading-[1.45]">
-                <div v-if="r.note" class="text-ink-2">{{ r.note }}</div>
+              <div v-if="footerNoteOf(r) || (r.shadowed && r.shadowed.length > 0)" class="mt-[6px] pt-[6px] border-0 border-t border-dashed border-line flex flex-col gap-[3px] text-[11.5px] text-ink-3 leading-[1.45]">
+                <div v-if="footerNoteOf(r)" :class="r.status === 'failed' ? 'text-err break-all selectable' : 'text-ink-2'">
+                  {{ footerNoteOf(r) }}
+                </div>
                 <div v-if="r.shadowed && r.shadowed.length > 0" class="text-ink-3 break-all">
                   另检测到未生效安装：{{ r.shadowed.map((s) => `${s.channel} (${s.path})`).join("；") }}
                 </div>
