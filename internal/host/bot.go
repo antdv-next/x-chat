@@ -387,11 +387,22 @@ func normalizeBots(bots []Bot) ([]Bot, error) {
 	return out, nil
 }
 
+// isPiAgentID reports whether an agent only supports full access. The UI
+// forces Pi / Oh My Pi to "full access" and offers no other permission mode,
+// so the host must use the same effective policy instead of the global setting.
+func isPiAgentID(id string) bool {
+	id = strings.ToLower(strings.TrimSpace(id))
+	return id == "pi" || id == "omp" || strings.Contains(id, "oh-my-pi")
+}
+
 func (h *Host) effectiveAutoAllow(m Meta) bool {
 	if m.BotID != "" {
 		if bot, ok := h.botByID(m.BotID); ok && bot.AutoAllow != nil {
 			return *bot.AutoAllow
 		}
+	}
+	if isPiAgentID(m.AgentID) {
+		return true
 	}
 	return h.getSettings().AutoAllow
 }

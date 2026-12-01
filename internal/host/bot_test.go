@@ -237,6 +237,12 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 	if h.effectiveAutoAllow(Meta{BotID: "bot-allow"}) != true {
 		t.Fatalf("bot-allow should override global false -> true")
 	}
+	if h.effectiveAutoAllow(Meta{AgentID: "oh-my-pi"}) != true {
+		t.Fatalf("oh-my-pi should force full access")
+	}
+	if h.effectiveAutoAllow(Meta{AgentID: "codex"}) != false {
+		t.Fatalf("codex should follow global false")
+	}
 
 	saved.AutoAllow = true
 	if _, err := api.SaveSettings(saved); err != nil {
