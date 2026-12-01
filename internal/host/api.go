@@ -289,7 +289,15 @@ func (a *API) SetConfig(ctx context.Context, id, configID string, value any) err
 	prevOpts := a.h.liveState(id).ConfigOptions
 	prevVal := currentConfigOptionValue(configID, prevOpts)
 	if err := a.h.callLive(ctx, id, "setConfig", map[string]any{"configId": configID, "value": value}); err != nil {
-		return err
+		// Some agents apply the option, push config_option_update, then reject
+		// the RPC as "Internal error". The session is already in the requested
+		// state; keep the choice instead of surfacing a misleading error and
+		// forgetting the model the user picked.
+		applied := fmt.Sprint(value)
+		if applied == "" || !strings.Contains(strings.ToLower(err.Error()), "internal error") ||
+			currentConfigOptionValue(configID, a.h.liveState(id).ConfigOptions) != applied {
+			return err
+		}
 	}
 	// ACP keeps config options in the session only. Remember the model choice
 	// on the conversation so open() can re-apply it after a restart or resume.
