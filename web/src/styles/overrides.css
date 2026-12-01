@@ -75,6 +75,10 @@
 .ant-message-scroller.ant-message-scroller-rail-enabled .ant-message-scroller-viewport {
   padding-inline-end: 40px !important;
 }
+.ant-message-scroller .ant-message-scroller-viewport:focus,
+.ant-message-scroller .ant-message-scroller-viewport:focus-visible {
+  outline: none !important;
+}
 
 /* Harmonize @antdv-next/x-pro MessageScroller preview & back-to-bottom button with Beacon Acrylic */
 .ant-message-scroller-preview,
