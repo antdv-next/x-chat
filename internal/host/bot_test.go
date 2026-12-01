@@ -222,12 +222,13 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 		{Name: "Inherit", AgentID: "codex", Schedule: "daily 09:00", Enabled: true},
 		{ID: "bot-allow", Name: "Auto", AgentID: "codex", AutoAllow: &allowTrue},
 		{ID: "bot-deny", Name: "Strict", AgentID: "codex", AutoAllow: &allowFalse},
+		{ID: "bot-pi", Name: "Pi", AgentID: "pi", AutoAllow: &allowFalse},
 	}
 	saved, err := api.SaveSettings(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(saved.Bots) != 3 || !strings.HasPrefix(saved.Bots[0].ID, "bot-") {
+	if len(saved.Bots) != 4 || !strings.HasPrefix(saved.Bots[0].ID, "bot-") {
 		t.Fatalf("unexpected saved bots: %+v", saved.Bots)
 	}
 
@@ -242,6 +243,17 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 	}
 	if h.effectiveAutoAllow(Meta{AgentID: "codex"}) != false {
 		t.Fatalf("codex should follow global false")
+	}
+	// Pi only supports full access, so even an explicit per-bot "ask" cannot
+	// be honored; the composer shows the same thing.
+	if h.effectiveAutoAllow(Meta{BotID: "bot-pi", AgentID: "pi"}) != true {
+		t.Fatalf("pi bot should force full access over its per-bot policy")
+	}
+	if h.effectiveSpaceAutoAllow(Space{AutoAllow: &allowFalse}, Bot{AgentID: "oh-my-pi"}) != true {
+		t.Fatalf("oh-my-pi in a space should force full access")
+	}
+	if h.effectiveSpaceAutoAllow(Space{AutoAllow: &allowFalse}, Bot{AgentID: "codex"}) != false {
+		t.Fatalf("codex in a space should follow the space policy")
 	}
 
 	saved.AutoAllow = true

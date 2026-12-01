@@ -851,7 +851,8 @@ export function currentPermissionMode(): PermissionMode {
   return store.settings?.autoAllow ? "auto" : "supervised";
 }
 
-function isPiAgent(agentId: string): boolean {
+/** Pi / Oh My Pi only supports full access; the host forces the same policy. */
+export function isPiAgent(agentId: string): boolean {
   const id = (agentId ?? "").toLowerCase();
   return id === "pi" || id === "omp" || id.includes("oh-my-pi");
 }

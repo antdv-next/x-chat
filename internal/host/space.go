@@ -1640,6 +1640,10 @@ func (h *Host) emitSpace(runKey string, events ...Event) []Event {
 }
 
 func (h *Host) effectiveSpaceAutoAllow(sp Space, bot Bot) bool {
+	// Pi / Oh My Pi only supports full access; see effectiveAutoAllow.
+	if isPiAgentID(bot.AgentID) {
+		return true
+	}
 	if sp.AutoAllow != nil {
 		return *sp.AutoAllow
 	}
@@ -1650,6 +1654,15 @@ func (h *Host) effectiveSpaceAutoAllow(sp Space, bot Bot) bool {
 }
 
 func (h *Host) applySpaceAutoAllowLive(sp Space) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		h.applySpaceAutoAllow(ctx, sp)
+	}()
+}
+
+// applySpaceAutoAllow pushes the space policy to its live member sessions.
+func (h *Host) applySpaceAutoAllow(ctx context.Context, sp Space) {
 	h.scMu.Lock()
 	sc := h.sc
 	h.scMu.Unlock()
@@ -1672,19 +1685,15 @@ func (h *Host) applySpaceAutoAllowLive(sp Space) {
 	if len(liveBots) == 0 {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		for _, ref := range liveBots {
-			if bot, _, _, ok := h.resolveSpaceActor(sp, ref.botID); ok {
-				eff := h.effectiveSpaceAutoAllow(sp, bot)
-				_ = sc.call(ctx, "setAutoAllow", map[string]any{
-					"key":       spaceSessionKey(sp.ID, ref.sessionID, ref.botID),
-					"autoAllow": eff,
-				}, nil)
-			}
+	for _, ref := range liveBots {
+		if bot, _, _, ok := h.resolveSpaceActor(sp, ref.botID); ok {
+			eff := h.effectiveSpaceAutoAllow(sp, bot)
+			_ = sc.call(ctx, "setAutoAllow", map[string]any{
+				"key":       spaceSessionKey(sp.ID, ref.sessionID, ref.botID),
+				"autoAllow": eff,
+			}, nil)
 		}
-	}()
+	}
 }
 
 // ------------------------------------------------------------ @ mentions & <dispatch> parsing

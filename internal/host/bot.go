@@ -396,13 +396,16 @@ func isPiAgentID(id string) bool {
 }
 
 func (h *Host) effectiveAutoAllow(m Meta) bool {
+	// Pi / Oh My Pi only supports full access. The composer offers no other
+	// mode for it, so forcing the policy here keeps the visible mode and the
+	// real one in sync; a per-bot override cannot be honored anyway.
+	if isPiAgentID(m.AgentID) {
+		return true
+	}
 	if m.BotID != "" {
 		if bot, ok := h.botByID(m.BotID); ok && bot.AutoAllow != nil {
 			return *bot.AutoAllow
 		}
-	}
-	if isPiAgentID(m.AgentID) {
-		return true
 	}
 	return h.getSettings().AutoAllow
 }

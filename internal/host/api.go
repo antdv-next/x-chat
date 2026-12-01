@@ -474,12 +474,12 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	sc := h.sc
 	h.scMu.Unlock()
 	if sc != nil && sc.alive() {
-		go func(autoAllow bool) {
+		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
-			_ = sc.call(ctx, "setAutoAllow", map[string]any{"autoAllow": autoAllow}, nil)
-			// Re-apply per-session overrides (bot policy, Pi's forced full access)
-			// to live sessions that differ from the new global setting.
+			// Push each live session its own effective value. Broadcasting one
+			// global value first would overwrite Pi's forced full access and
+			// the space policies until the per-session pass ran.
 			h.liveMu.Lock()
 			liveIDs := make([]string, 0, len(h.lives))
 			for id := range h.lives {
@@ -488,12 +488,13 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 			h.liveMu.Unlock()
 			for _, id := range liveIDs {
 				if m, ok := h.store.meta(id); ok {
-					if eff := h.effectiveAutoAllow(m); eff != autoAllow {
-						_ = sc.call(ctx, "setAutoAllow", map[string]any{"key": id, "autoAllow": eff}, nil)
-					}
+					_ = sc.call(ctx, "setAutoAllow", map[string]any{"key": id, "autoAllow": h.effectiveAutoAllow(m)}, nil)
 				}
 			}
-		}(s.AutoAllow)
+			for _, sp := range h.spaces.list() {
+				h.applySpaceAutoAllow(ctx, sp)
+			}
+		}()
 	}
 	h.opts.Push(Push{Kind: "settings", Settings: &s})
 	return s, nil

@@ -7,7 +7,7 @@ import { CopyOutlined, DeleteOutlined } from "@antdv-next/icons";
 import { Checkbox, Dropdown, Input, Modal, Popover, Tooltip, message } from "antdv-next";
 import { computed, h, nextTick, ref, watch } from "vue";
 import { api } from "../api";
-import { isStarting, resolvePermissionTarget, saveSettings, store, type PermissionMode, type QueuedMessage } from "../store";
+import { isPiAgent, isStarting, resolvePermissionTarget, saveSettings, store, type PermissionMode, type QueuedMessage } from "../store";
 import { userText } from "../transcript";
 import type { Block, ConfigOption, GitInfo, LiveState, PermissionOption, SkillInfo } from "../types";
 import ProviderPicker from "./ProviderPicker.vue";
@@ -135,12 +135,10 @@ const draft = computed({
 const running = computed(() => props.live.status === "running");
 const sendKey = computed(() => (store.settings?.sendKey === "enter" ? "enter" : "shiftEnter"));
 
-// Pi / Oh My Pi only supports full access mode.
-const isPi = computed(() => {
-  const id = (props.agentId ?? "").toLowerCase();
-  const name = (props.agentName ?? "").toLowerCase();
-  return id === "pi" || id === "omp" || id.includes("oh-my-pi") || name === "pi" || name.includes("oh my pi");
-});
+// Pi / Oh My Pi only supports full access mode. Match on the agent id only,
+// exactly like the host: a display name is user-editable and must not be able
+// to grant full access.
+const isPi = computed(() => isPiAgent(props.agentId ?? ""));
 
 const storedPerm = ref<PermissionMode>(
   (localStorage.getItem("x-chat.permMode") as PermissionMode | null) ??
