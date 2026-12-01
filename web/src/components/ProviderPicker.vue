@@ -12,7 +12,7 @@ interface ModelRow {
   configId: string | null;
   modelValue: string | null;
   modelLabel: string;
-  /** Credit multiplier supplied by the agent in the model option description (e.g. "x0.29 credits"). */
+  /** Credit multiplier supplied by the agent in the model option description (e.g. "x0.29 credits" or "x0.29"). */
   credit: string | null;
   available: boolean;
   probing?: boolean;
@@ -62,23 +62,54 @@ function toggleFav(key: string) {
 const agents = computed(() => store.agents.filter((a) => !a.disabled));
 const currentAgent = computed(() => agents.value.find((a) => a.id === props.modelValue) ?? agents.value[0] ?? null);
 
-function flattenModels(o: ConfigOption | null | undefined): { value: string; label: string; description?: string | null }[] {
-  if (!o?.options) return [];
-  const list = o.options;
-  if (Array.isArray(list) && list.length && "group" in (list[0] as object)) {
-    return (list as { group: string; name: string; options: ConfigSelectOption[] }[]).flatMap((g) =>
-      g.options.map((x) => ({ value: x.value, label: `${x.name} · ${g.name}`, description: x.description })),
-    );
-  }
-  return (list as ConfigSelectOption[]).map((x) => ({ value: x.value, label: x.name, description: x.description }));
+type FlatModel = { value: string; label: string; description?: string | null };
+
+/**
+ * CodeBuddy lists regional variants under the same display name (e.g.
+ * "Deepseek-V4.1-Flash" for both deepseek-v4.1-flash and
+ * deepseek-v4.1-flash-sg). Append the part of the id that tells them apart so
+ * the duplicate rows stay pickable.
+ */
+function disambiguateLabels(list: FlatModel[]): FlatModel[] {
+  const counts = new Map<string, number>();
+  for (const m of list) counts.set(m.label, (counts.get(m.label) ?? 0) + 1);
+  return list.map((m) => {
+    if ((counts.get(m.label) ?? 0) < 2) return m;
+    const peers = list.filter((x) => x.label === m.label);
+    let shared = peers[0].value;
+    for (const p of peers.slice(1)) {
+      let i = 0;
+      while (i < shared.length && i < p.value.length && shared[i] === p.value[i]) i++;
+      shared = shared.slice(0, i);
+    }
+    const tail = m.value.slice(shared.length);
+    if (!tail) return m;
+    return { ...m, label: `${m.label}${/^[-_.]/.test(tail) ? tail : ` (${tail})`}` };
+  });
 }
 
-/** Agents like CodeBuddy put the billing multiplier in the option description ("x0.29 credits"). */
+function flattenModels(o: ConfigOption | null | undefined): FlatModel[] {
+  if (!o?.options) return [];
+  const list = o.options;
+  const flat: FlatModel[] =
+    Array.isArray(list) && list.length && "group" in (list[0] as object)
+      ? (list as { group: string; name: string; options: ConfigSelectOption[] }[]).flatMap((g) =>
+          g.options.map((x) => ({ value: x.value, label: `${x.name} · ${g.name}`, description: x.description })),
+        )
+      : (list as ConfigSelectOption[]).map((x) => ({ value: x.value, label: x.name, description: x.description }));
+  return disambiguateLabels(flat);
+}
+
+/**
+ * Agents like CodeBuddy put the billing multiplier in the option description.
+ * CN returns "x0.29 credits", the international gateway returns a bare "x0.29";
+ * some other agents use the "0.29x" form.
+ */
 function creditOf(description?: string | null): string | null {
   if (!description) return null;
-  const prefixed = /(?:^|\s)[x×]\s*(\d+(?:\.\d+)?)\s*credits?/i.exec(description);
+  const prefixed = /(?:^|\s)[x×]\s*(\d+(?:\.\d+)?)(?=\s|$)/i.exec(description);
   if (prefixed) return `x${prefixed[1]}`;
-  const suffixed = /(?:^|\s)(\d+(?:\.\d+)?)\s*[x×](?:\s|$)/i.exec(description);
+  const suffixed = /(?:^|\s)(\d+(?:\.\d+)?)\s*[x×](?=\s|$)/i.exec(description);
   return suffixed ? `x${suffixed[1]}` : null;
 }
 
