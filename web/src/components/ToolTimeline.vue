@@ -15,7 +15,7 @@ import {
 } from "@antdv-next/icons";
 import { Think } from "@antdv-next/x";
 import { message } from "antdv-next";
-import { computed, h, nextTick, ref } from "vue";
+import { computed, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { api, inApp } from "../api";
 import { activeMeta, openWorkspaceFile } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
@@ -35,16 +35,16 @@ const props = defineProps<{
   live: boolean;
 }>();
 
-const KIND_META: Record<string, { label: string; activeVerb: string; icon: () => unknown }> = {
-  read: { label: "读取", activeVerb: "正在读取", icon: () => h(FileTextOutlined) },
-  edit: { label: "编辑", activeVerb: "正在编辑", icon: () => h(EditOutlined) },
-  delete: { label: "删除", activeVerb: "正在删除", icon: () => h(DeleteOutlined) },
-  move: { label: "移动", activeVerb: "正在移动", icon: () => h(BranchesOutlined) },
-  search: { label: "搜索", activeVerb: "正在搜索", icon: () => h(SearchOutlined) },
-  execute: { label: "执行", activeVerb: "正在执行", icon: () => h(CodeOutlined) },
-  think: { label: "分析", activeVerb: "正在分析", icon: () => h(BulbOutlined) },
-  fetch: { label: "抓取", activeVerb: "正在抓取", icon: () => h(GlobalOutlined) },
-  switch_mode: { label: "切换模式", activeVerb: "正在切换模式", icon: () => h(BranchesOutlined) },
+const KIND_META: Record<string, { label: string; activeText: string; icon: () => unknown }> = {
+  read: { label: "读取", activeText: "正在读取文件", icon: () => h(FileTextOutlined) },
+  edit: { label: "编辑", activeText: "正在编辑代码", icon: () => h(EditOutlined) },
+  delete: { label: "删除", activeText: "正在清理文件", icon: () => h(DeleteOutlined) },
+  move: { label: "移动", activeText: "正在调整文件", icon: () => h(BranchesOutlined) },
+  search: { label: "搜索", activeText: "正在搜索内容", icon: () => h(SearchOutlined) },
+  execute: { label: "执行", activeText: "正在执行命令", icon: () => h(CodeOutlined) },
+  think: { label: "分析", activeText: "正在深入分析", icon: () => h(BulbOutlined) },
+  fetch: { label: "抓取", activeText: "正在获取资料", icon: () => h(GlobalOutlined) },
+  switch_mode: { label: "切换模式", activeText: "正在切换模式", icon: () => h(BranchesOutlined) },
 };
 
 type TimelineItem =
@@ -259,7 +259,97 @@ const activeThought = computed(() =>
 );
 
 const isProcessing = computed(() => Boolean(props.live));
-const thinkingPhrase = useThinkingPhrase(computed(() => isProcessing.value && !activeTool.value));
+// Keep phrase rotation running steadily across the whole turn instead of
+// restarting on every brief gap between tool calls.
+const thinkingPhrase = useThinkingPhrase(isProcessing, 2600);
+
+const MIN_STATUS_DWELL_MS = 1000;
+const INTERLEAVE_TOOL_MS = 3200;
+const INTERLEAVE_GENERAL_MS = 2200;
+
+const showGeneralInterleave = ref(false);
+const rawStatusText = computed(() => {
+  const tool = activeTool.value;
+  if (tool && !showGeneralInterleave.value) {
+    return (tool.kind && KIND_META[tool.kind]?.activeText) || "正在调用工具";
+  }
+  return thinkingPhrase.value;
+});
+
+const displayedStatusText = ref(rawStatusText.value);
+let lastStatusChangeAt = 0;
+let dwellTimer: ReturnType<typeof setTimeout> | null = null;
+let interleaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearStatusTimers() {
+  if (dwellTimer !== null) {
+    clearTimeout(dwellTimer);
+    dwellTimer = null;
+  }
+  if (interleaveTimer !== null) {
+    clearTimeout(interleaveTimer);
+    interleaveTimer = null;
+  }
+}
+
+function scheduleInterleave() {
+  if (interleaveTimer !== null) {
+    clearTimeout(interleaveTimer);
+    interleaveTimer = null;
+  }
+  if (!isProcessing.value) {
+    showGeneralInterleave.value = false;
+    return;
+  }
+  const delay = showGeneralInterleave.value ? INTERLEAVE_GENERAL_MS : INTERLEAVE_TOOL_MS;
+  interleaveTimer = setTimeout(() => {
+    interleaveTimer = null;
+    if (!isProcessing.value) return;
+    if (activeTool.value) {
+      showGeneralInterleave.value = !showGeneralInterleave.value;
+    } else {
+      showGeneralInterleave.value = false;
+    }
+    scheduleInterleave();
+  }, delay);
+}
+
+watch(
+  isProcessing,
+  (live) => {
+    clearStatusTimers();
+    showGeneralInterleave.value = false;
+    if (live) {
+      displayedStatusText.value = rawStatusText.value;
+      lastStatusChangeAt = Date.now();
+      scheduleInterleave();
+    }
+  },
+  { immediate: true },
+);
+
+watch(rawStatusText, (nextText) => {
+  if (!isProcessing.value || nextText === displayedStatusText.value) return;
+  const elapsed = Date.now() - lastStatusChangeAt;
+  if (elapsed >= MIN_STATUS_DWELL_MS) {
+    if (dwellTimer !== null) {
+      clearTimeout(dwellTimer);
+      dwellTimer = null;
+    }
+    displayedStatusText.value = nextText;
+    lastStatusChangeAt = Date.now();
+    return;
+  }
+  if (dwellTimer !== null) clearTimeout(dwellTimer);
+  dwellTimer = setTimeout(() => {
+    dwellTimer = null;
+    if (!isProcessing.value) return;
+    displayedStatusText.value = rawStatusText.value;
+    lastStatusChangeAt = Date.now();
+  }, MIN_STATUS_DWELL_MS - elapsed);
+});
+
+onBeforeUnmount(clearStatusTimers);
 
 const onlyThought = computed(
   () => thoughtCount.value > 0 && allToolCalls.value.length === 0 && planEntryCount.value === 0,
@@ -270,15 +360,8 @@ const headerTitle = computed(() => {
   const files = fileStats.value.length;
 
   if (isProcessing.value) {
-    const tool = activeTool.value;
-    if (tool) {
-      const verb = (tool.kind && KIND_META[tool.kind]?.activeVerb) || "正在执行";
-      const target = fileBadgeOf(tool) || titleOf(tool);
-      const shortTarget = target.length > 36 ? `${target.slice(0, 36)}…` : target;
-      const stepSuffix = steps > 1 ? ` · 第 ${steps} 步` : "";
-      return `${verb} ${shortTarget}${stepSuffix}`;
-    }
-    return steps > 0 ? `${thinkingPhrase.value} · 已执行 ${steps} 步` : thinkingPhrase.value;
+    const stepSuffix = steps > 1 ? ` · 第 ${steps} 步` : "";
+    return `${displayedStatusText.value}${stepSuffix}`;
   }
 
   if (onlyThought.value) {
@@ -345,6 +428,7 @@ function toggleStep(id: string) {
       :default-expanded="false"
       :destroy-on-hidden="true"
     >
+
       <!-- Single pure-thought turn: render thought directly without redundant nested toggle -->
       <div
         v-if="onlyThought && timelineItems.length === 1 && timelineItems[0].kind === 'thought'"

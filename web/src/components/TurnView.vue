@@ -366,12 +366,7 @@ const actionItems = computed<ActionItemType[]>(() => {
               </div>
             </template>
 
-            <div v-if="streaming && !hasAnswer && turn.segments.length === 0" class="flex items-center gap-2 text-[13px] text-ink-3 pt-[2px] pb-[6px]">
-              <span class="inline-flex gap-[3px]">
-                <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite]" />
-                <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite] [animation-delay:0.15s]" />
-                <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite] [animation-delay:0.3s]" />
-              </span>
+            <div v-if="streaming && !hasAnswer && turn.segments.length === 0" class="flex items-center text-[13px] text-ink-3 pt-[2px] pb-[6px]">
               <span class="shimmer-text">{{ waitingPhrase }}</span>
             </div>
 
