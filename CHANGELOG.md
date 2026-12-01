@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.0.3
+
+### English
+
+- Agent install & upgrade: installation and upgrade commands now stream live output (including carriage-return progress updates and the exact command being run) into a copyable log panel with elapsed time, an indeterminate progress bar, a 30-minute timeout, and a cancel button that cleanly terminates the full process tree on both Unix and Windows.
+- Mid-conversation provider switching: regular chats can now switch to another ACP agent and model mid-conversation without losing continuity; the next message automatically carries a compact `<handoff-context>` summary of prior turns (collapsible in the UI), each turn retains the avatar and name of the agent that answered it, and failed turns can be retried directly after switching.
+
+### 简体中文
+
+- Agent 安装与更新：安装和更新统一接入实时流式日志（兼容 `\r` 进度刷新，首行显示实际执行命令，支持复制日志）、流动进度条与已用时计时、30 分钟超时保护，以及随时取消下载/更新并清理完整进程树（兼容 Unix 与 Windows，避免闪黑窗或进程残留）。
+- 对话中切换供应商与模型：普通对话已放开中途切换其他 ACP Agent 与模型，不再局限于初始供应商；切换后下一条消息会自动携带近期对话与工具调用摘要（`<handoff-context>`，界面可折叠查看），历史回合保留当时回复的 Agent 图标与名称，失败回合也可切换供应商后直接重试。
+
 ## 0.0.2
 
 ### English
