@@ -18,4 +18,12 @@ export default defineConfig({
   bindings: "web/src/gen/mygo.ts",
   out: "build",
   linux: { maintainer: "Antdv Next Team <aibayanyu@gmail.com>" },
+  // Signed updates: `mygo build` signs the release archives and manifests
+  // with the private half of this key, the MYGO_UPDATER_PRIVATE_KEY secret.
+  // A build without it (development, `pnpm build` from a checkout) still
+  // works but writes no update files.
+  updates: {
+    publicKey: "cCsxdOFK4zIUtzDmAU2UihR0ly3rV6YJXrT7n1qZjR8=",
+    github: "antdv-next/x-chat",
+  },
 });
