@@ -1,11 +1,15 @@
 package host
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"sort"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestAgentUpdateVersions(t *testing.T) {
@@ -186,4 +190,98 @@ func TestAgentUpdateWindowsShims(t *testing.T) {
 			t.Fatalf("channel = %q, want npm", inst.Channel)
 		}
 	})
+}
+
+func TestAuRunCmdStreamReportsLines(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	var lines []string
+	var mu sync.Mutex
+	res := auRunCmdStream(context.Background(), os.Environ(), "", 10*time.Second,
+		[]string{"sh", "-c", "echo one; echo two >&2"}, func(line string) {
+			mu.Lock()
+			lines = append(lines, line)
+			mu.Unlock()
+		})
+	if res.Code != 0 {
+		t.Fatalf("exit %d: %s", res.Code, res.Stderr)
+	}
+	sort.Strings(lines)
+	if !reflect.DeepEqual(lines, []string{"one", "two"}) {
+		t.Fatalf("lines = %v", lines)
+	}
+}
+
+func TestAuRunCmdStreamCancel(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	res := auRunCmdStream(ctx, os.Environ(), "", time.Minute, []string{"sh", "-c", "sleep 30"}, nil)
+	if !res.Canceled {
+		t.Fatalf("expected canceled, got %+v", res)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("cancel took %s", elapsed)
+	}
+}
+
+func TestAuRunCmdStreamHandlesCarriageReturn(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses sh")
+	}
+	var lines []string
+	var mu sync.Mutex
+	res := auRunCmdStream(context.Background(), os.Environ(), "", 10*time.Second,
+		[]string{"sh", "-c", `printf 'downloading 10%%\r'; sleep 0.2; printf 'downloading 100%%\n'`},
+		func(line string) {
+			mu.Lock()
+			lines = append(lines, line)
+			mu.Unlock()
+		})
+	if res.Code != 0 {
+		t.Fatalf("exit %d: %s", res.Code, res.Stderr)
+	}
+	want := []string{"downloading 10%", "downloading 100%"}
+	if !reflect.DeepEqual(lines, want) {
+		t.Fatalf("lines = %v, want %v", lines, want)
+	}
+}
+
+func TestCancelInstallAndBatch(t *testing.T) {
+	h := &Host{installs: map[string]context.CancelFunc{}}
+	canceled := false
+	if !h.beginInstall("codebuddy", func() { canceled = true }) {
+		t.Fatal("expected beginInstall to succeed")
+	}
+	if h.beginInstall("codebuddy", func() {}) {
+		t.Fatal("expected duplicate beginInstall to fail")
+	}
+	if !h.cancelInstall("codebuddy") || !canceled {
+		t.Fatal("expected cancelInstall to trigger cancel func")
+	}
+	h.endInstall("codebuddy")
+
+	batchCanceled := false
+	if !h.beginInstall("", func() { batchCanceled = true }) {
+		t.Fatal("expected batch beginInstall to succeed")
+	}
+	if !h.cancelInstall("") || !batchCanceled {
+		t.Fatal("expected empty agentID to cancel batch op")
+	}
+	h.endInstall("")
+
+	allCanceled := 0
+	h.beginInstall("codex", func() { allCanceled++ })
+	h.beginInstall("claude-code", func() { allCanceled++ })
+	h.cancelAllInstalls()
+	if allCanceled != 2 {
+		t.Fatalf("allCanceled = %d, want 2", allCanceled)
+	}
 }

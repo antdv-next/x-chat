@@ -118,6 +118,8 @@ export const store = reactive({
   probeErrors: {} as Record<string, string>,
   agentUpdateProgress: null as AgentUpdateProgress | null,
   agentUpdateProgressById: {} as Record<string, AgentUpdateProgress>,
+  /** Output lines of a running install, keyed by agent id. */
+  agentUpdateLogsById: {} as Record<string, string[]>,
   /** Live preview override while editing theme settings before saving. */
   themePreview: null as { theme?: Settings["theme"]; themeBackground?: "acrylic" | "solid" } | null,
 });
@@ -506,6 +508,13 @@ function onPush(p: Push) {
       store.agentUpdateProgress = p.agentUpdate;
       if (p.agentUpdate.agentId) {
         store.agentUpdateProgressById[p.agentUpdate.agentId] = p.agentUpdate;
+        if (p.agentUpdate.line) {
+          const logs = store.agentUpdateLogsById[p.agentUpdate.agentId] ?? [];
+          logs.push(p.agentUpdate.line);
+          // Long installs can print thousands of lines; keep the tail.
+          if (logs.length > 400) logs.splice(0, logs.length - 400);
+          store.agentUpdateLogsById[p.agentUpdate.agentId] = logs;
+        }
       }
       return;
     case "term_out":
@@ -988,6 +997,12 @@ export const cancel = (id: string) => {
 export const respond = (id: string, requestId: string, optionId: string) => api.respond(id, requestId, optionId);
 export const setMode = (id: string, modeId: string) => api.setMode(id, modeId);
 export const setConfig = (id: string, configId: string, value: string | boolean) => api.setConfig(id, configId, value);
+export async function switchAgent(id: string, agentId: string, modelConfigId = "", modelValue = "") {
+  const meta = await api.switchAgent(id, agentId, modelConfigId, modelValue);
+  store.metas[id] = meta;
+  delete store.turnOutcome[id];
+  return meta;
+}
 export const connect = (id: string) => api.connect(id);
 export const listWorktrees = (repoDir: string) => api.listWorktrees(repoDir);
 export const worktreeStatus = (id: string) => api.worktreeStatus(id);

@@ -27,12 +27,17 @@ const props = defineProps<{
   liveStatus?: string;
   disabled?: boolean;
   locked?: boolean;
+  /** In an active conversation, rail clicks only browse; clicking a row commits the switch. */
+  commitOnPick?: boolean;
+  /** Disallow switching to a different provider while a turn is running. */
+  switchDisabled?: boolean;
   cwd?: string;
 }>();
 
 const emit = defineEmits<{
   "update:modelValue": [agentId: string];
   "pick-model": [configId: string, value: string];
+  "switch-agent": [agentId: string, configId: string, value: string];
   manage: [];
 }>();
 
@@ -260,6 +265,20 @@ function pickRow(r: ModelRow) {
     void probeModels(r.agentId, props.cwd ?? "", true);
     return;
   }
+  if (props.commitOnPick && r.agentId !== props.modelValue) {
+    if (props.locked) return;
+    if (props.switchDisabled) {
+      message.info("当前回合运行中，请先停止后再切换供应商");
+      return;
+    }
+    if (!r.available) {
+      message.info(`${r.agentName} 尚未安装，请在设置 → Agent 管理中安装`);
+      return;
+    }
+    emit("switch-agent", r.agentId, r.configId ?? "", r.modelValue ?? "");
+    open.value = false;
+    return;
+  }
   if (!props.locked && r.agentId !== props.modelValue) {
     emit("update:modelValue", r.agentId);
   }
@@ -270,10 +289,12 @@ function pickRow(r: ModelRow) {
 }
 
 function selectRailAgent(a: AgentInfo) {
-  if (props.locked && a.id !== props.modelValue) return;
+  if ((props.locked || props.switchDisabled) && a.id !== props.modelValue) return;
   activeRail.value = a.id;
   if (!props.locked) {
-    emit("update:modelValue", a.id);
+    if (!props.commitOnPick) {
+      emit("update:modelValue", a.id);
+    }
     ensureModelsFor(a.id);
   }
 }
@@ -344,16 +365,18 @@ async function refreshCurrent() {
               class="relative flex-none w-[34px] h-8 border-0 p-0 rounded-[8px] grid place-items-center transition-all duration-140"
               :class="[
                 activeRail === a.id ? 'bg-active text-ink' : 'bg-transparent text-ink-2 hover:not-disabled:bg-hover hover:not-disabled:text-ink',
-                !a.available || (locked && a.id !== modelValue) ? 'opacity-35' : '',
-                locked && a.id !== modelValue ? 'cursor-not-allowed' : 'cursor-pointer',
+                !a.available || ((locked || switchDisabled) && a.id !== modelValue) ? 'opacity-35' : '',
+                (locked || switchDisabled) && a.id !== modelValue ? 'cursor-not-allowed' : 'cursor-pointer',
               ]"
-              :disabled="locked && a.id !== modelValue"
+              :disabled="(locked || switchDisabled) && a.id !== modelValue"
               :title="
                 locked && a.id !== modelValue
                   ? `当前对话已锁定为 ${currentAgent?.name ?? ''}，切换其他 Agent 请新建对话`
-                  : a.available
-                    ? a.name
-                    : `${a.name}（未安装）`
+                  : switchDisabled && a.id !== modelValue
+                    ? `当前回合运行中，停止后可切换到 ${a.name}`
+                    : a.available
+                      ? a.name
+                      : `${a.name}（未安装）`
               "
               @click="selectRailAgent(a)"
             >

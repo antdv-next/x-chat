@@ -77,6 +77,10 @@ type Host struct {
 
 	worktreeMu sync.Mutex
 
+	// Running agent installs, keyed by agent id, so the page can cancel one.
+	installMu sync.Mutex
+	installs  map[string]context.CancelFunc
+
 	fileSrvMu      sync.Mutex
 	fileSrv        *http.Server
 	fileSrvBaseURL string
@@ -119,6 +123,7 @@ func New(opts Options) (*Host, error) {
 		lives:         map[string]*live{},
 		spaceRuntimes: map[string]*spaceRuntime{},
 		terms:         map[string]*termSession{},
+		installs:      map[string]context.CancelFunc{},
 		botRunning:    map[string]string{},
 		botRuns:       map[string]botRunState{},
 		botStarted:    time.Now(),
@@ -133,6 +138,7 @@ func New(opts Options) (*Host, error) {
 
 // Close stops the agents, terminals and writes everything pending to disk.
 func (h *Host) Close() {
+	h.cancelAllInstalls()
 	h.closeFileServer()
 	h.closeAllTerms()
 	h.scMu.Lock()
@@ -701,7 +707,12 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 	if h.liveState(id).Status == "running" {
 		return errors.New("上一轮还没结束，先停止它或等它完成")
 	}
+	blocks = stripHandoffBlocks(blocks)
+	if len(blocks) == 0 {
+		return errors.New("消息不能为空")
+	}
 	blocks = h.injectBotContextIfNeeded(m, blocks)
+	blocks, usedHandoff := h.injectHandoffContextIfNeeded(m, blocks)
 	text := ""
 	for _, b := range blocks {
 		if b["type"] == "text" {
@@ -709,9 +720,16 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 			text += s
 		}
 	}
-	h.emit(id, Event{"type": "user_message", "id": newID(), "blocks": blocks, "t": now()})
+	h.emit(id, Event{
+		"type":      "user_message",
+		"id":        newID(),
+		"blocks":    blocks,
+		"agentId":   m.AgentID,
+		"agentName": m.AgentName,
+		"t":         now(),
+	})
 	first := m.Preview == ""
-	displayText := stripBotContext(text)
+	displayText := stripDisplayContext(text)
 	fallbackPreview := ""
 	if strings.TrimSpace(displayText) == "" && len(blocks) > 0 {
 		fallbackPreview = "[图片]"
@@ -764,6 +782,10 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 	}
 	if err != nil {
 		h.finishTurn(id, Event{"type": "turn_end", "stopReason": "error", "error": err.Error()})
+	} else if usedHandoff {
+		if updated, ok := h.store.update(id, func(mm *Meta) { mm.PendingHandoff = false }); ok {
+			h.pushMeta(updated)
+		}
 	}
 	return nil
 }

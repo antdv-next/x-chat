@@ -35,22 +35,31 @@ const emit = defineEmits<{ retry: [blocks: Block[]] }>();
 const text = computed(() => answerText(props.turn));
 const userBlocks = computed(() => props.turn.user?.blocks ?? []);
 const userPrompt = computed(() => userText(userBlocks.value));
-const parsedBotPrompt = computed(() => {
+const parsedPromptContext = computed(() => {
   const raw = userPrompt.value;
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("<bot-context>")) {
-    return { context: "", task: raw };
+  let rest = raw.trim();
+  let kind: "bot" | "handoff" | null = null;
+  let context = "";
+
+  if (rest.startsWith("<handoff-context>")) {
+    const end = rest.indexOf("</handoff-context>");
+    if (end !== -1) {
+      kind = "handoff";
+      context = rest.slice("<handoff-context>".length, end).trim();
+      rest = rest.slice(end + "</handoff-context>".length).trim();
+    }
+  } else if (rest.startsWith("<bot-context>")) {
+    const end = rest.indexOf("</bot-context>");
+    if (end !== -1) {
+      kind = "bot";
+      context = rest.slice("<bot-context>".length, end).trim();
+      rest = rest.slice(end + "</bot-context>".length).trim();
+    }
   }
-  const end = trimmed.indexOf("</bot-context>");
-  if (end === -1) {
-    return { context: "", task: raw };
-  }
-  const context = trimmed.slice("<bot-context>".length, end).trim();
-  const task = trimmed.slice(end + "</bot-context>".length).trim();
-  return { context, task };
+  return { kind, context, task: kind ? rest : raw };
 });
-const displayUserPrompt = computed(() => parsedBotPrompt.value.task || userPrompt.value);
-const botDividerContent = computed(() =>
+const displayUserPrompt = computed(() => parsedPromptContext.value.task || userPrompt.value);
+const contextDividerContent = computed(() =>
   h(
     "button",
     {
@@ -62,7 +71,12 @@ const botDividerContent = computed(() =>
       },
     },
     [
-      h("span", `已加载「${props.botName || "Bot"}」人设与长期记忆`),
+      h(
+        "span",
+        parsedPromptContext.value.kind === "handoff"
+          ? `已自动衔接前文上下文给 ${props.agentName || "当前 Agent"}`
+          : `已加载「${props.botName || "Bot"}」人设与长期记忆`,
+      ),
       h("span", { class: "text-[11px] opacity-70" }, showBotContext.value ? "收起" : "查看"),
     ],
   ),
@@ -168,13 +182,14 @@ const waitingPhrase = useThinkingPhrase(
 );
 
 const actionItems = computed<ActionItemType[]>(() => {
-  const items: ActionItemType[] = [
-    {
+  const items: ActionItemType[] = [];
+  if (hasAnswer.value) {
+    items.push({
       key: "copy",
       label: "复制回答",
       actionRender: () => h(ActionsCopy, { text: text.value }),
-    },
-  ];
+    });
+  }
   if (props.canRetry && props.turn.user) {
     items.push({
       key: "retry",
@@ -194,17 +209,17 @@ const actionItems = computed<ActionItemType[]>(() => {
     class="xc-turn group/turn pt-[6px] pb-1 [&+.xc-turn]:pt-[18px]"
     :class="isLast || live ? '[content-visibility:visible]' : '[content-visibility:auto] [contain-intrinsic-size:auto_220px]'"
   >
-    <!-- Bot context divider bubble (outside user bubble, clean & non-intrusive) -->
-    <div v-if="parsedBotPrompt.context" class="mb-3">
+    <!-- Bot / Handoff context divider bubble (outside user bubble, clean & non-intrusive) -->
+    <div v-if="parsedPromptContext.context" class="mb-3">
       <BubbleDivider
-        :content="botDividerContent"
+        :content="contextDividerContent"
         :divider-props="{ plain: true, style: { margin: '4px 0' } }"
       />
       <div
         v-if="showBotContext"
-        class="mx-auto max-w-[680px] mt-1.5 rounded-[10px] border border-solid border-line bg-hover px-3 py-2 text-[11px] font-mono leading-[1.55] text-ink-3 whitespace-pre-wrap break-words max-h-[240px] overflow-y-auto"
+        class="mx-auto max-w-[680px] mt-1.5 rounded-[10px] border border-solid border-line bg-hover px-3 py-2 text-[11px] font-mono leading-[1.55] text-ink-3 whitespace-pre-wrap break-words max-h-[240px] overflow-y-auto selectable"
       >
-        {{ parsedBotPrompt.context }}
+        {{ parsedPromptContext.context }}
       </div>
     </div>
 
@@ -276,7 +291,7 @@ const actionItems = computed<ActionItemType[]>(() => {
           :class="seg.level === 'error' ? 'text-err' : seg.level === 'warn' ? 'text-warn' : 'text-ink-3'"
         >
           <svg
-            v-if="seg.text.startsWith('模型已切换')"
+            v-if="seg.text.startsWith('模型已切换') || seg.text.startsWith('已切换供应商')"
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -385,7 +400,7 @@ const actionItems = computed<ActionItemType[]>(() => {
           </div>
         </template>
 
-        <template v-if="!streaming && hasAnswer" #footer>
+        <template v-if="!streaming && actionItems.length > 0 && (hasAnswer || failed)" #footer>
           <div
             class="flex items-center gap-1 h-[26px] transition-opacity duration-150 ease-xc group-hover/turn:opacity-100"
             :class="isLast ? 'opacity-72' : 'opacity-0'"

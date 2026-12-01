@@ -43,6 +43,7 @@ import {
   start,
   steerQueued,
   store,
+  switchAgent,
   worktreeStatus,
 } from "../store";
 import { answerText, userText } from "../transcript";
@@ -223,12 +224,17 @@ function onRailItemSelect(id: string | number) {
   });
 }
 
-function stripBotContextText(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("<bot-context>")) return raw;
-  const end = trimmed.indexOf("</bot-context>");
-  if (end === -1) return raw;
-  return trimmed.slice(end + "</bot-context>".length).trim() || raw;
+function stripInjectedContextText(raw: string): string {
+  let s = raw.trim();
+  for (const tag of ["handoff-context", "bot-context"]) {
+    const open = `<${tag}>`;
+    const close = `</${tag}>`;
+    if (s.startsWith(open)) {
+      const end = s.indexOf(close);
+      if (end !== -1) s = s.slice(end + close.length).trim();
+    }
+  }
+  return s || raw;
 }
 
 function openBotSettings() {
@@ -237,7 +243,7 @@ function openBotSettings() {
 
 const scrollerItems = computed<MessageScrollerItem[]>(() =>
   turns.value.map((t, i) => {
-    const prompt = stripBotContextText(userText(t.user?.blocks ?? [])).replace(/\s+/g, " ").trim();
+    const prompt = stripInjectedContextText(userText(t.user?.blocks ?? [])).replace(/\s+/g, " ").trim();
     const reply = answerText(t).replace(/\s+/g, " ").trim();
     return {
       id: t.id,
@@ -401,6 +407,14 @@ function newSameDir() {
 async function onPickModel(configId: string, value: string) {
   try {
     await setConfig(meta.value.id, configId, value);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function onSwitchAgent(agentId: string, configId: string, modelValue: string) {
+  try {
+    await switchAgent(meta.value.id, agentId, configId, modelValue);
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   }
@@ -875,8 +889,8 @@ async function changeDir(path: string) {
             :data-message-id="turn.id"
             :turn="turn"
             :conversation-id="meta.id"
-            :agent-id="meta.agentId"
-            :agent-name="meta.agentName"
+            :agent-id="turn.agentId || meta.agentId"
+            :agent-name="turn.agentName || meta.agentName"
             :bot-name="meta.botId ? botDisplayName : undefined"
             :bot-avatar="meta.botId ? botAvatar : undefined"
             :live="i === visibleTurns.length - 1 && (running || live.status === 'connecting')"
@@ -898,6 +912,7 @@ async function changeDir(path: string) {
             :live="live"
             :agent-id="meta.agentId"
             :agent-name="meta.agentName"
+            :selected-model-value="live.status === 'connecting' ? meta.modelValue : undefined"
             :cwd="meta.cwd"
             :cwd-locked="turns.length > 0"
             :hide-cwd="Boolean(meta.botId)"
@@ -905,12 +920,14 @@ async function changeDir(path: string) {
             :disabled="live.status === 'connecting'"
             :pending-perms="pendingPerms"
             :queued-messages="queuedMessages"
-            lock-provider
+            :lock-provider="Boolean(meta.botId)"
+            commit-provider-on-pick
             :placeholder="running ? '正在生成，输入内容可加入待发队列…' : meta.botId ? `给 ${botDisplayName} 发消息…` : `让 ${meta.agentName} 做点什么…`"
             @send="onSend"
             @enqueue="onEnqueue"
             @stop="cancel(meta.id)"
             @pick-model="onPickModel"
+            @switch-agent="onSwitchAgent"
             @pick-mode="onPickMode"
             @respond-permission="onRespondPermission"
             @steer-queued="onSteer"

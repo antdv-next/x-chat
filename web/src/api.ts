@@ -52,6 +52,7 @@ export const api = {
   inspectAgentUpdates: (opts: AgentUpdateOptions = {}) => call<AgentUpdateReport>("InspectAgentUpdates", opts),
   upgradeAgents: (opts: AgentUpdateOptions = {}) => call<AgentUpdateReport>("UpgradeAgents", opts),
   installAgent: (agentId: string, channel: AgentUpdateChannel) => call<AgentUpdateResult>("InstallAgent", agentId, channel),
+  cancelAgentInstall: (agentId: string) => call<void>("CancelAgentInstall", agentId),
   uninstallAgent: (agentId: string) => call<AgentUpdateResult>("UninstallAgent", agentId),
   checkUpdates: () => call<void>("CheckUpdates"),
   probeModels: (agentId: string, cwd: string) => call<ConfigOption[]>("ProbeModels", agentId, cwd),
@@ -75,6 +76,8 @@ export const api = {
   respond: (id: string, requestId: string, optionId: string) => call<void>("Respond", id, requestId, optionId),
   setMode: (id: string, modeId: string) => call<void>("SetMode", id, modeId),
   setConfig: (id: string, configId: string, value: string | boolean) => call<void>("SetConfig", id, configId, value),
+  switchAgent: (id: string, agentId: string, modelConfigId = "", modelValue = "") =>
+    call<Meta>("SwitchAgent", id, agentId, modelConfigId, modelValue),
   rename: (id: string, title: string) => call<Meta>("Rename", id, title),
   pin: (id: string, pinned: boolean) => call<Meta>("Pin", id, pinned),
   archive: (id: string, archived: boolean) => call<Meta>("Archive", id, archived),

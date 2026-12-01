@@ -233,6 +233,9 @@ export interface Meta {
   pinned?: boolean;
   archived?: boolean;
   acpSessionId?: string;
+  modelConfigId?: string;
+  modelValue?: string;
+  pendingHandoff?: boolean;
   preview?: string;
   status: Status;
   pending?: number;
@@ -323,7 +326,7 @@ export interface PlanEntry {
 
 /** One entry of a transcript, as the host stores and pushes it. */
 export type HostEvent = { t?: number } & (
-  | { type: "user_message"; id: string; blocks: Block[] }
+  | { type: "user_message"; id: string; blocks: Block[]; agentId?: string; agentName?: string }
   | { type: "message_delta"; text: string }
   | { type: "thought_delta"; text: string }
   | { type: "tool_call" | "tool_call_update"; toolCall: ToolCall }
@@ -406,6 +409,8 @@ export interface AgentUpdateProgress {
   total: number;
   percent: number;
   message?: string;
+  /** One line of the running command's output. */
+  line?: string;
   result?: AgentUpdateResult;
 }
 

@@ -31,6 +31,8 @@ export type Segment =
 export interface Turn {
   id: string;
   user: { blocks: Block[]; t: number } | null;
+  agentId?: string;
+  agentName?: string;
   segments: Segment[];
   startedAt: number;
   end: { stopReason: string; error?: string; durationMs?: number; t: number } | null;
@@ -96,7 +98,15 @@ function applyOne(tr: Transcript, e: HostEvent): void {
         closeThought(prev, t);
         prev.end = { stopReason: "end_turn", t };
       }
-      tr.turns.push({ id: e.id || sid(), user: { blocks: e.blocks, t }, segments: [], startedAt: t, end: null });
+      tr.turns.push({
+        id: e.id || sid(),
+        user: { blocks: e.blocks, t },
+        agentId: e.agentId,
+        agentName: e.agentName,
+        segments: [],
+        startedAt: t,
+        end: null,
+      });
       return;
     }
     case "thought_delta": {

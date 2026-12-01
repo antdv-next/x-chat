@@ -4,8 +4,14 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
+
+// auInstallTimeout is generous on purpose: a global npm install of a large
+// agent can take well over ten minutes on a slow link, and the user can cancel
+// from the page instead of waiting for the clock.
+const auInstallTimeout = 30 * time.Minute
 
 func auSupportedInstallChannels(agent auAgentSpec, avail map[AgentUpdateChannel]bool) []AgentUpdateChannel {
 	order := []AgentUpdateChannel{auChannelMise, auChannelNpm, auChannelPnpm, auChannelBun, auChannelBrew}
@@ -43,7 +49,9 @@ func auBuildInstallCommand(agent auAgentSpec, channel AgentUpdateChannel) ([]str
 		if agent.NpmPackage == "" {
 			return nil, fmt.Errorf("%s 不支持通过 npm 安装", agent.Name)
 		}
-		return []string{"npm", "install", "-g", agent.NpmPackage + "@latest"}, nil
+		// http 日志是唯一在非 TTY 下还会持续输出的级别，安装日志面板靠它
+		// 显示「正在下载」，否则 npm 会安静几分钟。
+		return []string{"npm", "install", "-g", agent.NpmPackage + "@latest", "--no-fund", "--no-audit", "--loglevel=http"}, nil
 	case auChannelPnpm:
 		if agent.NpmPackage == "" {
 			return nil, fmt.Errorf("%s 不支持通过 pnpm 安装", agent.Name)
@@ -103,12 +111,29 @@ func auInstall(
 		AgentName: spec.Name,
 		Completed: 0,
 		Total:     1,
-		Percent:   25,
+		Percent:   15,
 		Message:   fmt.Sprintf("正在通过 %s 安装 %s…", channel, spec.Name),
+		Line:      "$ " + strings.Join(argv, " "),
 	})
 
-	res := auRunCmd(ctx, env, home, 10*time.Minute, argv)
-	if res.Code != 0 {
+	res := auRunCmdStream(ctx, env, home, auInstallTimeout, argv, func(line string) {
+		emit(AgentUpdateProgress{
+			Stage:     "installing",
+			AgentID:   spec.ID,
+			AgentName: spec.Name,
+			Completed: 0,
+			Total:     1,
+			Percent:   40,
+			Message:   fmt.Sprintf("正在通过 %s 安装 %s…", channel, spec.Name),
+			Line:      line,
+		})
+	})
+	switch {
+	case res.Canceled:
+		return nil, fmt.Errorf("已取消安装 %s", spec.Name)
+	case res.TimedOut:
+		return nil, fmt.Errorf("安装 %s 超时：%d 分钟仍未完成，请检查网络或换用镜像后重试", spec.Name, int(auInstallTimeout.Minutes()))
+	case res.Code != 0:
 		msg := auFirstNonEmptyLine(res.Stderr)
 		if msg == "" {
 			msg = auFirstNonEmptyLine(res.Stdout)
@@ -149,6 +174,71 @@ func auInstall(
 		Status:  auStatusUpToDate,
 		Channel: channel,
 	}, nil
+}
+
+const auBatchOpKey = "__all__"
+
+// beginInstall registers a running install or upgrade so the page can cancel it.
+// It reports false when that target is already busy.
+func (h *Host) beginInstall(agentID string, cancel context.CancelFunc) bool {
+	key := auBatchOpKey
+	if strings.TrimSpace(agentID) != "" {
+		key = auCanonicalAgentID(agentID)
+	}
+	h.installMu.Lock()
+	defer h.installMu.Unlock()
+	if _, busy := h.installs[key]; busy {
+		return false
+	}
+	h.installs[key] = cancel
+	return true
+}
+
+func (h *Host) endInstall(agentID string) {
+	key := auBatchOpKey
+	if strings.TrimSpace(agentID) != "" {
+		key = auCanonicalAgentID(agentID)
+	}
+	h.installMu.Lock()
+	delete(h.installs, key)
+	h.installMu.Unlock()
+}
+
+func (h *Host) cancelInstall(agentID string) bool {
+	key := auBatchOpKey
+	if strings.TrimSpace(agentID) != "" {
+		key = auCanonicalAgentID(agentID)
+	}
+	h.installMu.Lock()
+	cancel, ok := h.installs[key]
+	if !ok && key != auBatchOpKey {
+		cancel, ok = h.installs[auBatchOpKey]
+	}
+	h.installMu.Unlock()
+	if ok {
+		cancel()
+	}
+	return ok
+}
+
+func (h *Host) cancelAllInstalls() {
+	h.installMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(h.installs))
+	for k, fn := range h.installs {
+		cancels = append(cancels, fn)
+		delete(h.installs, k)
+	}
+	h.installMu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func auCanonicalAgentID(agentID string) string {
+	if spec, ok := auMatchAgent(auDefaultAgents(), agentID); ok {
+		return spec.ID
+	}
+	return strings.ToLower(strings.TrimSpace(agentID))
 }
 
 func auUninstall(

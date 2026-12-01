@@ -11,7 +11,7 @@ import {
   SettingOutlined,
 } from "@antdv-next/icons";
 import { Button, Dropdown, Input, Modal, Switch, Tag, Tooltip, message } from "antdv-next";
-import { computed, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api } from "../api";
 import { sendTestNotification } from "../notify";
 import { refreshAgents, saveSettings, store } from "../store";
@@ -32,6 +32,13 @@ const inspectingUpdates = ref(false);
 const upgradingAll = ref(false);
 const upgradingIds = ref<Record<string, boolean>>({});
 const installingIds = ref<Record<string, boolean>>({});
+const cancellingIds = ref<Record<string, boolean>>({});
+const cancellingBatch = ref(false);
+const installErrorById = ref<Record<string, string>>({});
+const opStartedAt = ref<Record<string, number>>({});
+const lastLogAt = ref<Record<string, number>>({});
+const nowTick = ref(Date.now());
+let tickTimer: number | null = null;
 const uninstallingIds = ref<Record<string, boolean>>({});
 const uninstallTarget = ref<AgentUpdateResult | null>(null);
 const miseBump = ref(true);
@@ -132,10 +139,97 @@ function progressOf(id: string) {
   return store.agentUpdateProgressById[id] ?? null;
 }
 
+function logsOf(id: string): string[] {
+  return store.agentUpdateLogsById[id] ?? [];
+}
+
+/** Newest line last, but rendered in a flex-col-reverse box so it stays pinned to the bottom. */
+function reversedLogsOf(id: string): string[] {
+  return [...logsOf(id)].reverse();
+}
+
+function installErrorOf(id: string): string {
+  return installErrorById.value[id] ?? "";
+}
+
+function clearInstallLog(id: string) {
+  delete store.agentUpdateLogsById[id];
+  const next = { ...installErrorById.value };
+  delete next[id];
+  installErrorById.value = next;
+}
+
+function formatElapsed(startedAt?: number): string {
+  if (!startedAt) return "";
+  const secs = Math.max(0, Math.floor((nowTick.value - startedAt) / 1000));
+  const m = Math.floor(secs / 60);
+  const s = secs % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function isQuietDownloading(id: string): boolean {
+  const stage = progressOf(id)?.stage;
+  if (stage !== "installing" && stage !== "upgrading") return false;
+  const last = lastLogAt.value[id] ?? opStartedAt.value[id];
+  return Boolean(last && nowTick.value - last >= 12_000);
+}
+
+function isIndeterminateStage(id: string): boolean {
+  const stage = progressOf(id)?.stage;
+  return stage === "installing" || stage === "upgrading";
+}
+
+function canCancelRow(id: string): boolean {
+  return Boolean(installingIds.value[id] || upgradingIds.value[id]);
+}
+
+async function copyLogs(id: string) {
+  const lines = logsOf(id);
+  if (!lines.length) return;
+  try {
+    await navigator.clipboard.writeText(lines.join("\n"));
+    message.success("已复制日志");
+  } catch {
+    message.error("复制失败");
+  }
+}
+
+watch(
+  anyUpgrading,
+  (active) => {
+    if (active && tickTimer === null) {
+      nowTick.value = Date.now();
+      tickTimer = window.setInterval(() => {
+        nowTick.value = Date.now();
+      }, 1000);
+    } else if (!active && tickTimer !== null) {
+      window.clearInterval(tickTimer);
+      tickTimer = null;
+    }
+  },
+  { immediate: true },
+);
+
+onBeforeUnmount(() => {
+  if (tickTimer !== null) {
+    window.clearInterval(tickTimer);
+    tickTimer = null;
+  }
+});
+
 watch(
   () => store.agentUpdateProgress,
   (p) => {
-    if (!p?.result || !updateReport.value) return;
+    if (!p) return;
+    if (p.agentId) {
+      if (!opStartedAt.value[p.agentId] && (p.stage === "installing" || p.stage === "upgrading")) {
+        opStartedAt.value = { ...opStartedAt.value, [p.agentId]: Date.now() };
+      }
+      if (p.line) {
+        lastLogAt.value = { ...lastLogAt.value, [p.agentId]: Date.now() };
+      }
+    }
+    if (!p.result || !updateReport.value) return;
     const updated = p.result;
     const nextResults = updateReport.value.results.map((r) => (r.id === updated.id ? updated : r));
     updateReport.value = {
@@ -161,6 +255,10 @@ async function inspectUpdates() {
 async function upgradeOne(item: AgentUpdateResult) {
   if (upgradingIds.value[item.id] || upgradingAll.value) return;
   upgradingIds.value = { ...upgradingIds.value, [item.id]: true };
+  clearInstallLog(item.id);
+  const started = Date.now();
+  opStartedAt.value = { ...opStartedAt.value, [item.id]: started };
+  lastLogAt.value = { ...lastLogAt.value, [item.id]: started };
   store.agentUpdateProgressById[item.id] = {
     stage: "inspecting",
     agentId: item.id,
@@ -185,23 +283,36 @@ async function upgradeOne(item: AgentUpdateResult) {
     }
     if (updated?.status === "updated") {
       message.success(`${item.agent} 已更新到 ${updated.current ?? updated.target ?? "最新版"}`);
+      clearInstallLog(item.id);
       void refreshAgents();
     } else if (updated?.status === "failed") {
-      message.error(`${item.agent} 更新失败：${updated.note || "请检查终端输出"}`);
+      const errMsg = `${item.agent} 更新失败：${updated.note || "请检查终端输出"}`;
+      installErrorById.value = { ...installErrorById.value, [item.id]: errMsg };
+      message.error(errMsg);
     } else if (updated?.note) {
       message.info(`${item.agent}：${updated.note}`);
     }
   } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e));
+    const text = e instanceof Error ? e.message : String(e);
+    installErrorById.value = { ...installErrorById.value, [item.id]: text };
+    if (text.includes("已取消")) message.info(text);
+    else message.error(text);
   } finally {
     upgradingIds.value = { ...upgradingIds.value, [item.id]: false };
     delete store.agentUpdateProgressById[item.id];
+    const nextStarted = { ...opStartedAt.value };
+    delete nextStarted[item.id];
+    opStartedAt.value = nextStarted;
   }
 }
 
 async function upgradeAll() {
   if (upgradingAll.value || outdatedCount.value === 0) return;
   upgradingAll.value = true;
+  opStartedAt.value = { ...opStartedAt.value, __batch__: Date.now() };
+  for (const r of updateReport.value?.results ?? []) {
+    if (r.status === "outdated") clearInstallLog(r.id);
+  }
   store.agentUpdateProgress = {
     stage: "inspecting",
     completed: 0,
@@ -214,6 +325,9 @@ async function upgradeAll() {
     updateReport.value = res;
     if (res.summary.updated > 0) {
       message.success(`已更新 ${res.summary.updated} 个 Agent`);
+      for (const r of res.results ?? []) {
+        if (r.status === "updated") clearInstallLog(r.id);
+      }
       void refreshAgents();
     } else if (res.summary.failed > 0) {
       message.error(`${res.summary.failed} 个 Agent 更新失败`);
@@ -221,9 +335,27 @@ async function upgradeAll() {
       message.info("没有需要更新的 Agent");
     }
   } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e));
+    const text = e instanceof Error ? e.message : String(e);
+    if (text.includes("已取消")) message.info(text);
+    else message.error(text);
   } finally {
     upgradingAll.value = false;
+    cancellingBatch.value = false;
+    const nextStarted = { ...opStartedAt.value };
+    delete nextStarted.__batch__;
+    opStartedAt.value = nextStarted;
+  }
+}
+
+async function cancelBatchUpgrade() {
+  if (cancellingBatch.value) return;
+  cancellingBatch.value = true;
+  try {
+    await api.cancelAgentInstall("");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    cancellingBatch.value = false;
   }
 }
 
@@ -253,6 +385,10 @@ function installMenuFor(item: AgentUpdateResult) {
 async function installOne(item: AgentUpdateResult, channel: AgentUpdateChannel) {
   if (isAgentUpdating(item.id) || upgradingAll.value) return;
   installingIds.value = { ...installingIds.value, [item.id]: true };
+  clearInstallLog(item.id);
+  const started = Date.now();
+  opStartedAt.value = { ...opStartedAt.value, [item.id]: started };
+  lastLogAt.value = { ...lastLogAt.value, [item.id]: started };
   store.agentUpdateProgressById[item.id] = {
     stage: "installing",
     agentId: item.id,
@@ -266,12 +402,32 @@ async function installOne(item: AgentUpdateResult, channel: AgentUpdateChannel) 
     const updated = await api.installAgent(item.id, channel);
     if (updated) patchReportResult(updated);
     message.success(`${item.agent} 已通过 ${channel} 安装完成`);
+    clearInstallLog(item.id);
     void refreshAgents();
   } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e));
+    const text = e instanceof Error ? e.message : String(e);
+    // Keep the log on screen: it is the only place that says why it failed.
+    installErrorById.value = { ...installErrorById.value, [item.id]: text };
+    if (text.includes("已取消")) message.info(text);
+    else message.error(text);
   } finally {
     installingIds.value = { ...installingIds.value, [item.id]: false };
     delete store.agentUpdateProgressById[item.id];
+    const nextStarted = { ...opStartedAt.value };
+    delete nextStarted[item.id];
+    opStartedAt.value = nextStarted;
+  }
+}
+
+async function cancelInstall(id: string) {
+  if (cancellingIds.value[id]) return;
+  cancellingIds.value = { ...cancellingIds.value, [id]: true };
+  try {
+    await api.cancelAgentInstall(id);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    cancellingIds.value = { ...cancellingIds.value, [id]: false };
   }
 }
 
@@ -610,10 +766,21 @@ const activeNav = computed(() => {
           >
             <div class="flex items-center justify-between gap-2 text-[12px]">
               <span class="text-ink font-medium truncate">{{ batchProgress.message || "正在批量更新 Agent…" }}</span>
-              <span class="text-[11px] text-ink-3 flex-none font-mono">
-                <template v-if="batchProgress.total > 0">{{ batchProgress.completed }}/{{ batchProgress.total }} · </template>
-                {{ batchProgress.percent }}%
-              </span>
+              <div class="inline-flex items-center gap-2 flex-none">
+                <span class="text-[11px] text-ink-3 font-mono">
+                  <template v-if="batchProgress.total > 0">{{ batchProgress.completed }}/{{ batchProgress.total }} · </template>
+                  <template v-if="opStartedAt.__batch__">{{ formatElapsed(opStartedAt.__batch__) }} · </template>
+                  {{ batchProgress.percent }}%
+                </span>
+                <button
+                  type="button"
+                  class="border-0 bg-transparent p-0 text-[11px] text-ink-3 cursor-pointer transition-colors duration-120 hover:text-err disabled:opacity-50 disabled:cursor-not-allowed"
+                  :disabled="cancellingBatch"
+                  @click="cancelBatchUpgrade"
+                >
+                  {{ cancellingBatch ? "取消中…" : "取消" }}
+                </button>
+              </div>
             </div>
             <div class="h-[5px] rounded-full bg-hover overflow-hidden">
               <div
@@ -758,14 +925,82 @@ const activeNav = computed(() => {
 
               <div v-if="isAgentUpdating(r.id)" class="mt-[7px] pt-[6px] border-0 border-t border-dashed border-line flex flex-col gap-[5px]">
                 <div class="flex items-center justify-between gap-2 text-[11px]">
-                  <span class="text-ink-2 truncate">{{ progressOf(r.id)?.message || "正在更新…" }}</span>
-                  <span class="text-ink-3 flex-none font-mono">{{ progressOf(r.id)?.percent ?? 12 }}%</span>
+                  <span class="text-ink-2 truncate">
+                    {{ progressOf(r.id)?.message || "正在处理…" }}
+                    <span v-if="isQuietDownloading(r.id)" class="text-ink-3">（大包下载/解压中，请稍候…）</span>
+                  </span>
+                  <div class="inline-flex items-center gap-2 flex-none">
+                    <span v-if="opStartedAt[r.id]" class="text-ink-3 font-mono">
+                      已用时 {{ formatElapsed(opStartedAt[r.id]) }}
+                    </span>
+                    <span v-if="!isIndeterminateStage(r.id)" class="text-ink-3 font-mono">
+                      {{ progressOf(r.id)?.percent ?? 12 }}%
+                    </span>
+                    <button
+                      v-if="canCancelRow(r.id)"
+                      type="button"
+                      class="flex-none border-0 bg-transparent p-0 text-[11px] text-ink-3 cursor-pointer transition-colors duration-120 hover:text-err disabled:opacity-50 disabled:cursor-not-allowed"
+                      :disabled="Boolean(cancellingIds[r.id])"
+                      @click="cancelInstall(r.id)"
+                    >
+                      {{ cancellingIds[r.id] ? "取消中…" : "取消" }}
+                    </button>
+                  </div>
                 </div>
                 <div class="h-[3.5px] rounded-full bg-hover overflow-hidden">
                   <div
+                    v-if="isIndeterminateStage(r.id)"
+                    class="h-full w-full rounded-full bg-[linear-gradient(90deg,transparent_0%,var(--ink)_45%,transparent_90%)] bg-[length:200%_100%] animate-[xc-shimmer_1.4s_linear_infinite]"
+                  />
+                  <div
+                    v-else
                     class="h-full rounded-full bg-ink-solid transition-[width] duration-350 ease-xc"
                     :style="{ width: `${Math.max(8, Math.min(100, progressOf(r.id)?.percent ?? 12))}%` }"
                   />
+                </div>
+              </div>
+
+              <div
+                v-if="logsOf(r.id).length > 0 || installErrorOf(r.id)"
+                class="mt-[7px] rounded-[8px] border border-solid border-line bg-code-bg overflow-hidden"
+              >
+                <div class="flex items-center justify-between gap-2 px-2 py-[5px] border-0 border-b border-solid border-line">
+                  <span class="text-[10.5px] text-ink-3">
+                    执行日志<template v-if="logsOf(r.id).length > 0"> · {{ logsOf(r.id).length }} 行</template>
+                  </span>
+                  <div class="inline-flex items-center gap-2.5">
+                    <button
+                      v-if="logsOf(r.id).length > 0"
+                      type="button"
+                      class="border-0 bg-transparent p-0 text-[10.5px] text-ink-3 cursor-pointer transition-colors duration-120 hover:text-ink"
+                      @click="copyLogs(r.id)"
+                    >
+                      复制
+                    </button>
+                    <button
+                      v-if="!isAgentUpdating(r.id)"
+                      type="button"
+                      class="border-0 bg-transparent p-0 text-[10.5px] text-ink-3 cursor-pointer transition-colors duration-120 hover:text-ink"
+                      @click="clearInstallLog(r.id)"
+                    >
+                      清空
+                    </button>
+                  </div>
+                </div>
+                <div class="max-h-[170px] overflow-auto px-2 py-1.5 flex flex-col-reverse selectable">
+                  <div
+                    v-for="(line, idx) in reversedLogsOf(r.id)"
+                    :key="idx"
+                    class="font-mono text-[11px] leading-[1.55] text-ink-2 whitespace-pre-wrap break-all"
+                  >
+                    {{ line }}
+                  </div>
+                </div>
+                <div
+                  v-if="installErrorOf(r.id)"
+                  class="px-2 py-1.5 border-0 border-t border-solid border-line text-[11px] text-err leading-[1.45] break-all selectable"
+                >
+                  {{ installErrorOf(r.id) }}
                 </div>
               </div>
 

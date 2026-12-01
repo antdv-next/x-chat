@@ -12,16 +12,16 @@ type Settings struct {
 	ThemeBackground     string                   `json:"themeBackground,omitempty"`     // acrylic | solid
 	ConversationGroupBy string                   `json:"conversationGroupBy,omitempty"` // time | project
 	SendKey             string                   `json:"sendKey"`                       // enter | modEnter
-	AutoAllow      bool                     `json:"autoAllow"`      // answer permission requests with "allow once"
-	NotifyNeedYou  bool                     `json:"notifyNeedYou"`  // notify when an agent waits for user confirmation
-	NotifyTurnDone bool                     `json:"notifyTurnDone"` // notify when a conversation turn finishes
-	NotifySound    bool                     `json:"notifySound"`    // play sound with desktop notifications
-	DefaultAgent   string                   `json:"defaultAgent"`   // agent of new conversations
-	RecentDirs     []string                 `json:"recentDirs"`
-	NodePath       string                   `json:"nodePath,omitempty"`
-	Agents         map[string]AgentOverride `json:"agents"`
-	CustomAgents   []CustomAgent            `json:"customAgents"`
-	Bots           []Bot                    `json:"bots"`
+	AutoAllow           bool                     `json:"autoAllow"`                     // answer permission requests with "allow once"
+	NotifyNeedYou       bool                     `json:"notifyNeedYou"`                 // notify when an agent waits for user confirmation
+	NotifyTurnDone      bool                     `json:"notifyTurnDone"`                // notify when a conversation turn finishes
+	NotifySound         bool                     `json:"notifySound"`                   // play sound with desktop notifications
+	DefaultAgent        string                   `json:"defaultAgent"`                  // agent of new conversations
+	RecentDirs          []string                 `json:"recentDirs"`
+	NodePath            string                   `json:"nodePath,omitempty"`
+	Agents              map[string]AgentOverride `json:"agents"`
+	CustomAgents        []CustomAgent            `json:"customAgents"`
+	Bots                []Bot                    `json:"bots"`
 }
 
 // Bot is a persistent agent persona with its own directory (SOUL.md & MEMORY.md)
@@ -228,7 +228,10 @@ type Meta struct {
 	// whenever the session is opened fresh (restart, failed resume, new session).
 	ModelConfigID string `json:"modelConfigId,omitempty"`
 	ModelValue    string `json:"modelValue,omitempty"`
-	Preview       string `json:"preview,omitempty"`
+	// PendingHandoff marks that the conversation switched to another agent and
+	// the next prompt should prepend a structured summary of prior turns.
+	PendingHandoff bool   `json:"pendingHandoff,omitempty"`
+	Preview        string `json:"preview,omitempty"`
 	// Status is live state, not stored: idle | connecting | ready | running | error.
 	Status string `json:"status"`
 	// Pending is how many permission requests wait on the user.
@@ -294,14 +297,17 @@ type SkillInfo struct {
 
 // AgentUpdateProgress reports real-time progress while upgrading agents.
 type AgentUpdateProgress struct {
-	Stage     string             `json:"stage"` // inspecting | upgrading | verifying | reshim | done
-	AgentID   string             `json:"agentId,omitempty"`
-	AgentName string             `json:"agentName,omitempty"`
-	Completed int                `json:"completed"`
-	Total     int                `json:"total"`
-	Percent   int                `json:"percent"`
-	Message   string             `json:"message,omitempty"`
-	Result    *AgentUpdateResult `json:"result,omitempty"`
+	Stage     string `json:"stage"` // inspecting | upgrading | verifying | reshim | done
+	AgentID   string `json:"agentId,omitempty"`
+	AgentName string `json:"agentName,omitempty"`
+	Completed int    `json:"completed"`
+	Total     int    `json:"total"`
+	Percent   int    `json:"percent"`
+	Message   string `json:"message,omitempty"`
+	// Line is one line of the running command's output, appended to the log
+	// the page shows under the agent.
+	Line   string             `json:"line,omitempty"`
+	Result *AgentUpdateResult `json:"result,omitempty"`
 }
 
 // Push is what the host tells the pages, as the "push" event.

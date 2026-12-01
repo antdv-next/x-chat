@@ -1,11 +1,13 @@
 package host
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -14,6 +16,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -374,12 +377,21 @@ func auCompareVersions(a, b string) int {
 // ------------------------------------------------------------------ runner
 
 type auRunResult struct {
-	Code   int
-	Stdout string
-	Stderr string
+	Code     int
+	Stdout   string
+	Stderr   string
+	Canceled bool
+	TimedOut bool
 }
 
 func auRunCmd(ctx context.Context, env []string, cwd string, timeout time.Duration, argv []string) auRunResult {
+	return auRunCmdStream(ctx, env, cwd, timeout, argv, nil)
+}
+
+// auRunCmdStream runs argv and reports every output line through onLine, so a
+// slow install (npm pulling a few hundred megabytes, say) shows progress while
+// it runs instead of going silent until it finishes.
+func auRunCmdStream(ctx context.Context, env []string, cwd string, timeout time.Duration, argv []string, onLine func(string)) auRunResult {
 	if len(argv) == 0 {
 		return auRunResult{Code: 127, Stderr: "empty command"}
 	}
@@ -412,25 +424,129 @@ func auRunCmd(ctx context.Context, env []string, cwd string, timeout time.Durati
 		cmd.Dir = cwd
 	}
 	hideWindow(cmd)
+	// npm and friends spawn children; a plain Kill on cancel would leave them
+	// writing into node_modules after the user gave up.
+	killProcessTree(cmd)
+	cmd.WaitDelay = 5 * time.Second
 
 	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	var lineMu sync.Mutex
+	var lastLine string
+	var lastCR time.Time
+	emitLine := func(line string, carriageReturn bool) {
+		if onLine == nil {
+			return
+		}
+		lineMu.Lock()
+		defer lineMu.Unlock()
+		if carriageReturn {
+			if line == lastLine || time.Since(lastCR) < 150*time.Millisecond {
+				return
+			}
+			lastCR = time.Now()
+		} else if line == lastLine {
+			return
+		}
+		lastLine = line
+		onLine(line)
+	}
+	pump := func(r io.Reader, dst *bytes.Buffer, wg *sync.WaitGroup) {
+		defer wg.Done()
+		br := bufio.NewReader(r)
+		var cur strings.Builder
+		flush := func(carriageReturn bool) {
+			if cur.Len() == 0 {
+				return
+			}
+			raw := cur.String()
+			cur.Reset()
+			if text := auLogLine(raw); text != "" {
+				emitLine(text, carriageReturn)
+			}
+		}
+		for {
+			b, err := br.ReadByte()
+			if err == nil {
+				dst.WriteByte(b)
+				switch b {
+				case '\n':
+					flush(false)
+				case '\r':
+					if next, perr := br.Peek(1); perr == nil && len(next) == 1 && next[0] == '\n' {
+						// CRLF: let the upcoming '\n' flush as a normal line.
+						continue
+					}
+					flush(true)
+				default:
+					cur.WriteByte(b)
+				}
+				continue
+			}
+			flush(false)
+			return
+		}
+	}
 
-	err := cmd.Run()
-	if err == nil {
-		return auRunResult{Code: 0, Stdout: stdout.String(), Stderr: stderr.String()}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return auRunResult{Code: 127, Stderr: err.Error()}
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		return auRunResult{Code: 127, Stderr: err.Error()}
+	}
+	if err := cmd.Start(); err != nil {
+		return auRunResult{Code: 127, Stderr: err.Error()}
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go pump(stdoutPipe, &stdout, &wg)
+	go pump(stderrPipe, &stderr, &wg)
+	wg.Wait()
+	waitErr := cmd.Wait()
+
+	res := auRunResult{Stdout: stdout.String(), Stderr: stderr.String()}
+	if runCtx.Err() != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			res.TimedOut = true
+		} else {
+			res.Canceled = true
+		}
+	}
+	if waitErr == nil {
+		return res
 	}
 	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return auRunResult{Code: exitErr.ExitCode(), Stdout: stdout.String(), Stderr: stderr.String()}
+	if errors.As(waitErr, &exitErr) {
+		res.Code = exitErr.ExitCode()
+		return res
 	}
-	msg := stderr.String()
-	if msg == "" {
-		msg = err.Error()
+	res.Code = 127
+	if res.Stderr == "" {
+		res.Stderr = waitErr.Error()
 	}
-	return auRunResult{Code: 127, Stdout: stdout.String(), Stderr: msg}
+	return res
 }
+
+// auLogLine trims a raw output line into something worth showing: no ANSI
+// escapes, no carriage returns, and capped so one long line can't flood the
+// page.
+func auLogLine(raw string) string {
+	line := strings.TrimRight(raw, "\r\n")
+	if strings.ContainsRune(line, 0x1b) {
+		line = auStripANSI.ReplaceAllString(line, "")
+	}
+	line = strings.TrimRight(line, " \t")
+	if line == "" {
+		return ""
+	}
+	if runes := []rune(line); len(runes) > 400 {
+		line = string(runes[:400]) + "…"
+	}
+	return line
+}
+
+var auStripANSI = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
 // ------------------------------------------------------------------ latest
 
@@ -584,7 +700,7 @@ func auBuildUpgradeCommand(agent auAgentSpec, install auChannelInstall, opts auC
 		if pkg == "" {
 			pkg = install.Identity
 		}
-		return []string{"npm", "install", "-g", pkg + "@latest"}
+		return []string{"npm", "install", "-g", pkg + "@latest", "--no-fund", "--no-audit", "--loglevel=http"}
 	case auChannelBun:
 		pkg := agent.NpmPackage
 		if pkg == "" {

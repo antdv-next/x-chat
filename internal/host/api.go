@@ -66,8 +66,22 @@ func (a *API) InspectAgentUpdates(ctx context.Context, opts AgentUpdateOptions) 
 
 // UpgradeAgents upgrades outdated coding agents via their original install channel
 // and refreshes the host login environment when any agent was updated.
+// Output streams in as agent_update pushes; CancelAgentInstall stops it.
 func (a *API) UpgradeAgents(ctx context.Context, opts AgentUpdateOptions) (*AgentUpdateReport, error) {
-	report, err := auUpgrade(context.WithoutCancel(ctx), a.h.environ(), opts, func(p AgentUpdateProgress) {
+	opKey := ""
+	if len(opts.Only) == 1 {
+		opKey = opts.Only[0]
+	}
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	if !a.h.beginInstall(opKey, cancel) {
+		cancel()
+		return nil, errors.New("已有正在进行的更新或安装任务")
+	}
+	defer func() {
+		a.h.endInstall(opKey)
+		cancel()
+	}()
+	report, err := auUpgrade(runCtx, a.h.environ(), opts, func(p AgentUpdateProgress) {
 		a.h.opts.Push(Push{Kind: "agent_update", AgentUpdate: &p})
 	})
 	if err != nil {
@@ -80,8 +94,18 @@ func (a *API) UpgradeAgents(ctx context.Context, opts AgentUpdateOptions) (*Agen
 }
 
 // InstallAgent installs an agent via the chosen available channel (mise/npm/pnpm/bun/brew).
+// The command's output streams in as agent_update pushes; CancelAgentInstall stops it.
 func (a *API) InstallAgent(ctx context.Context, agentID string, channel AgentUpdateChannel) (*AgentUpdateResult, error) {
-	res, err := auInstall(context.WithoutCancel(ctx), a.h.environ(), agentID, channel, func(p AgentUpdateProgress) {
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	if !a.h.beginInstall(agentID, cancel) {
+		cancel()
+		return nil, errors.New("该 Agent 正在安装中")
+	}
+	defer func() {
+		a.h.endInstall(agentID)
+		cancel()
+	}()
+	res, err := auInstall(runCtx, a.h.environ(), agentID, channel, func(p AgentUpdateProgress) {
 		a.h.opts.Push(Push{Kind: "agent_update", AgentUpdate: &p})
 	})
 	if err != nil {
@@ -89,14 +113,29 @@ func (a *API) InstallAgent(ctx context.Context, agentID string, channel AgentUpd
 	}
 	a.h.refreshEnv()
 	// Re-inspect with refreshed environment so newly added shims/binaries are reflected accurately.
-	if report, ierr := auInspectAll(context.WithoutCancel(ctx), a.h.environ(), AgentUpdateOptions{Only: []string{agentID}}); ierr == nil && len(report.Results) > 0 {
+	// Cap verification so an unreachable npm registry cannot leave the install stuck at 90%.
+	verifyCtx, vCancel := context.WithTimeout(runCtx, 20*time.Second)
+	defer vCancel()
+	if report, ierr := auInspectAll(verifyCtx, a.h.environ(), AgentUpdateOptions{Only: []string{agentID}}); ierr == nil && len(report.Results) > 0 {
 		r := report.Results[0]
 		a.h.opts.Push(Push{Kind: "agent_update", AgentUpdate: &AgentUpdateProgress{
 			Stage: "done", AgentID: r.ID, AgentName: r.Agent, Completed: 1, Total: 1, Percent: 100, Message: "安装完成", Result: &r,
 		}})
 		return &r, nil
 	}
+	if runCtx.Err() != nil {
+		return nil, errors.New("已取消安装")
+	}
 	return res, nil
+}
+
+// CancelAgentInstall stops a running install or upgrade; the ongoing call then
+// fails with a cancellation error. Pass an empty agentID to cancel a batch upgrade.
+func (a *API) CancelAgentInstall(agentID string) error {
+	if !a.h.cancelInstall(agentID) {
+		return errors.New("没有正在进行的安装或更新")
+	}
+	return nil
 }
 
 // UninstallAgent removes an installed agent via its detected original channel.
@@ -235,6 +274,14 @@ func (a *API) Respond(ctx context.Context, id, requestID, optionID string) error
 // SetMode switches the session mode (e.g. plan mode).
 func (a *API) SetMode(ctx context.Context, id, modeID string) error {
 	return a.h.callLive(ctx, id, "setMode", map[string]any{"modeId": modeID})
+}
+
+// SwitchAgent switches a conversation to another ACP agent (and optionally
+// pre-selects a model) while preserving its transcript. If the conversation
+// already has messages, the next turn automatically injects a structured
+// handoff summary for the new agent.
+func (a *API) SwitchAgent(ctx context.Context, id, agentID, modelConfigID, modelValue string) (Meta, error) {
+	return a.h.switchAgent(context.WithoutCancel(ctx), id, agentID, modelConfigID, modelValue)
 }
 
 // SetConfig changes a session config option, such as the model.

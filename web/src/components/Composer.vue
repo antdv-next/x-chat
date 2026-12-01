@@ -46,8 +46,10 @@ const props = defineProps<{
   placeholder?: string;
   /** Optional pre-selected model value before a conversation starts. */
   selectedModelValue?: string;
-  /** Lock provider switching inside an active conversation. */
+  /** Lock provider switching inside an active conversation (e.g. Bot chats). */
   lockProvider?: boolean;
+  /** Commit provider switch only when clicking a model/agent row (used in active chats). */
+  commitProviderOnPick?: boolean;
   /** Recent directories shown as quiet quick-switch chips under the composer. */
   recentDirs?: string[];
   /** Pending permission requests for the active conversation. */
@@ -71,6 +73,7 @@ const emit = defineEmits<{
   enqueue: [blocks: Block[]];
   stop: [];
   "pick-model": [configId: string, value: string];
+  "switch-agent": [agentId: string, configId: string, value: string];
   "pick-mode": [modeId: string];
   "respond-permission": [requestId: string, optionId: string];
   "steer-queued": [queueId: string];
@@ -624,7 +627,7 @@ function pickSkill(entry: SkillEntry) {
   });
 }
 
-const senderAutoSize = computed(() => ({ minRows: props.lockProvider ? 1 : 2, maxRows: 10 }));
+const senderAutoSize = computed(() => ({ minRows: props.conversationId || props.lockProvider ? 1 : 2, maxRows: 10 }));
 
 function onSenderCancel() {
   emit("stop");
@@ -1242,9 +1245,12 @@ defineExpose({ addFiles });
                   :selected-model-value="selectedModelValue"
                   :live-status="live.status"
                   :locked="lockProvider"
+                  :commit-on-pick="commitProviderOnPick"
+                  :switch-disabled="running"
                   :cwd="cwd"
                   @update:model-value="(id) => emit('update:agentId', id)"
                   @pick-model="(cid, val) => emit('pick-model', cid, val)"
+                  @switch-agent="(aid, cid, val) => emit('switch-agent', aid, cid, val)"
                   @manage="emit('manage')"
                 />
 

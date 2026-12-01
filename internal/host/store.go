@@ -50,7 +50,7 @@ func openStore(dir string) (*store, error) {
 					m.Status = "idle"
 					m.Pending = 0
 					if !m.TitleLocked && sanitizeSessionTitle(m.Title, m.BotID != "") == "" && m.Title != "" {
-						if p := oneLine(stripBotContext(m.Preview), 28); p != "" {
+						if p := oneLine(stripDisplayContext(m.Preview), 28); p != "" {
 							m.Title = p
 						} else {
 							m.Title = "新对话"

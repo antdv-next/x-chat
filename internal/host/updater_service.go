@@ -1093,6 +1093,9 @@ func auUpgrade(ctx context.Context, env []string, opts AgentUpdateOptions, onPro
 	if err != nil {
 		return nil, err
 	}
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("已取消更新")
+	}
 
 	total := 0
 	for _, r := range report.Results {
@@ -1130,16 +1133,36 @@ func auUpgrade(ctx context.Context, env []string, opts AgentUpdateOptions, onPro
 			Total:     total,
 			Percent:   pctStart,
 			Message:   fmt.Sprintf("正在通过 %s 更新 %s (%d/%d)…", r.Channel, r.Agent, completed+1, total),
+			Line:      "$ " + strings.Join(r.Command, " "),
 		})
 
-		res := auRunCmd(ctx, env, home, 10*time.Minute, r.Command)
-		if res.Code != 0 {
-			note := auFirstNonEmptyLine(res.Stderr)
-			if note == "" {
-				note = auFirstNonEmptyLine(res.Stdout)
-			}
-			if note == "" {
-				note = fmt.Sprintf("退出码 %d", res.Code)
+		res := auRunCmdStream(ctx, env, home, auInstallTimeout, r.Command, func(line string) {
+			emit(AgentUpdateProgress{
+				Stage:     "upgrading",
+				AgentID:   r.ID,
+				AgentName: r.Agent,
+				Completed: completed,
+				Total:     total,
+				Percent:   pctStart,
+				Message:   fmt.Sprintf("正在通过 %s 更新 %s (%d/%d)…", r.Channel, r.Agent, completed+1, total),
+				Line:      line,
+			})
+		})
+		if res.Canceled || ctx.Err() != nil {
+			return nil, fmt.Errorf("已取消更新 %s", r.Agent)
+		}
+		if res.TimedOut || res.Code != 0 {
+			var note string
+			if res.TimedOut {
+				note = fmt.Sprintf("更新超时：%d 分钟仍未完成，请检查网络或换用镜像后重试", int(auInstallTimeout.Minutes()))
+			} else {
+				note = auFirstNonEmptyLine(res.Stderr)
+				if note == "" {
+					note = auFirstNonEmptyLine(res.Stdout)
+				}
+				if note == "" {
+					note = fmt.Sprintf("退出码 %d", res.Code)
+				}
 			}
 			r.Status = auStatusFailed
 			r.Note = note

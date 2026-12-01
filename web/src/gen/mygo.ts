@@ -56,6 +56,11 @@ export interface AgentUpdateProgress {
   total: number;
   percent: number;
   message?: string;
+  /**
+   * Line is one line of the running command's output, appended to the log
+   * the page shows under the agent.
+   */
+  line?: string;
   result?: AgentUpdateResult;
 }
 
@@ -242,6 +247,11 @@ export interface Meta {
    */
   modelConfigId?: string;
   modelValue?: string;
+  /**
+   * PendingHandoff marks that the conversation switched to another agent and
+   * the next prompt should prepend a structured summary of prior turns.
+   */
+  pendingHandoff?: boolean;
   preview?: string;
   /** Status is live state, not stored: idle | connecting | ready | running | error. */
   status: string;
@@ -500,6 +510,11 @@ export const Host = {
   bootstrap: bind<[], Bootstrap>("Host.Bootstrap", () => []),
   /** Cancel stops the running turn. */
   cancel: bind<[string], void>("Host.Cancel", (id: string) => [id]),
+  /**
+   * CancelAgentInstall stops a running install or upgrade; the ongoing call then
+   * fails with a cancellation error. Pass an empty agentID to cancel a batch upgrade.
+   */
+  cancelAgentInstall: bind<[string], void>("Host.CancelAgentInstall", (agentID: string) => [agentID]),
   /** CancelSpaceBot stops a single running bot inside one space session. */
   cancelSpaceBot: bind<[string, string, string], void>("Host.CancelSpaceBot", (id: string, sessionID: string, botID: string) => [id, sessionID, botID]),
   /**
@@ -555,7 +570,10 @@ export const Host = {
    * and available updates without modifying anything on disk.
    */
   inspectAgentUpdates: bind<[AgentUpdateOptions], AgentUpdateReport | null>("Host.InspectAgentUpdates", (opts: AgentUpdateOptions) => [opts]),
-  /** InstallAgent installs an agent via the chosen available channel (mise/npm/pnpm/bun/brew). */
+  /**
+   * InstallAgent installs an agent via the chosen available channel (mise/npm/pnpm/bun/brew).
+   * The command's output streams in as agent_update pushes; CancelAgentInstall stops it.
+   */
   installAgent: bind<[string, AgentUpdateChannel], AgentUpdateResult | null>("Host.InstallAgent", (agentID: string, channel: AgentUpdateChannel) => [agentID, channel]),
   /** ListDir lists the subdirectories of path, for the folder picker. */
   listDir: bind<[string], DirListing>("Host.ListDir", (path: string) => [path]),
@@ -635,6 +653,13 @@ export const Host = {
   setMode: bind<[string, string], void>("Host.SetMode", (id: string, modeID: string) => [id, modeID]),
   /** StartBot wakes a bot in a fresh conversation and immediately sends its prompt with SOUL + MEMORY. */
   startBot: bind<[string, string], Meta>("Host.StartBot", (botID: string, promptOverride: string) => [botID, promptOverride]),
+  /**
+   * SwitchAgent switches a conversation to another ACP agent (and optionally
+   * pre-selects a model) while preserving its transcript. If the conversation
+   * already has messages, the next turn automatically injects a structured
+   * handoff summary for the new agent.
+   */
+  switchAgent: bind<[string, string, string, string], Meta>("Host.SwitchAgent", (id: string, agentID: string, modelConfigID: string, modelValue: string) => [id, agentID, modelConfigID, modelValue]),
   /** TermClose terminates a terminal session and releases its PTY. */
   termClose: bind<[string], void>("Host.TermClose", (id: string) => [id]),
   /** TermCreate spawns an interactive PTY shell session rooted at cwd. */
@@ -650,6 +675,7 @@ export const Host = {
   /**
    * UpgradeAgents upgrades outdated coding agents via their original install channel
    * and refreshes the host login environment when any agent was updated.
+   * Output streams in as agent_update pushes; CancelAgentInstall stops it.
    */
   upgradeAgents: bind<[AgentUpdateOptions], AgentUpdateReport | null>("Host.UpgradeAgents", (opts: AgentUpdateOptions) => [opts]),
   workspaceCreate: bind<[string, string, boolean], void>("Host.WorkspaceCreate", (cwd: string, relPath: string, isDir: boolean) => [cwd, relPath, isDir]),
