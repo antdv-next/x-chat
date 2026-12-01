@@ -6,15 +6,14 @@ import { Image } from "antdv-next";
 import { computed, h, ref } from "vue";
 import { store } from "../store";
 import { stateForTurn } from "../botAvatar";
+import { useThinkingPhrase } from "../thinkingPhrases";
 import { answerText, userText, type Segment, type Turn } from "../transcript";
 import type { Block } from "../types";
 import BotAvatar from "./BotAvatar.vue";
-import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
-import ReasoningBlock from "./ReasoningBlock.vue";
 import TaskDurationDivider, { type TaskRunStatus } from "./TaskDurationDivider.vue";
 import TextBlock from "./TextBlock.vue";
-import ToolChain from "./ToolChain.vue";
+import ToolTimeline from "./ToolTimeline.vue";
 
 const props = defineProps<{
   turn: Turn;
@@ -117,10 +116,36 @@ const showTaskDuration = computed(() => {
   return true;
 });
 
-const reasoningSeconds = computed(() => {
-  const thought = props.turn.segments.find((s) => s.kind === "thought");
-  if (!thought || thought.kind !== "thought" || !thought.endedAt) return undefined;
-  return Math.max(1, Math.round((thought.endedAt - thought.startedAt) / 1000));
+type RenderBlock =
+  | { kind: "process"; id: string; segments: Segment[]; isLast: boolean }
+  | { kind: "text"; id: string; text: string; isLast: boolean }
+  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string };
+
+const renderBlocks = computed<RenderBlock[]>(() => {
+  const segs = props.turn.segments;
+  const blocks: RenderBlock[] = [];
+  let buf: Segment[] = [];
+
+  const flushBuf = (isLast: boolean) => {
+    if (!buf.length) return;
+    blocks.push({ kind: "process", id: `proc-${buf[0].id}`, segments: buf, isLast });
+    buf = [];
+  };
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.kind === "thought" || seg.kind === "tools" || seg.kind === "plan") {
+      buf.push(seg);
+    } else if (seg.kind === "text") {
+      flushBuf(false);
+      blocks.push({ kind: "text", id: seg.id, text: seg.text, isLast: i === segs.length - 1 });
+    } else if (seg.kind === "notice") {
+      flushBuf(false);
+      blocks.push({ kind: "notice", id: seg.id, level: seg.level, text: seg.text });
+    }
+  }
+  flushBuf(true);
+  return blocks;
 });
 
 const isStandaloneNotice = computed(
@@ -138,6 +163,9 @@ const standaloneNotices = computed(() =>
 
 const hasAnswer = computed(() => text.value.length > 0);
 const hasAgentContent = computed(() => props.turn.segments.length > 0 || streaming.value || failed.value);
+const waitingPhrase = useThinkingPhrase(
+  computed(() => streaming.value && !hasAnswer.value && props.turn.segments.length === 0),
+);
 
 const actionItems = computed<ActionItemType[]>(() => {
   const items: ActionItemType[] = [
@@ -314,30 +342,27 @@ const actionItems = computed<ActionItemType[]>(() => {
 
         <template #content>
           <div class="min-w-0">
-            <template v-for="(seg, si) in turn.segments" :key="seg.id">
-              <ReasoningBlock
-                v-if="seg.kind === 'thought'"
-                :text="seg.text"
-                :live="streaming && !seg.endedAt"
-                :duration-sec="reasoningSeconds"
+            <template v-for="block in renderBlocks" :key="block.id">
+              <ToolTimeline
+                v-if="block.kind === 'process'"
+                :segments="block.segments"
+                :live="streaming && block.isLast"
               />
-              <PlanCard v-else-if="seg.kind === 'plan'" :entries="seg.entries" />
-              <ToolChain v-else-if="seg.kind === 'tools'" :calls="seg.calls" :live="streaming" />
               <div
-                v-else-if="seg.kind === 'notice'"
+                v-else-if="block.kind === 'notice'"
                 class="notice flex items-center gap-[7px] text-[12.5px] mt-[6px] mb-[10px]"
                 :class="
-                  seg.level === 'error'
+                  block.level === 'error'
                     ? 'text-err bg-err-soft rounded-[8px] px-[10px] py-[7px]'
-                    : seg.level === 'warn'
+                    : block.level === 'warn'
                       ? 'text-warn'
                       : 'text-ink-2'
                 "
               >
-                {{ seg.text }}
+                {{ block.text }}
               </div>
-              <div v-else-if="seg.kind === 'text'" class="mb-[6px]">
-                <TextBlock :content="seg.text" :streaming="streaming && si === turn.segments.length - 1" />
+              <div v-else-if="block.kind === 'text'" class="mb-[6px]">
+                <TextBlock :content="block.text" :streaming="streaming && block.isLast" />
               </div>
             </template>
 
@@ -347,7 +372,7 @@ const actionItems = computed<ActionItemType[]>(() => {
                 <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite] [animation-delay:0.15s]" />
                 <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite] [animation-delay:0.3s]" />
               </span>
-              <span class="shimmer-text">正在思考并准备执行…</span>
+              <span class="shimmer-text">{{ waitingPhrase }}</span>
             </div>
 
             <div v-if="failed" class="notice flex items-center gap-[7px] text-[12.5px] mt-[6px] mb-[10px] text-err bg-err-soft rounded-[8px] px-[10px] py-[7px]">

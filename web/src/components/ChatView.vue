@@ -155,6 +155,24 @@ function onFollowUpdate(next: boolean) {
   following.value = next;
 }
 
+function pauseFollowOnTimelineInteract(target: EventTarget | null) {
+  const el = target instanceof Element ? target : null;
+  if (!el?.closest(".xc-tool-timeline")) return;
+  jumpLockUntil = performance.now() + 450;
+  following.value = false;
+  scroller.value?.setFollowing(false);
+}
+
+function onScrollerPointerDown(e: PointerEvent) {
+  pauseFollowOnTimelineInteract(e.target);
+}
+
+function onScrollerKeyDown(e: KeyboardEvent) {
+  if (e.key === "Enter" || e.key === " ") {
+    pauseFollowOnTimelineInteract(e.target);
+  }
+}
+
 function scrollToTurnStart(turnId: string | number, smooth = true) {
   const vp = scroller.value?.viewportElement;
   const content = scroller.value?.contentElement;
@@ -827,6 +845,8 @@ async function changeDir(path: string) {
           :items="scrollerItems"
           item-selector="[data-message-id]"
           :back-to-bottom="canScroll"
+          @pointerdown.capture="onScrollerPointerDown"
+          @keydown.capture="onScrollerKeyDown"
           @update:follow="onFollowUpdate"
           @rail-item-select="onRailItemSelect"
           @scroll="updateScrollable"

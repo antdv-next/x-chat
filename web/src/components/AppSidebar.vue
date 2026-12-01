@@ -994,9 +994,9 @@ const showArchivedSpaces = ref(false);
 const spaceToDelete = ref<Space | null>(null);
 
 const navTabs: { mode: NavMode; icon: string; label: string }[] = [
-  { mode: "chat", icon: "lucide:message-circle-more", label: "普通对话" },
+  { mode: "chat", icon: "lucide:messages-circle", label: "普通对话" },
   { mode: "bot", icon: "lucide:bot", label: "AI Bot" },
-  { mode: "space", icon: "lucide:orbit", label: "协作空间" },
+  { mode: "space", icon: "lucide:atom", label: "协作空间" },
 ];
 
 // Aggregated cross-mode badges for top mode switcher icons
@@ -1521,6 +1521,7 @@ async function confirmDeleteSpaceSession() {
 
       <div
         class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
+        :class="{ 'flex flex-col': !items.length }"
         @click.capture="onListClickCapture"
         @contextmenu="onListContextMenu"
         @scroll="closeConvCtx"
@@ -1538,7 +1539,7 @@ async function confirmDeleteSpaceSession() {
         />
         <div
           v-else
-          class="flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center"
+          class="flex-1 flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center"
         >
           <InboxOutlined v-if="showArchived" class="text-[18px] text-ink-3 opacity-50" />
           <MessageOutlined v-else class="text-[18px] text-ink-3 opacity-50" />
@@ -1653,6 +1654,7 @@ async function confirmDeleteSpaceSession() {
 
       <div
         class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
+        :class="{ 'flex flex-col': filteredBots.length === 0 }"
         @click.capture="onListClickCapture"
         @contextmenu="onListContextMenu"
         @scroll="closeConvCtx"
@@ -1750,7 +1752,7 @@ async function confirmDeleteSpaceSession() {
           </div>
         </div>
 
-        <div v-else class="flex flex-col items-center justify-center gap-2 py-12 px-[14px] text-center">
+        <div v-else class="flex-1 flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center">
           <Icon icon="lucide:bot" :width="22" :height="22" class="text-ink-3 opacity-50" />
           <div class="text-[12.5px] text-ink-3">
             {{ botSearch ? "没有匹配的 Bot" : "还没有创建任何 Bot" }}
@@ -1822,7 +1824,10 @@ async function confirmDeleteSpaceSession() {
         <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedSpacesCount }}</span>
       </div>
 
-      <div class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]">
+      <div
+        class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
+        :class="{ 'flex flex-col': filteredSpaces.length === 0 }"
+      >
         <div v-if="filteredSpaces.length > 0" class="flex flex-col gap-1.5">
           <div v-for="sp in filteredSpaces" :key="sp.id" class="flex flex-col gap-[2px]">
             <!-- Space Group Header: Stacked Bot Avatars + Name (full row toggles collapse) -->
@@ -2090,7 +2095,7 @@ async function confirmDeleteSpaceSession() {
           </div>
         </div>
 
-        <div v-else class="flex flex-col items-center justify-center gap-2 py-12 px-[14px] text-center">
+        <div v-else class="flex-1 flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center">
           <Icon icon="lucide:orbit" :width="22" :height="22" class="text-ink-3 opacity-50" />
           <div class="text-[12.5px] text-ink-3">
             {{ spaceSearch ? "没有匹配的协作空间" : showArchivedSpaces ? "还没有归档的协作空间" : "还没有协作空间" }}

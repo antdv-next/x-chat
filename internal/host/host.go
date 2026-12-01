@@ -63,6 +63,12 @@ type Host struct {
 
 	spaceMu       sync.Mutex
 	spaceRuntimes map[string]*spaceRuntime
+	// Space bot invocations run in the background and touch the data dir
+	// (bot files, transcripts). Tracking them lets tests drain the writes
+	// before the temp dir is removed.
+	spaceRunMu   sync.Mutex
+	spaceRunWG   sync.WaitGroup
+	spaceRunStop bool
 
 	termMu sync.Mutex
 	terms  map[string]*termSession

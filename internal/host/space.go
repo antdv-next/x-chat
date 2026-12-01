@@ -2363,7 +2363,9 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 	if len(mentions) > 0 {
 		for _, m := range mentions {
 			targetID := m.BotID
-			go h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, targetID, "run-"+newID(), "mention", text, extraBlocks, 0, "", "", msgSeq)
+			h.goSpaceBot(func() {
+				h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, targetID, "run-"+newID(), "mention", text, extraBlocks, 0, "", "", msgSeq)
+			})
 		}
 		return nil
 	}
@@ -2372,8 +2374,35 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 	if leadID == "" {
 		return errors.New("协作空间没有可用的 Leader Agent")
 	}
-	go h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, leadID, "run-"+newID(), "lead", text, extraBlocks, 0, "", "", msgSeq)
+	h.goSpaceBot(func() {
+		h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, leadID, "run-"+newID(), "lead", text, extraBlocks, 0, "", "", msgSeq)
+	})
 	return nil
+}
+
+// goSpaceBot runs a space bot invocation in the background. In-flight runs are
+// tracked so stopSpaceRuns can drain them before the data dir is torn down.
+func (h *Host) goSpaceBot(fn func()) {
+	h.spaceRunMu.Lock()
+	if h.spaceRunStop {
+		h.spaceRunMu.Unlock()
+		return
+	}
+	h.spaceRunWG.Add(1)
+	h.spaceRunMu.Unlock()
+	go func() {
+		defer h.spaceRunWG.Done()
+		fn()
+	}()
+}
+
+// stopSpaceRuns refuses new space bot invocations and waits for the running
+// ones to return. Tests call it before removing their temp data dir.
+func (h *Host) stopSpaceRuns() {
+	h.spaceRunMu.Lock()
+	h.spaceRunStop = true
+	h.spaceRunMu.Unlock()
+	h.spaceRunWG.Wait()
 }
 
 func (h *Host) invokeSpaceBot(
@@ -2979,20 +3008,22 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 		seq := h.spaces.latestSeq(runKey)
 		for _, p := range planned {
 			pw := p
-			go h.invokeSpaceBot(
-				context.Background(),
-				spaceID,
-				sessionID,
-				pw.item.To,
-				pw.runID,
-				"dispatch",
-				pw.item.Task,
-				nil,
-				run.hop+1,
-				batchID,
-				run.botName,
-				seq,
-			)
+			h.goSpaceBot(func() {
+				h.invokeSpaceBot(
+					context.Background(),
+					spaceID,
+					sessionID,
+					pw.item.To,
+					pw.runID,
+					"dispatch",
+					pw.item.Task,
+					nil,
+					run.hop+1,
+					batchID,
+					run.botName,
+					seq,
+				)
+			})
 		}
 	}
 
@@ -3032,8 +3063,10 @@ func (h *Host) scheduleSpaceEmptyRetry(run *spaceRun, endAt int64) {
 			"t":     now(),
 		})
 		h.pushSpaceLive(run.spaceID, run.sessionID)
-		go h.invokeSpaceBot(context.Background(), run.spaceID, run.sessionID, run.botID, "run-"+newID(),
-			run.source, run.task, run.extraBlocks, run.hop, run.batchID, run.dispatchedBy, run.triggerSeq)
+		h.goSpaceBot(func() {
+			h.invokeSpaceBot(context.Background(), run.spaceID, run.sessionID, run.botID, "run-"+newID(),
+				run.source, run.task, run.extraBlocks, run.hop, run.batchID, run.dispatchedBy, run.triggerSeq)
+		})
 	})
 }
 
@@ -3061,7 +3094,9 @@ func (h *Host) pumpSpaceQueue(spaceID, sessionID, botID string) {
 	if next == nil {
 		return
 	}
-	go h.invokeSpaceBot(context.Background(), next.spaceID, next.sessionID, next.botID, next.runID, next.source, next.instruction, next.extraBlocks, next.hop, next.batchID, next.dispatchedBy, next.triggerSeq)
+	h.goSpaceBot(func() {
+		h.invokeSpaceBot(context.Background(), next.spaceID, next.sessionID, next.botID, next.runID, next.source, next.instruction, next.extraBlocks, next.hop, next.batchID, next.dispatchedBy, next.triggerSeq)
+	})
 }
 
 // failSpaceQueue drains a member's queued invokes, reporting each pending
@@ -3158,7 +3193,9 @@ func (h *Host) completeBatchWorker(spaceID, sessionID, batchID, runID, output, e
 	sb.WriteString("请综合以上结果给出简明总结（如有落盘文件请附链接），并在需要用户审阅、选择方向或进入下一依赖阶段时显式 `@你` 请求确认，不要替用户拍板或擅自继续派发下一阶段。")
 
 	seq := h.spaces.latestSeq(runKey)
-	go h.invokeSpaceBot(context.Background(), spaceID, sessionID, leadID, "run-"+newID(), "callback", sb.String(), nil, hop, "", "", seq)
+	h.goSpaceBot(func() {
+		h.invokeSpaceBot(context.Background(), spaceID, sessionID, leadID, "run-"+newID(), "callback", sb.String(), nil, hop, "", "", seq)
+	})
 }
 
 func (h *Host) spaceSessionClosed(spaceID, sessionID, botID, reason string) {

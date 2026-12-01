@@ -12,8 +12,8 @@ importers:
         specifier: ^1.0.6
         version: 1.1.2(vue@3.5.45(typescript@5.9.3))
       '@antdv-next/x':
-        specifier: 1.2.7
-        version: 1.2.7(antdv-next@1.8.2(vue@3.5.45(typescript@5.9.3)))(vue@3.5.45(typescript@5.9.3))
+        specifier: 1.2.9
+        version: 1.2.9(antdv-next@1.8.2(vue@3.5.45(typescript@5.9.3)))(vue@3.5.45(typescript@5.9.3))
       '@antdv-next/x-markdown':
         specifier: 0.3.0
         version: 0.3.0(vue@3.5.45(typescript@5.9.3))
@@ -189,8 +189,8 @@ packages:
     peerDependencies:
       vue: '>=3.5.0'
 
-  '@antdv-next/x@1.2.7':
-    resolution: {integrity: sha512-q3i/dt7zZn0I9CAwr0fk37smDuDY5hFa/cY1YgAFCSOpbZYJHq9Sy5QXAJCDv/93nAJd5eTXB1rfm3sKRQtFDw==}
+  '@antdv-next/x@1.2.9':
+    resolution: {integrity: sha512-brVo3scDStTH6cw5asbN/NN9dJj/NPHhcD+3h1K3F8eB5z8oy3znGT2ISTPQf3PoIhkhAAUVXw0w8h79y9D2SA==}
     engines: {node: ^20.19.0 || >=22.12.0}
     peerDependencies:
       antdv-next: '>=1.0.0'
@@ -2193,7 +2193,7 @@ snapshots:
       - luxon
       - moment
 
-  '@antdv-next/x@1.2.7(antdv-next@1.8.2(vue@3.5.45(typescript@5.9.3)))(vue@3.5.45(typescript@5.9.3))':
+  '@antdv-next/x@1.2.9(antdv-next@1.8.2(vue@3.5.45(typescript@5.9.3)))(vue@3.5.45(typescript@5.9.3))':
     dependencies:
       '@ant-design/fast-color': 3.0.1
       '@antdv-next/cssinjs': 1.2.0(vue@3.5.45(typescript@5.9.3))

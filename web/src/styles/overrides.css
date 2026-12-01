@@ -65,6 +65,17 @@
   padding-inline-start: 6px;
 }
 
+/* Reserve scrollbar & rail space on MessageScroller viewport so expanding/collapsing never shifts layout.
+   WebKit/WKWebView ignores scrollbar-gutter:stable when ::-webkit-scrollbar is customized, so force overflow-y:scroll
+   (track & thumb stay transparent until hover via base.css) and lock rail padding when rail is enabled. */
+.ant-message-scroller:not(.ant-message-scroller-rail-enabled) .ant-message-scroller-viewport {
+  overflow-y: scroll !important;
+  scrollbar-gutter: stable;
+}
+.ant-message-scroller.ant-message-scroller-rail-enabled .ant-message-scroller-viewport {
+  padding-inline-end: 40px !important;
+}
+
 /* Harmonize @antdv-next/x-pro MessageScroller preview & back-to-bottom button with Beacon Acrylic */
 .ant-message-scroller-preview,
 .ant-message-scroller-back-to-bottom-button {
@@ -1553,4 +1564,53 @@
 .xc-space-avatar-deck.is-stacked:hover .xc-space-avatar-card {
   transform: translate(calc((var(--fan-index, 0) - (var(--fan-count, 2) - 1) / 2) * 68px), -3px) rotate(calc((var(--fan-index, 0) - (var(--fan-count, 2) - 1) / 2) * 2.5deg));
   box-shadow: var(--shadow-pop);
+}
+
+/* ToolTimeline (@antdv-next/x Think) overrides */
+.xc-tool-timeline .antd-think-status-wrapper {
+  max-width: 100%;
+  padding: 3px 8px 3px 6px;
+  margin-left: -6px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 20px;
+  color: var(--text-2);
+  column-gap: 6px;
+  transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+}
+.xc-tool-timeline .antd-think-status-wrapper:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.xc-tool-timeline .antd-think-status-icon {
+  display: none !important;
+}
+.xc-tool-timeline .antd-think-status-text {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 20px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.xc-tool-timeline .antd-think-status-down-icon {
+  font-size: 10px;
+  color: var(--text-3);
+  flex: none;
+}
+.xc-tool-timeline .antd-think-status-wrapper:hover .antd-think-status-down-icon {
+  color: var(--text-2);
+}
+.xc-tool-timeline .antd-think-content {
+  margin-top: 6px;
+  padding-inline-start: 12px;
+  border-inline-start: 1.5px solid var(--border-strong);
+  color: var(--text-2);
+  overflow-anchor: none;
+}
+.xc-tool-timeline .antd-think-collapse-enter-active,
+.xc-tool-timeline .antd-think-collapse-leave-active {
+  will-change: height, opacity;
+  overflow-anchor: none;
 }
