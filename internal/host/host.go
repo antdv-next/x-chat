@@ -835,7 +835,10 @@ func (h *Host) agentEvents(id string, events []Event) {
 					}
 				}
 			case "config_update":
-				if opts, ok := e["configOptions"].([]any); ok {
+				// An empty list is never a real "no options" update; it means the
+				// agent omitted configOptions from a response. Keeping the old
+				// list avoids wiping the options the UI is showing.
+				if opts, ok := e["configOptions"].([]any); ok && len(opts) > 0 {
 					l.state.ConfigOptions = opts
 					liveChanged = true
 				}
