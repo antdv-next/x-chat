@@ -276,6 +276,33 @@ function isExistingDir(dir: string): boolean {
   }
 }
 
+/**
+ * pi-acp 0.0.x launches `pi.cmd` on Windows. npm's global install creates that
+ * shim, but native installs (mise, scoop, ...) only ship `pi.exe`, so the
+ * spawn target never exists: pi exits instantly and pi-acp's first write fails
+ * with "Cannot call write after a stream was destroyed" during session/new.
+ * Hand it the real binary instead; pi-acp only shells out for .cmd/.bat.
+ */
+function fixPiAcpCommand(agent: AgentLaunch, env: Record<string, string>): void {
+  if (process.platform !== "win32" || agent.id !== "pi") return;
+  if (env.PI_ACP_PI_COMMAND) return;
+  if (agent.command !== "npx" || !(agent.args ?? []).includes("pi-acp")) return;
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+  const dirs = (env[pathKey] ?? process.env[pathKey] ?? "")
+    .split(delimiter)
+    .map((dir) => dir.replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+  for (const dir of dirs) {
+    for (const name of ["pi.exe", "pi.cmd", "pi.bat"]) {
+      const candidate = join(dir, name);
+      if (existsSync(candidate)) {
+        env.PI_ACP_PI_COMMAND = candidate;
+        return;
+      }
+    }
+  }
+}
+
 async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<{
   key: string;
   adapter: AcpAgentAdapter;
@@ -301,6 +328,7 @@ async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<
   }
   // Prevent pnpm/npm INIT_CWD from leaking x-chat's launch directory into child agents.
   (cleanEnv as Record<string, string | undefined>).INIT_CWD = undefined;
+  fixPiAcpCommand(agent, cleanEnv);
   // Avoid nested Claude Code rejection when x-chat is launched from inside Claude Code.
   if ("CLAUDECODE" in process.env) delete process.env.CLAUDECODE;
   const resolved = resolveLaunch(agent, cleanEnv);
