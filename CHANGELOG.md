@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.2
+
+### English
+
+- Antigravity: the Google Antigravity CLI (`agy acp`) joins the agent list, with its own icon and colour, and is detected and upgraded through mise or Homebrew like the other agents.
+- App updates: desktop builds check the GitHub releases once a day and offer to install a newer version; "Check for Updates…" in the app menu and the button in Settings → Preferences check on demand.
+- Models: credit multipliers written without an `x` are parsed, and models that share a name are told apart by their provider.
+
+### 简体中文
+
+- Antigravity：Google Antigravity CLI（`agy acp`）加入 Agent 列表，带独立图标与配色，并可像其他 Agent 一样通过 mise 或 Homebrew 检测与升级。
+- 应用更新：桌面版每天自动检查 GitHub Releases，发现新版本可直接安装；应用菜单的「Check for Updates…」与设置 → 偏好中的「检查更新」可手动触发。
+- 模型：支持不带 `x` 的倍率写法，同名模型按供应商区分。
+
 ## 0.0.1
 
 ### English
