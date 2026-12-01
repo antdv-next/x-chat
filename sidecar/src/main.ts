@@ -15,7 +15,7 @@
  * stdout carries protocol frames only — logs go to stderr.
  */
 import { existsSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { version } from "../../package.json";
 import {
@@ -282,25 +282,36 @@ function isExistingDir(dir: string): boolean {
  * spawn target never exists: pi exits instantly and pi-acp's first write fails
  * with "Cannot call write after a stream was destroyed" during session/new.
  * Hand it the real binary instead; pi-acp only shells out for .cmd/.bat.
+ *
+ * Matched on the launch spec rather than the agent id, so a user override like
+ * `npx -y pi-acp@0.0.5` or a custom agent that runs the same bridge is fixed
+ * too. Within a directory the native exe wins; otherwise PATH order decides.
  */
 function fixPiAcpCommand(agent: AgentLaunch, env: Record<string, string>): void {
-  if (process.platform !== "win32" || agent.id !== "pi") return;
+  if (process.platform !== "win32") return;
   if (env.PI_ACP_PI_COMMAND) return;
-  if (agent.command !== "npx" || !(agent.args ?? []).includes("pi-acp")) return;
+  const runner = basename(agent.command).toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, "");
+  if (runner !== "npx") return;
+  if (!/(^|[\s/\\])pi-acp(@[^\s]+)?(\s|$)/.test((agent.args ?? []).join(" "))) return;
   const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
   const dirs = (env[pathKey] ?? process.env[pathKey] ?? "")
     .split(delimiter)
-    .map((dir) => dir.replace(/^"(.*)"$/, "$1"))
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
     .filter(Boolean);
   for (const dir of dirs) {
     for (const name of ["pi.exe", "pi.cmd", "pi.bat"]) {
-      const candidate = join(dir, name);
-      if (existsSync(candidate)) {
-        env.PI_ACP_PI_COMMAND = candidate;
-        return;
+      // Absolute so pi-acp resolves it from its own cwd, not the sidecar's.
+      const candidate = resolve(dir, name);
+      try {
+        if (!statSync(candidate).isFile()) continue;
+      } catch {
+        continue;
       }
+      env.PI_ACP_PI_COMMAND = candidate;
+      return;
     }
   }
+  log("warn", "pi: no pi executable found on PATH (looked for pi.exe/pi.cmd/pi.bat); pi-acp will fall back to pi.cmd");
 }
 
 async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<{
