@@ -37,6 +37,8 @@ type Options struct {
 	Reveal       func(path string) error
 	OpenExternal func(target string) error
 	Notify       func(conversationID, title, subtitle, body string, sound bool) error
+	// CheckUpdates opens the update window; nil in web mode.
+	CheckUpdates func()
 }
 
 // Host owns the conversations and the sidecar.

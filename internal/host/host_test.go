@@ -80,7 +80,7 @@ func TestSidecarAgentCatalog(t *testing.T) {
 			openCode = agent
 		}
 	}
-	want := []string{"claude-code", "codex", "opencode", "codebuddy", "qoder", "oh-my-pi", "pi", "dsh"}
+	want := []string{"claude-code", "codex", "antigravity", "opencode", "codebuddy", "qoder", "oh-my-pi", "pi", "dsh"}
 	if !slices.Equal(agentIDs, want) {
 		t.Fatalf("agent IDs = %v, want %v", agentIDs, want)
 	}

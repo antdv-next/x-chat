@@ -53,6 +53,7 @@ export const api = {
   upgradeAgents: (opts: AgentUpdateOptions = {}) => call<AgentUpdateReport>("UpgradeAgents", opts),
   installAgent: (agentId: string, channel: AgentUpdateChannel) => call<AgentUpdateResult>("InstallAgent", agentId, channel),
   uninstallAgent: (agentId: string) => call<AgentUpdateResult>("UninstallAgent", agentId),
+  checkUpdates: () => call<void>("CheckUpdates"),
   probeModels: (agentId: string, cwd: string) => call<ConfigOption[]>("ProbeModels", agentId, cwd),
   refreshModels: (agentId: string, cwd: string) => call<ConfigOption[]>("RefreshModels", agentId, cwd),
   create: (agentId: string, cwd: string) => call<Meta>("Create", agentId, cwd),

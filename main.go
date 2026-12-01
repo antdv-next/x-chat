@@ -23,6 +23,7 @@ import (
 	"syscall"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 
 	"github.com/antdv-next/x-chat/internal/host"
 	"github.com/antdv-next/x-chat/internal/sidecar"
@@ -76,6 +77,11 @@ func desktop() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return // another x-chat has the window (and the data directory)
 	}
+	// Signed updates from the GitHub releases of mygo.config.ts: the plugin
+	// checks in the background, once a day, and shows its window when there
+	// is a newer version. Development builds and apps a package manager
+	// installed cannot update themselves; the window says why.
+	mygo.Use(updater.Plugin)
 	data, cache := dataDirs()
 	var win *mygo.Window
 	h, err := host.New(host.Options{
@@ -95,7 +101,8 @@ func desktop() {
 			}
 			return paths[0], nil
 		},
-		Reveal: func(path string) error { mygo.Shell.ShowItemInFolder(path); return nil },
+		CheckUpdates: func() { updater.CheckForUpdates() },
+		Reveal:       func(path string) error { mygo.Shell.ShowItemInFolder(path); return nil },
 		OpenExternal: func(target string) error {
 			return mygo.Shell.OpenExternal(target)
 		},
@@ -167,6 +174,7 @@ func appMenu() *mygo.Menu {
 	return mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "x-chat", Submenu: []*mygo.MenuItem{
 			{Role: mygo.RoleAbout},
+			updater.MenuItem(),
 			mygo.Separator(),
 			{Role: mygo.RoleServices},
 			mygo.Separator(),

@@ -92,6 +92,15 @@ export function catalog(): AgentPreset[] {
       homepage: "https://github.com/openai/codex",
     },
     {
+      id: "antigravity",
+      name: "Antigravity",
+      description: "Google Antigravity CLI，原生 ACP（agy acp）",
+      command: "agy",
+      args: ["acp"],
+      probe: "agy",
+      homepage: "https://antigravity.google/docs/cli/overview",
+    },
+    {
       id: "opencode",
       name: "OpenCode",
       description: "OpenCode CLI，原生 ACP（opencode acp）",

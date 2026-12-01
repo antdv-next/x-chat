@@ -155,6 +155,14 @@ func auDefaultAgents() []auAgentSpec {
 			NativeDirs:   []string{localBin},
 		},
 		{
+			ID:         "antigravity",
+			Name:       "Antigravity",
+			Bin:        "agy",
+			MiseTools:  []string{"antigravity-cli", "aqua:google-antigravity/antigravity-cli"},
+			BrewCask:   "antigravity-cli",
+			NativeDirs: []string{localBin},
+		},
+		{
 			ID:           "opencode",
 			Name:         "OpenCode",
 			Bin:          "opencode",

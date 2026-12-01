@@ -62,6 +62,7 @@ export default defineConfig({
       },
       brand: {
         claude: "#d97757",
+        antigravity: "#4285f4",
         codebuddy: "#00bc90",
         qoder: "#2adb5c",
         omp: "#38bdf8",

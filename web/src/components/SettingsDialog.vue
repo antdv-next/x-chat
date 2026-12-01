@@ -82,6 +82,7 @@ watch(tab, (next) => {
 const MANAGED_AGENT_SPECS = [
   { id: "claude-code", agent: "Claude Code" },
   { id: "codex", agent: "Codex" },
+  { id: "antigravity", agent: "Antigravity" },
   { id: "opencode", agent: "OpenCode" },
   { id: "pi", agent: "Pi" },
   { id: "oh-my-pi", agent: "Oh My Pi" },
@@ -337,6 +338,14 @@ function channelText(ch?: AgentUpdateResult["channel"]): string {
   if (!ch) return "";
   if (ch === "unknown") return "未知渠道";
   return ch;
+}
+
+async function checkUpdates() {
+  try {
+    await api.checkUpdates();
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
 }
 
 async function testNotify() {
@@ -1094,6 +1103,14 @@ const activeNav = computed(() => {
               </div>
             </div>
             <Input v-model:value="local.nodePath" size="small" placeholder="默认 PATH" class="font-mono w-[210px]" />
+          </section>
+
+          <section v-if="store.boot?.mode === 'desktop'" class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
+            <div class="flex-1 min-w-0">
+              <div class="text-[13px] fw-530">软件更新</div>
+              <div class="text-[11.5px] text-ink-3 mt-[1px]">每日自动检查一次，发现新版本会弹窗提示</div>
+            </div>
+            <Button size="small" @click="checkUpdates">检查更新</Button>
           </section>
 
             <div class="mt-2 pt-[10px] border-0 border-t border-solid border-line flex flex-col gap-1">

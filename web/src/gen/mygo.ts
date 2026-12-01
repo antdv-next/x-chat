@@ -507,6 +507,12 @@ export const Host = {
    * its pending Lead callbacks.
    */
   cancelSpaceSession: bind<[string, string], void>("Host.CancelSpaceSession", (id: string, sessionID: string) => [id, sessionID]),
+  /**
+   * CheckUpdates opens the app's update window; the check itself runs in the
+   * background and the window reports the result. Only desktop builds have
+   * one: `x-chat serve` updates by replacing the binary by hand.
+   */
+  checkUpdates: bind<[], void>("Host.CheckUpdates", () => []),
   /** Connect makes sure the conversation has a live agent session. */
   connect: bind<[string], LiveState>("Host.Connect", (id: string) => [id]),
   /**
