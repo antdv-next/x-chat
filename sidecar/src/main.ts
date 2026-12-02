@@ -15,7 +15,7 @@
  * stdout carries protocol frames only — logs go to stderr.
  */
 import { existsSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { version } from "../../package.json";
 import {
@@ -278,6 +278,49 @@ function isExistingDir(dir: string): boolean {
   }
 }
 
+/**
+ * pi-acp 0.0.x launches `pi.cmd` on Windows. npm's global install creates that
+ * shim, but native installs (mise, scoop, ...) only ship `pi.exe`, so the
+ * spawn target never exists: pi exits instantly and pi-acp's first write fails
+ * with "Cannot call write after a stream was destroyed" during session/new.
+ * Hand it the real binary instead; pi-acp only shells out for .cmd/.bat.
+ *
+ * Matched on the launch spec rather than the agent id, so a user override like
+ * `npx -y pi-acp@0.0.5` or a custom agent that runs the same bridge is fixed
+ * too. Within a directory the native exe wins; otherwise PATH order decides.
+ */
+function fixPiAcpCommand(agent: AgentLaunch, env: Record<string, string>): void {
+  if (process.platform !== "win32") return;
+  if (env.PI_ACP_PI_COMMAND) return;
+  const runner = basename(agent.command).toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, "");
+  if (runner !== "npx") return;
+  if (!/(^|[\s/\\])pi-acp(@[^\s]+)?(\s|$)/.test((agent.args ?? []).join(" "))) return;
+  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+  const dirs = (env[pathKey] ?? process.env[pathKey] ?? "")
+    .split(delimiter)
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
+    .filter(Boolean);
+  for (const dir of dirs) {
+    // A relative PATH entry would resolve against the sidecar's cwd, making
+    // the executed binary depend on where x-chat was launched from. Skip it.
+    if (!isAbsolute(dir)) continue;
+    for (const name of ["pi.exe", "pi.cmd", "pi.bat"]) {
+      const candidate = join(dir, name);
+      try {
+        if (!statSync(candidate).isFile()) continue;
+      } catch {
+        continue;
+      }
+      // Only the native exe needs the override. For .cmd/.bat, pi-acp's
+      // default already resolves the same PATH entry, and passing a path with
+      // spaces could break its shell launch.
+      if (name === "pi.exe") env.PI_ACP_PI_COMMAND = candidate;
+      return;
+    }
+  }
+  log("warn", "pi: no pi executable found on PATH (looked for pi.exe/pi.cmd/pi.bat); pi-acp will fall back to pi.cmd");
+}
+
 async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<{
   key: string;
   adapter: AcpAgentAdapter;
@@ -303,6 +346,7 @@ async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<
   }
   // Prevent pnpm/npm INIT_CWD from leaking x-chat's launch directory into child agents.
   (cleanEnv as Record<string, string | undefined>).INIT_CWD = undefined;
+  fixPiAcpCommand(agent, cleanEnv);
   // Avoid nested Claude Code rejection when x-chat is launched from inside Claude Code.
   if ("CLAUDECODE" in process.env) delete process.env.CLAUDECODE;
   const resolved = resolveLaunch(agent, cleanEnv);
