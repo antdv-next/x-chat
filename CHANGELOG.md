@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.4
+
+### English
+
+- Workspace & code viewing: files now open in a docked split-pane editor inside the right workspace panel by default (configurable between Docked and Floating/detached window in Settings → Preferences), with full-text workspace content search (`⇧⌘F`), a stable panel width across Files / Changes / Terminal tabs, and streamlined explorer & editor toolbars.
+- Turn diff snapshots: each turn with file edits renders a compact collapsible changed-files summary card with file-type icons and line stats, opening into a closable multi-tab unified diff pane in the workspace Changes tab.
+- Conversation titles & desktop polish: stored conversation titles are no longer hard-truncated with literal ellipses (legacy truncated auto-titles are automatically restored on startup), inline title editing expands cleanly across the top bar, Windows/Linux titlebars use crisp Lucide controls with maximized/restore state sync, and model-switch notices are refined.
+- Agent & platform fixes: preserve ACP config switches that took effect before an RPC error, enforce Pi / Oh My Pi full-access mode consistently across chats and spaces, launch native `pi.exe` on Windows instead of the missing `pi.cmd` shim, and allow refreshing/retrying individual agent updates independently.
+
+### 简体中文
+
+- 工作区与文件预览：默认在右侧工作区面板以分栏内嵌方式打开多标签代码编辑器（支持在「设置 → 偏好」切换为浮层/独立窗口），新增工作区全文搜索（`⇧⌘F`），修复切换「文件 / 变更 / 终端」标签时面板宽度跳变问题，并精简了文件树与编辑器工具栏。
+- 回合变更快照：包含文件修改的回合底部新增紧凑可折叠的变更文件摘要卡片（含文件类型图标与增删行数统计），点击可直接在工作区「变更」页签中以可关闭的多标签 Diff 视图查看改动快照。
+- 对话标题与界面细节：不再在落盘对话标题时硬截断并写入字面量 `…`（启动时自动修复历史被截断的自动标题），顶栏双击重命名时自动放宽输入框宽度；桌面端窗口控制按钮升级为 Lucide 图标并同步最大化/还原状态，同时优化了模型切换分割提示。
+- Agent 与跨平台修复：保留 RPC 报错前已实际生效的 ACP 配置切换；在对话与空间中统一遵循 Pi / Oh My Pi 的完全访问模式；修复 Windows 下 `pi-acp` 启动找不到 `pi.cmd` 的问题改为调用原生 `pi.exe`；支持单行独立刷新与重试失败的 Agent 更新。
+
 ## 0.0.3
 
 ### English
