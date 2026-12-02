@@ -186,3 +186,39 @@ export const directoryIcons: Record<string, () => VNode> = {
   gz: zipIcon,
   "7z": zipIcon,
 };
+
+const defaultFileIconName = `${collection.prefix}:${resolveName(["file"])}`;
+const folderClosedIconName = `${collection.prefix}:${resolveName(["folder", "folder-src"])}`;
+const folderOpenIconName = `${collection.prefix}:${resolveName(["folder-open", "folder"])}`;
+
+const extIconKeyCache = new Map<string, string>();
+function resolveFileIconKey(filename: string): string {
+  const base = (filename.split("/").pop() || filename).toLowerCase();
+  const cached = extIconKeyCache.get(base);
+  if (cached) return cached;
+
+  let key = defaultFileIconName;
+  if (base === "dockerfile" || base.startsWith("dockerfile.")) {
+    key = `${collection.prefix}:${resolveName(["docker"])}`;
+  } else if (base === ".gitignore" || base === ".gitattributes") {
+    key = `${collection.prefix}:${resolveName(["git"])}`;
+  } else if (base === ".env" || base.startsWith(".env.")) {
+    key = `${collection.prefix}:${resolveName(["env", "config"])}`;
+  } else {
+    const dot = base.lastIndexOf(".");
+    const ext = dot >= 0 ? base.slice(dot + 1) : base;
+    const render = directoryIcons[ext];
+    if (render) {
+      const vnode = render();
+      const iconProp = (vnode.props as { icon?: string } | null)?.icon;
+      if (iconProp) key = iconProp;
+    }
+  }
+  extIconKeyCache.set(base, key);
+  return key;
+}
+
+export function renderFileIcon(relPath: string, isDir = false, expanded = false, size = 15): VNode {
+  const key = isDir ? (expanded ? folderOpenIconName : folderClosedIconName) : resolveFileIconKey(relPath);
+  return h(Icon, { icon: key, width: size, height: size, class: "ws-file-icon" });
+}

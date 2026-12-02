@@ -822,74 +822,51 @@
   color: inherit;
 }
 
-/* WorkspacePanel Folder & ant-tree overrides */
-.xc-folder {
-  height: 100%;
-  width: 100%;
-  border: none !important;
-  border-radius: 0 !important;
-  background: transparent !important;
-}
-.xc-folder .antd-folder-container {
-  height: 100%;
-  background: transparent !important;
-}
-.xc-folder .ant-splitter-bar-dragger::before {
-  background: var(--border) !important;
-}
-.xc-folder .ant-splitter-bar-dragger:hover::before,
-.xc-folder .ant-splitter-bar-dragger-active::before {
-  background: var(--border-strong) !important;
-}
-.xc-folder .antd-folder-directory-tree {
-  height: 100%;
-  background: transparent !important;
-  font-size: 12.5px;
-}
-.xc-folder .ant-tree {
+/* WorkspacePanel DirectoryTree, Content Search & FloatingCodeWindow overrides */
+.xc-ws-tree .ant-tree {
   width: 100%;
   background: transparent !important;
   color: var(--text-2);
-  font-size: 12px;
+  font-size: 12.5px;
 }
-.xc-folder .ant-tree-list {
+.xc-ws-tree .ant-tree-list {
   width: 100%;
   padding: 6px !important;
 }
-.xc-folder .ant-tree-list-holder,
-.xc-folder .ant-tree-list-holder-inner {
+.xc-ws-tree .ant-tree-list-holder,
+.xc-ws-tree .ant-tree-list-holder-inner {
   width: 100%;
 }
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode {
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode {
   width: 100%;
   padding: 0 !important;
   margin-bottom: 1px;
   align-items: center;
-  border-radius: 5px !important;
+  border-radius: 6px !important;
   background: transparent !important;
 }
-.xc-folder .ant-tree-indent {
+.xc-ws-tree .ant-tree-indent {
   align-self: stretch;
   display: inline-flex;
 }
-.xc-folder .ant-tree-indent-unit {
-  width: 16px !important;
+.xc-ws-tree .ant-tree-indent-unit {
+  width: 15px !important;
   position: relative;
 }
-.xc-folder .ant-tree-indent-unit::before {
+.xc-ws-tree .ant-tree-indent-unit::before {
   content: "";
   position: absolute;
   top: 0;
   bottom: 0;
-  left: 7.5px;
+  left: 7px;
   border-left: 1px solid var(--border);
-  opacity: 0.75;
+  opacity: 0.72;
 }
-.xc-folder .ant-tree-switcher {
+.xc-ws-tree .ant-tree-switcher {
   width: 16px !important;
   min-width: 16px;
-  height: 24px;
-  line-height: 24px;
+  height: 25px;
+  line-height: 25px;
   margin-inline-end: 2px;
   display: inline-flex;
   align-items: center;
@@ -898,104 +875,93 @@
   font-size: 9px;
   flex: none;
 }
-.xc-folder .ant-tree-switcher-noop {
+.xc-ws-tree .ant-tree-switcher-noop {
   width: 16px !important;
   min-width: 16px;
 }
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode .ant-tree-node-content-wrapper {
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode .ant-tree-node-content-wrapper {
   flex: 1;
   min-width: 0;
   display: flex !important;
   align-items: center;
   gap: 6px;
-  min-height: 24px;
-  height: 24px;
-  line-height: 24px;
+  min-height: 25px;
+  height: 25px;
+  line-height: 25px;
   padding: 0 6px 0 2px !important;
   color: var(--text-2);
   background: transparent !important;
   overflow: hidden;
-  border-radius: 5px !important;
+  border-radius: 6px !important;
 }
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode .ant-tree-node-content-wrapper::before {
-  border-radius: 5px !important;
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode .ant-tree-node-content-wrapper::before {
+  border-radius: 6px !important;
   background: transparent !important;
   transition: background-color 0.12s var(--ease), box-shadow 0.12s var(--ease) !important;
 }
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode:hover .ant-tree-node-content-wrapper {
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode:hover .ant-tree-node-content-wrapper {
   color: var(--text);
   background: transparent !important;
 }
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode:hover .ant-tree-node-content-wrapper::before {
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode:hover .ant-tree-node-content-wrapper::before {
   background: var(--hover) !important;
 }
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode-selected,
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode-selected:hover {
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode-selected,
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode-selected:hover {
   background: transparent !important;
 }
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode-selected .ant-tree-node-content-wrapper::before,
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode-selected:hover .ant-tree-node-content-wrapper::before {
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode-selected .ant-tree-node-content-wrapper::before,
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode-selected:hover .ant-tree-node-content-wrapper::before {
   background: color-mix(in srgb, var(--ink) 10%, transparent) !important;
   box-shadow: inset 0 0 0 1px var(--border);
 }
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode-selected,
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode-selected .ant-tree-node-content-wrapper,
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode-selected .ant-tree-node-content-wrapper:hover,
-.xc-folder .ant-tree.ant-tree-directory .ant-tree-treenode-selected .ant-tree-switcher {
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode-selected,
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode-selected .ant-tree-node-content-wrapper,
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode-selected .ant-tree-node-content-wrapper:hover,
+.xc-ws-tree .ant-tree.ant-tree-directory .ant-tree-treenode-selected .ant-tree-switcher {
   color: var(--text) !important;
 }
-.xc-folder .ant-tree-node-selected {
+.xc-ws-tree .ant-tree-node-selected {
   font-weight: 500;
   background: transparent !important;
 }
-.xc-folder .ant-tree-iconEle {
+.xc-ws-tree .ant-tree-iconEle {
   flex: none;
   width: 15px !important;
-  height: 24px;
-  line-height: 24px;
+  height: 25px;
+  line-height: 25px;
   display: inline-flex !important;
   align-items: center;
   justify-content: center;
   color: var(--text-3);
   font-size: 13px;
 }
-.xc-folder .ws-file-icon {
+.ws-file-icon {
   display: block;
   flex: none;
 }
-.xc-folder .ws-file-icon-muted {
-  filter: saturate(0.42) brightness(0.96);
-  opacity: 0.88;
-}
-.xc-folder .ws-minimal-ic {
-  color: var(--text-3);
-  font-size: 13px;
-}
-.xc-folder .ant-tree-treenode-selected .ws-minimal-ic {
-  color: var(--text);
-}
-.xc-folder .ant-tree-title {
+.xc-ws-tree .ant-tree-title {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.xc-folder .ws-tree-label {
+.xc-ws-tree .ws-tree-label {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
   min-width: 0;
 }
-.xc-folder .ws-tree-name {
+.xc-ws-tree .ws-tree-name {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.xc-folder .ws-tree-git-tag {
+.xc-ws-tree .ws-tree-git-tag {
   flex: none;
   font-family: var(--mono);
   font-size: 10px;
@@ -1003,96 +969,33 @@
   line-height: 1;
   opacity: 0.88;
 }
-.xc-folder .ws-tree-label.is-git-m {
+.xc-ws-tree .ws-tree-label.is-git-m {
   color: #d97706;
 }
-:root[data-theme="dark"] .xc-folder .ws-tree-label.is-git-m {
+:root[data-theme="dark"] .xc-ws-tree .ws-tree-label.is-git-m {
   color: #f59e0b;
 }
-.xc-folder .ws-tree-label.is-git-a {
+.xc-ws-tree .ws-tree-label.is-git-a {
   color: #16a34a;
 }
-:root[data-theme="dark"] .xc-folder .ws-tree-label.is-git-a {
+:root[data-theme="dark"] .xc-ws-tree .ws-tree-label.is-git-a {
   color: #4ade80;
 }
-.xc-folder .ws-tree-label.is-git-r {
+.xc-ws-tree .ws-tree-label.is-git-r {
   color: #0284c7;
 }
-:root[data-theme="dark"] .xc-folder .ws-tree-label.is-git-r {
+:root[data-theme="dark"] .xc-ws-tree .ws-tree-label.is-git-r {
   color: #38bdf8;
 }
-.xc-folder .ws-tree-label.is-git-u {
+.xc-ws-tree .ws-tree-label.is-git-u {
   color: #dc2626;
 }
-:root[data-theme="dark"] .xc-folder .ws-tree-label.is-git-u {
+:root[data-theme="dark"] .xc-ws-tree .ws-tree-label.is-git-u {
   color: #f87171;
 }
-.xc-folder .antd-folder-directory-tree-item-title {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  padding-inline-end: 8px !important;
-}
-.xc-folder .antd-folder-preview {
-  height: 100%;
-  background: transparent !important;
-}
-.xc-folder .antd-folder-preview-title-wrapper {
-  border-bottom: 1px solid var(--border) !important;
-  background: var(--surface-2) !important;
-  padding: 7px 12px !important;
-}
-.xc-folder .antd-folder-preview-filename {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--text-2);
-}
-.xc-folder .antd-folder-preview-content {
-  font-size: 12px;
-  background: transparent !important;
-  padding: 0 !important;
-  display: flex;
-  flex-direction: column;
-  min-height: 0;
-}
-.xc-folder .antd-folder-preview-empty-container {
-  margin-block-start: 0 !important;
-  flex: 1;
-  display: grid;
-  place-content: center;
-}
-.xc-folder .ws-pv-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  min-height: 24px;
-}
-.xc-folder .ws-pv-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
-}
-.xc-folder .ws-pv-name .antd-folder-preview-filename {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.xc-folder .ws-pv-dirty {
-  flex: none;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--warn);
-}
-.xc-folder .ws-pv-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex: none;
-}
-.xc-folder .ws-pv-btn {
+
+/* Shared Workspace Preview & Toolbar Controls */
+.ws-pv-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -1107,24 +1010,24 @@
   cursor: pointer;
   transition: background 0.12s, color 0.12s, border-color 0.12s;
 }
-.xc-folder .ws-pv-btn:hover:not(:disabled) {
+.ws-pv-btn:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
   border-color: var(--border-strong);
 }
-.xc-folder .ws-pv-btn.primary {
+.ws-pv-btn.primary {
   background: var(--ink);
   color: var(--ink-inv);
   border-color: transparent;
 }
-.xc-folder .ws-pv-btn.primary:hover:not(:disabled) {
+.ws-pv-btn.primary:hover:not(:disabled) {
   opacity: 0.9;
 }
-.xc-folder .ws-pv-btn:disabled {
+.ws-pv-btn:disabled {
   opacity: 0.42;
   cursor: not-allowed;
 }
-.xc-folder .ws-pv-icon-btn {
+.ws-pv-icon-btn {
   display: inline-grid;
   place-items: center;
   width: 24px;
@@ -1137,15 +1040,15 @@
   cursor: pointer;
   transition: background 0.12s, color 0.12s;
 }
-.xc-folder .ws-pv-icon-btn:hover:not(:disabled) {
+.ws-pv-icon-btn:hover:not(:disabled) {
   background: var(--hover);
   color: var(--text);
 }
-.xc-folder .ws-pv-icon-btn:disabled {
+.ws-pv-icon-btn:disabled {
   opacity: 0.42;
   cursor: not-allowed;
 }
-.xc-folder .ws-pv-state {
+.ws-pv-state {
   flex: 1;
   display: flex;
   flex-direction: column;
@@ -1157,13 +1060,13 @@
   color: var(--text-3);
   text-align: center;
 }
-.xc-folder .ws-pv-state.err {
+.ws-pv-state.err {
   color: var(--err);
 }
-.xc-folder .ws-pv-state-text {
+.ws-pv-state-text {
   color: var(--text-3);
 }
-.xc-folder .ws-pv-seg {
+.ws-pv-seg {
   display: inline-flex;
   align-items: center;
   padding: 2px;
@@ -1172,7 +1075,7 @@
   background: var(--hover);
   gap: 1px;
 }
-.xc-folder .ws-pv-seg-btn {
+.ws-pv-seg-btn {
   border: none;
   border-radius: 5px;
   background: transparent;
@@ -1184,14 +1087,155 @@
   cursor: pointer;
   transition: background 0.12s, color 0.12s, box-shadow 0.12s;
 }
-.xc-folder .ws-pv-seg-btn:hover {
+.ws-pv-seg-btn:hover {
   color: var(--text);
 }
-.xc-folder .ws-pv-seg-btn.active {
+.ws-pv-seg-btn.active {
   background: var(--surface-strong);
   color: var(--text);
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
+
+/* Workspace Content Search Controls & Highlights */
+.ws-search-opt {
+  display: inline-grid;
+  place-items: center;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 4px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 560;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.12s var(--ease), color 0.12s var(--ease), border-color 0.12s var(--ease);
+}
+.ws-search-opt:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.ws-search-opt.active {
+  background: color-mix(in srgb, var(--ink) 12%, transparent);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+.ws-search-row.is-active {
+  background: color-mix(in srgb, var(--ink) 10%, transparent) !important;
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.ws-search-row.is-active span {
+  color: var(--text);
+}
+.ws-search-hit {
+  background: color-mix(in srgb, var(--warn) 26%, transparent);
+  color: var(--text);
+  border-radius: 3px;
+  padding: 0 1.5px;
+  font-weight: 580;
+}
+
+/* Floating Multi-Tab Code Window */
+.xc-float-win {
+  background: color-mix(in srgb, var(--modal-bg) 95%, transparent);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: var(--shadow-pop), var(--glass-rim);
+  animation: xc-float-in 0.18s var(--ease) both;
+}
+:root[data-bg="solid"] .xc-float-win {
+  background: var(--modal-bg);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+@keyframes xc-float-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.xc-float-tabs {
+  scrollbar-width: none;
+}
+.xc-float-tabs::-webkit-scrollbar {
+  height: 3px;
+}
+.xc-float-tabs::-webkit-scrollbar-thumb {
+  background: transparent;
+}
+.xc-float-tabs:hover::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+}
+
+/* 8-direction resize handles for FloatingCodeWindow */
+.xc-rz {
+  position: absolute;
+  z-index: 30;
+}
+.xc-rz-n {
+  top: -3px;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+.xc-rz-s {
+  bottom: -3px;
+  left: 10px;
+  right: 10px;
+  height: 6px;
+  cursor: ns-resize;
+}
+.xc-rz-e {
+  top: 10px;
+  bottom: 10px;
+  right: -3px;
+  width: 6px;
+  cursor: ew-resize;
+}
+.xc-rz-w {
+  top: 10px;
+  bottom: 10px;
+  left: -3px;
+  width: 6px;
+  cursor: ew-resize;
+}
+.xc-rz-ne {
+  top: -4px;
+  right: -4px;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+.xc-rz-nw {
+  top: -4px;
+  left: -4px;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+.xc-rz-se {
+  bottom: -4px;
+  right: -4px;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+}
+.xc-rz-sw {
+  bottom: -4px;
+  left: -4px;
+  width: 12px;
+  height: 12px;
+  cursor: nesw-resize;
+}
+
 .ws-pv-checker {
   background-color: #f3f4f6;
   background-image:

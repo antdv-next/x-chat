@@ -13,6 +13,8 @@ import type {
   ConfigOption,
   Conversation,
   DirListing,
+  EditorOpenRequest,
+  EditorSyncEvent,
   GitInfo,
   LiveState,
   Meta,
@@ -27,6 +29,8 @@ import type {
   TermInfo,
   WorkspaceFileInfo,
   WorkspaceNode,
+  WorkspaceSearchOptions,
+  WorkspaceSearchResult,
   WorktreeInfo,
   WorktreeStatus,
 } from "./types";
@@ -127,6 +131,15 @@ export const api = {
   workspaceRename: (cwd: string, oldRelPath: string, newRelPath: string) =>
     call<void>("WorkspaceRename", cwd, oldRelPath, newRelPath),
   workspaceDelete: (cwd: string, relPath: string) => call<void>("WorkspaceDelete", cwd, relPath),
+  workspaceSearch: (cwd: string, query: string, opts: WorkspaceSearchOptions = {}) =>
+    call<WorkspaceSearchResult>("WorkspaceSearch", cwd, query, opts),
+  editorOpen: (req: EditorOpenRequest) => call<void>("EditorOpen", req),
+  editorTakePending: () => call<EditorOpenRequest[]>("EditorTakePending"),
+  editorSync: (ev: EditorSyncEvent) => call<void>("EditorSync", ev),
+  editorShow: () => call<void>("EditorShow"),
+  editorClose: () => call<void>("EditorClose"),
+  editorSetAlwaysOnTop: (v: boolean) => call<void>("EditorSetAlwaysOnTop", v),
+  editorSetDirty: (v: boolean) => call<void>("EditorSetDirty", v),
   termCreate: (cwd: string, cols: number, rows: number) => call<TermInfo>("TermCreate", cwd, cols, rows),
   termWrite: (id: string, data: string) => call<void>("TermWrite", id, data),
   termResize: (id: string, cols: number, rows: number) => call<void>("TermResize", id, cols, rows),

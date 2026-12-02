@@ -133,34 +133,115 @@ const showTaskDuration = computed(() => {
 type RenderBlock =
   | { kind: "process"; id: string; segments: Segment[]; isLast: boolean }
   | { kind: "text"; id: string; text: string; isLast: boolean }
-  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string };
+  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; agentId?: string; agentName?: string };
 
-const renderBlocks = computed<RenderBlock[]>(() => {
-  const segs = props.turn.segments;
-  const blocks: RenderBlock[] = [];
-  let buf: Segment[] = [];
+interface SwitchNoticeEntry {
+  label: string;
+  providerId: string;
+  providerName?: string;
+}
 
-  const flushBuf = (isLast: boolean) => {
-    if (!buf.length) return;
-    blocks.push({ kind: "process", id: `proc-${buf[0].id}`, segments: buf, isLast });
-    buf = [];
-  };
+interface ParsedSwitchNotice {
+  prefix: string;
+  from?: SwitchNoticeEntry;
+  to: SwitchNoticeEntry;
+  suffix?: string;
+}
 
-  for (let i = 0; i < segs.length; i++) {
-    const seg = segs[i];
-    if (seg.kind === "thought" || seg.kind === "tools" || seg.kind === "plan") {
-      buf.push(seg);
-    } else if (seg.kind === "text") {
-      flushBuf(false);
-      blocks.push({ kind: "text", id: seg.id, text: seg.text, isLast: i === segs.length - 1 });
-    } else if (seg.kind === "notice") {
-      flushBuf(false);
-      blocks.push({ kind: "notice", id: seg.id, level: seg.level, text: seg.text });
+function isSwitchNotice(text: string): boolean {
+  return text.startsWith("模型已切换") || text.startsWith("已切换供应商");
+}
+
+function parseSwitchNotice(seg: { text: string; agentId?: string; agentName?: string }): ParsedSwitchNotice | null {
+  const text = seg.text;
+  const fallbackId = seg.agentId || props.agentId || "";
+  const fallbackName = seg.agentName || props.agentName;
+
+  if (text.startsWith("模型已切换：")) {
+    const body = text.slice("模型已切换：".length).trim();
+    const arrow = body.indexOf(" → ");
+    if (arrow !== -1) {
+      return {
+        prefix: "模型已切换：",
+        from: { label: body.slice(0, arrow).trim(), providerId: fallbackId, providerName: fallbackName },
+        to: { label: body.slice(arrow + " → ".length).trim(), providerId: fallbackId, providerName: fallbackName },
+      };
+    }
+    if (body) {
+      return {
+        prefix: "模型已切换：",
+        to: { label: body, providerId: fallbackId, providerName: fallbackName },
+      };
     }
   }
-  flushBuf(true);
-  return blocks;
-});
+
+  if (text.startsWith("模型已切换为 ")) {
+    const toLabel = text.slice("模型已切换为 ".length).trim();
+    if (toLabel) {
+      return {
+        prefix: "模型已切换为",
+        to: { label: toLabel, providerId: fallbackId, providerName: fallbackName },
+      };
+    }
+  }
+
+  if (text.startsWith("已切换供应商：")) {
+    const body = text.slice("已切换供应商：".length).trim();
+    const noteIdx = body.indexOf("（");
+    const core = noteIdx !== -1 ? body.slice(0, noteIdx).trim() : body;
+    const suffix = noteIdx !== -1 ? body.slice(noteIdx) : undefined;
+    const arrow = core.indexOf(" → ");
+    if (arrow !== -1) {
+      const fromName = core.slice(0, arrow).trim();
+      const toName = core.slice(arrow + " → ".length).trim();
+      return {
+        prefix: "已切换供应商：",
+        from: { label: fromName, providerId: fromName, providerName: fromName },
+        to: { label: toName, providerId: toName, providerName: toName },
+        suffix,
+      };
+    }
+  }
+
+  return null;
+}
+
+function renderSwitchItem(entry: SwitchNoticeEntry) {
+  return h("span", { class: "inline-flex items-center gap-[5px] text-ink-2" }, [
+    h(ProviderIcon, { id: entry.providerId, name: entry.providerName, size: 13 }),
+    h("span", { class: "tracking-[0.01em]" }, entry.label),
+  ]);
+}
+
+function renderNoticeDividerBody(seg: { text: string; level: "info" | "warn" | "error"; agentId?: string; agentName?: string }) {
+  const parsed = parseSwitchNotice(seg);
+  if (!parsed) {
+    return h(
+      "div",
+      {
+        class: [
+          "inline-flex items-center gap-1.5 text-[11.5px] leading-[16px]",
+          seg.level === "error" ? "text-err" : seg.level === "warn" ? "text-warn" : "text-ink-3",
+        ],
+      },
+      [h("span", { class: "tracking-[0.01em]" }, seg.text)],
+    );
+  }
+  const children = [h("span", { class: "tracking-[0.01em] text-ink-3" }, parsed.prefix)];
+  if (parsed.from) {
+    children.push(renderSwitchItem(parsed.from));
+    children.push(h("span", { class: "text-ink-3 opacity-60 px-[1px]" }, "→"));
+  }
+  children.push(renderSwitchItem(parsed.to));
+  if (parsed.suffix) {
+    children.push(h("span", { class: "tracking-[0.01em] text-ink-3" }, parsed.suffix));
+  }
+  return h(
+    "div",
+    { class: "inline-flex items-center justify-center flex-wrap gap-x-1.5 gap-y-1 text-[11.5px] leading-[16px] text-ink-3" },
+    children,
+  );
+}
 
 const isStandaloneNotice = computed(
   () =>
@@ -175,10 +256,60 @@ const standaloneNotices = computed(() =>
     : [],
 );
 
+// Model / provider switch notices emitted right after sending a message (before any
+// agent output arrives) render as full-width dividers above the agent bubble, matching
+// standalone switch dividers visually both live and after reload.
+const leadingSwitchCount = computed(() => {
+  if (isStandaloneNotice.value) return 0;
+  let n = 0;
+  for (const seg of props.turn.segments) {
+    if (seg.kind === "notice" && isSwitchNotice(seg.text)) n++;
+    else break;
+  }
+  return n;
+});
+const leadingSwitchNotices = computed(() =>
+  props.turn.segments
+    .slice(0, leadingSwitchCount.value)
+    .filter((s): s is Extract<Segment, { kind: "notice" }> => s.kind === "notice"),
+);
+
+const renderBlocks = computed<RenderBlock[]>(() => {
+  const segs = props.turn.segments;
+  const blocks: RenderBlock[] = [];
+  let buf: Segment[] = [];
+
+  const flushBuf = (isLast: boolean) => {
+    if (!buf.length) return;
+    blocks.push({ kind: "process", id: `proc-${buf[0].id}`, segments: buf, isLast });
+    buf = [];
+  };
+
+  for (let i = leadingSwitchCount.value; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.kind === "thought" || seg.kind === "tools" || seg.kind === "plan") {
+      buf.push(seg);
+    } else if (seg.kind === "text") {
+      flushBuf(false);
+      blocks.push({ kind: "text", id: seg.id, text: seg.text, isLast: i === segs.length - 1 });
+    } else if (seg.kind === "notice") {
+      flushBuf(false);
+      blocks.push({ kind: "notice", id: seg.id, level: seg.level, text: seg.text, agentId: seg.agentId, agentName: seg.agentName });
+    }
+  }
+  flushBuf(true);
+  return blocks;
+});
+
 const hasAnswer = computed(() => text.value.length > 0);
-const hasAgentContent = computed(() => props.turn.segments.length > 0 || streaming.value || failed.value);
+const hasAgentOutput = computed(() =>
+  props.turn.segments.slice(leadingSwitchCount.value).some((s) => s.kind !== "notice" || !isSwitchNotice(s.text)),
+);
+const hasAgentContent = computed(
+  () => props.turn.segments.length > leadingSwitchCount.value || streaming.value || failed.value,
+);
 const waitingPhrase = useThinkingPhrase(
-  computed(() => streaming.value && !hasAnswer.value && props.turn.segments.length === 0),
+  computed(() => streaming.value && !hasAnswer.value && !hasAgentOutput.value),
 );
 
 const actionItems = computed<ActionItemType[]>(() => {
@@ -285,34 +416,27 @@ const actionItems = computed<ActionItemType[]>(() => {
         :key="seg.id"
         class="flex items-center gap-3.5 select-none animate-xc-bubble-in"
       >
-        <div class="flex-1 h-[1px] bg-gradient-to-r from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
-        <div
-          class="inline-flex items-center gap-1.5 text-[11.5px] leading-none"
-          :class="seg.level === 'error' ? 'text-err' : seg.level === 'warn' ? 'text-warn' : 'text-ink-3'"
-        >
-          <svg
-            v-if="seg.text.startsWith('模型已切换') || seg.text.startsWith('已切换供应商')"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.9"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            class="w-[12px] h-[12px] opacity-80 flex-none"
-          >
-            <path d="m16 3 4 4-4 4" />
-            <path d="M20 7H4" />
-            <path d="m8 21-4-4 4-4" />
-            <path d="M4 17h16" />
-          </svg>
-          <span class="tracking-[0.01em]">{{ seg.text }}</span>
-        </div>
-        <div class="flex-1 h-[1px] bg-gradient-to-l from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
+        <div class="flex-1 min-w-[16px] h-[1px] bg-gradient-to-r from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
+        <component :is="renderNoticeDividerBody(seg)" />
+        <div class="flex-1 min-w-[16px] h-[1px] bg-gradient-to-l from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
+      </div>
+    </div>
+
+    <!-- Leading model/provider switch notices emitted before agent output starts -->
+    <div v-if="leadingSwitchNotices.length > 0" class="flex flex-col gap-1.5 my-2.5">
+      <div
+        v-for="seg in leadingSwitchNotices"
+        :key="seg.id"
+        class="flex items-center gap-3.5 select-none animate-xc-bubble-in"
+      >
+        <div class="flex-1 min-w-[16px] h-[1px] bg-gradient-to-r from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
+        <component :is="renderNoticeDividerBody(seg)" />
+        <div class="flex-1 min-w-[16px] h-[1px] bg-gradient-to-l from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
       </div>
     </div>
 
     <!-- Agent Bubble with provider logo avatar, XMarkdown rendering, and @antdv-next/x Actions -->
-    <div v-else-if="hasAgentContent" class="min-w-0 animate-xc-bubble-in">
+    <div v-if="!isStandaloneNotice && hasAgentContent" class="min-w-0 animate-xc-bubble-in">
       <Bubble
         placement="start"
         variant="borderless"
@@ -364,6 +488,14 @@ const actionItems = computed<ActionItemType[]>(() => {
                 :live="streaming && block.isLast"
               />
               <div
+                v-else-if="block.kind === 'notice' && isSwitchNotice(block.text)"
+                class="flex items-center gap-3 my-2.5 select-none animate-xc-bubble-in"
+              >
+                <div class="flex-1 min-w-[16px] h-[1px] bg-gradient-to-r from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
+                <component :is="renderNoticeDividerBody(block)" />
+                <div class="flex-1 min-w-[16px] h-[1px] bg-gradient-to-l from-transparent via-[var(--border)] to-[var(--border)] opacity-75" />
+              </div>
+              <div
                 v-else-if="block.kind === 'notice'"
                 class="notice flex items-center gap-[7px] text-[12.5px] mt-[6px] mb-[10px]"
                 :class="
@@ -381,7 +513,7 @@ const actionItems = computed<ActionItemType[]>(() => {
               </div>
             </template>
 
-            <div v-if="streaming && !hasAnswer && turn.segments.length === 0" class="flex items-center text-[13px] text-ink-3 pt-[2px] pb-[6px]">
+            <div v-if="streaming && !hasAnswer && !hasAgentOutput" class="flex items-center text-[13px] text-ink-3 pt-[2px] pb-[6px]">
               <span class="shimmer-text">{{ waitingPhrase }}</span>
             </div>
 

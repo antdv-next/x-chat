@@ -199,6 +199,29 @@ export interface DirListing {
   isRepo: boolean;
 }
 
+/** EditorOpenRequest asks the detached desktop editor window to open or focus a file tab. */
+export interface EditorOpenRequest {
+  seq?: number;
+  cwd: string;
+  path: string;
+  pin?: boolean;
+  line?: number;
+  column?: number;
+  length?: number;
+  reloadIfClean?: boolean;
+}
+
+/** EditorSyncEvent coordinates state between the main window and detached editor window. */
+export interface EditorSyncEvent {
+  /** rename | delete | cwd | reload | saved | reveal | state | closed */
+  action: string;
+  cwd?: string;
+  path?: string;
+  newPath?: string;
+  count?: number;
+  active?: string;
+}
+
 /** GitInfo describes the git repository and local branches for a directory. */
 export interface GitInfo {
   isRepo: boolean;
@@ -272,7 +295,7 @@ export interface Modes {
 
 /** Push is what the host tells the pages, as the "push" event. */
 export interface Push {
-  /** events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_session_removed | space_removed */
+  /** events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_session_removed | space_removed | editor_open | editor_sync */
   kind: string;
   conversationId?: string;
   spaceId?: string;
@@ -286,6 +309,8 @@ export interface Push {
   agentUpdate?: AgentUpdateProgress;
   termOut?: TermOut;
   termExit?: TermExit;
+  editorOpen?: EditorOpenRequest;
+  editorSync?: EditorSyncEvent;
 }
 
 /** Settings are the user's preferences, stored in settings.json. */
@@ -466,6 +491,43 @@ export interface WorkspaceNode {
   children?: WorkspaceNode[];
 }
 
+/** WorkspaceSearchFile groups content search matches for one workspace-relative file. */
+export interface WorkspaceSearchFile {
+  path: string;
+  matches: WorkspaceSearchMatch[];
+}
+
+/**
+ * WorkspaceSearchMatch describes a single matching line inside a workspace file.
+ * Column is 1-based UTF-16 offset on the original line; Start/End are 0-based
+ * UTF-16 offsets inside Text (trimmed snippet) for exact JS highlight slicing.
+ */
+export interface WorkspaceSearchMatch {
+  line: number;
+  column: number;
+  length: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
+/** WorkspaceSearchOptions controls content search across a workspace directory. */
+export interface WorkspaceSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+  include?: string;
+  exclude?: string;
+}
+
+/** WorkspaceSearchResult is returned by Host.WorkspaceSearch. */
+export interface WorkspaceSearchResult {
+  files: WorkspaceSearchFile[];
+  totalMatches: number;
+  totalFiles: number;
+  truncated?: boolean;
+}
+
 export interface WorktreeFileChange {
   path: string;
   status: string;
@@ -553,6 +615,26 @@ export const Host = {
    * closes its member connections.
    */
   deleteSpaceSession: bind<[string, string], void>("Host.DeleteSpaceSession", (id: string, sessionID: string) => [id, sessionID]),
+  /** EditorClose closes the detached editor window if open. */
+  editorClose: bind<[], void>("Host.EditorClose", () => []),
+  /** EditorOpen opens or focuses a file in the detached desktop editor window. */
+  editorOpen: bind<[EditorOpenRequest], void>("Host.EditorOpen", (req: EditorOpenRequest) => [req]),
+  /** EditorSetAlwaysOnTop toggles the detached editor window's always-on-top flag. */
+  editorSetAlwaysOnTop: bind<[boolean], void>("Host.EditorSetAlwaysOnTop", (v: boolean) => [v]),
+  /** EditorSetDirty updates the detached editor window's native unsaved indicator. */
+  editorSetDirty: bind<[boolean], void>("Host.EditorSetDirty", (v: boolean) => [v]),
+  /** EditorShow brings the detached editor window to the front. */
+  editorShow: bind<[], void>("Host.EditorShow", () => []),
+  /**
+   * EditorSync forwards state synchronization events between the main window and
+   * the detached editor window.
+   */
+  editorSync: bind<[EditorSyncEvent], void>("Host.EditorSync", (ev: EditorSyncEvent) => [ev]),
+  /**
+   * EditorTakePending marks the detached editor window ready and returns any
+   * open requests queued while it was launching.
+   */
+  editorTakePending: bind<[], EditorOpenRequest[]>("Host.EditorTakePending", () => []),
   /** GetBotFiles returns a bot's on-disk SOUL.md and MEMORY.md, creating defaults if missing. */
   getBotFiles: bind<[string], BotFiles>("Host.GetBotFiles", (botID: string) => [botID]),
   /** GetSpaceFiles returns a space's on-disk SOUL.md, MEMORY.md, and ROSTER.md. */
@@ -685,6 +767,8 @@ export const Host = {
   /** WorkspaceReadFile returns the UTF-8 text content of a file inside cwd. */
   workspaceReadFile: bind<[string, string], string>("Host.WorkspaceReadFile", (cwd: string, relPath: string) => [cwd, relPath]),
   workspaceRename: bind<[string, string, string], void>("Host.WorkspaceRename", (cwd: string, oldRelPath: string, newRelPath: string) => [cwd, oldRelPath, newRelPath]),
+  /** WorkspaceSearch searches text content across files strictly inside cwd. */
+  workspaceSearch: bind<[string, string, WorkspaceSearchOptions], WorkspaceSearchResult>("Host.WorkspaceSearch", (cwd: string, query: string, opts: WorkspaceSearchOptions) => [cwd, query, opts]),
   /** WorkspaceTree returns the file tree of cwd for the workspace panel. */
   workspaceTree: bind<[string], WorkspaceNode[]>("Host.WorkspaceTree", (cwd: string) => [cwd]),
   /** WorkspaceWriteFile saves UTF-8 text content to a file inside cwd. */

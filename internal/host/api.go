@@ -314,7 +314,16 @@ func (a *API) SetConfig(ctx context.Context, id, configID string, value any) err
 			if prevLabel != "" && prevLabel != nextLabel {
 				noticeText = fmt.Sprintf("模型已切换：%s → %s", prevLabel, nextLabel)
 			}
-			a.h.emit(id, Event{"type": "notice", "level": "info", "text": noticeText, "t": now()})
+			ev := Event{"type": "notice", "level": "info", "text": noticeText, "t": now()}
+			if m, ok := a.h.store.meta(id); ok {
+				if m.AgentID != "" {
+					ev["agentId"] = m.AgentID
+				}
+				if m.AgentName != "" {
+					ev["agentName"] = m.AgentName
+				}
+			}
+			a.h.emit(id, ev)
 		}
 	}
 	return nil
@@ -795,6 +804,90 @@ func (a *API) WorkspaceRename(cwd, oldRelPath, newRelPath string) error {
 
 func (a *API) WorkspaceDelete(cwd, relPath string) error {
 	return deleteWorkspaceEntry(cwd, relPath)
+}
+
+// WorkspaceSearch searches text content across files strictly inside cwd.
+func (a *API) WorkspaceSearch(ctx context.Context, cwd, query string, opts WorkspaceSearchOptions) (WorkspaceSearchResult, error) {
+	return searchWorkspaceContent(ctx, cwd, query, opts)
+}
+
+// EditorOpen opens or focuses a file in the detached desktop editor window.
+func (a *API) EditorOpen(req EditorOpenRequest) error {
+	h := a.h
+	h.editorMu.Lock()
+	h.editorSeq++
+	req.Seq = h.editorSeq
+	if !h.editorReady {
+		h.editorPending = append(h.editorPending, req)
+		if len(h.editorPending) > 50 {
+			h.editorPending = h.editorPending[len(h.editorPending)-50:]
+		}
+	}
+	h.editorMu.Unlock()
+
+	h.opts.Push(Push{Kind: "editor_open", EditorOpen: &req})
+	if h.opts.OpenEditorWindow != nil {
+		return h.opts.OpenEditorWindow()
+	}
+	return nil
+}
+
+// EditorTakePending marks the detached editor window ready and returns any
+// open requests queued while it was launching.
+func (a *API) EditorTakePending() []EditorOpenRequest {
+	h := a.h
+	h.editorMu.Lock()
+	h.editorReady = true
+	out := h.editorPending
+	h.editorPending = nil
+	h.editorMu.Unlock()
+	if out == nil {
+		return []EditorOpenRequest{}
+	}
+	return out
+}
+
+// EditorSync forwards state synchronization events between the main window and
+// the detached editor window.
+func (a *API) EditorSync(ev EditorSyncEvent) error {
+	h := a.h
+	h.opts.Push(Push{Kind: "editor_sync", EditorSync: &ev})
+	if ev.Action == "reveal" && h.opts.FocusMainWindow != nil {
+		return h.opts.FocusMainWindow()
+	}
+	return nil
+}
+
+// EditorShow brings the detached editor window to the front.
+func (a *API) EditorShow() error {
+	if a.h.opts.OpenEditorWindow != nil {
+		return a.h.opts.OpenEditorWindow()
+	}
+	return nil
+}
+
+// EditorClose closes the detached editor window if open.
+func (a *API) EditorClose() error {
+	if a.h.opts.CloseEditorWindow != nil {
+		return a.h.opts.CloseEditorWindow()
+	}
+	return nil
+}
+
+// EditorSetAlwaysOnTop toggles the detached editor window's always-on-top flag.
+func (a *API) EditorSetAlwaysOnTop(v bool) error {
+	if a.h.opts.SetEditorAlwaysOnTop != nil {
+		return a.h.opts.SetEditorAlwaysOnTop(v)
+	}
+	return nil
+}
+
+// EditorSetDirty updates the detached editor window's native unsaved indicator.
+func (a *API) EditorSetDirty(v bool) error {
+	if a.h.opts.SetEditorDirty != nil {
+		return a.h.opts.SetEditorDirty(v)
+	}
+	return nil
 }
 
 // TermCreate spawns an interactive PTY shell session rooted at cwd.
