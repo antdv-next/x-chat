@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -50,12 +51,17 @@ func openStore(dir string) (*store, error) {
 					m.Status = "idle"
 					m.Pending = 0
 					if !m.TitleLocked && sanitizeSessionTitle(m.Title, m.BotID != "") == "" && m.Title != "" {
-						if p := oneLine(stripDisplayContext(m.Preview), 28); p != "" {
+						if p := cleanTitle(stripDisplayContext(m.Preview), 120); p != "" {
 							m.Title = p
 						} else {
 							m.Title = "新对话"
 						}
 						healed = true
+					} else if !m.TitleLocked && strings.HasSuffix(m.Title, "…") {
+						if full := s.healTruncatedTitle(m); full != "" {
+							m.Title = full
+							healed = true
+						}
 					}
 					s.metas[m.ID] = m
 				}
@@ -69,6 +75,55 @@ func openStore(dir string) (*store, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+// healTruncatedTitle restores an auto-generated title that an older build
+// truncated with a literal "…", using the first user_message (or preview)
+// when it shares the same prefix.
+func (s *store) healTruncatedTitle(m *Meta) string {
+	prefix := strings.TrimSuffix(m.Title, "…")
+	if prefix == "" {
+		return ""
+	}
+	prefixRunes := len([]rune(prefix))
+	if full := s.firstUserTitle(m.ID); strings.HasPrefix(full, prefix) && len([]rune(full)) > prefixRunes {
+		return full
+	}
+	if p := cleanTitle(stripDisplayContext(strings.TrimSuffix(m.Preview, "…")), 120); strings.HasPrefix(p, prefix) && len([]rune(p)) > prefixRunes {
+		return p
+	}
+	return ""
+}
+
+func (s *store) firstUserTitle(id string) string {
+	b, err := os.ReadFile(s.path(id))
+	if err != nil {
+		return ""
+	}
+	var evs []Event
+	if json.Unmarshal(b, &evs) != nil {
+		return ""
+	}
+	for _, ev := range evs {
+		if t, _ := ev["type"].(string); t != "user_message" {
+			continue
+		}
+		blocks, _ := ev["blocks"].([]any)
+		var parts []string
+		for _, raw := range blocks {
+			bm, _ := raw.(map[string]any)
+			if bt, _ := bm["type"].(string); bt == "text" {
+				if txt, _ := bm["text"].(string); txt != "" {
+					parts = append(parts, txt)
+				}
+			}
+		}
+		if len(parts) > 0 {
+			return cleanTitle(stripDisplayContext(strings.Join(parts, " ")), 120)
+		}
+		break
+	}
+	return ""
 }
 
 func (s *store) list() []Meta {
@@ -363,6 +418,7 @@ func loadSettings(dir string) Settings {
 		Theme:               "system",
 		ThemeBackground:     "acrylic",
 		ConversationGroupBy: "time",
+		FileViewerMode:      "docked",
 		SendKey:             "modEnter",
 		NotifyNeedYou:       true,
 		NotifyTurnDone:      true,
@@ -387,6 +443,9 @@ func loadSettings(dir string) Settings {
 	}
 	if s.ConversationGroupBy != "project" {
 		s.ConversationGroupBy = "time"
+	}
+	if s.FileViewerMode != "floating" {
+		s.FileViewerMode = "docked"
 	}
 	if s.SendKey == "" {
 		s.SendKey = "modEnter"

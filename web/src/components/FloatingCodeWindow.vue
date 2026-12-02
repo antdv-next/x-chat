@@ -2,14 +2,17 @@
 import {
   AimOutlined,
   BorderOutlined,
-  CheckOutlined,
   CloseOutlined,
-  CopyOutlined,
   ExportOutlined,
+  LayoutOutlined,
   LinkOutlined,
+  LoadingOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
   MinusOutlined,
   PushpinFilled,
   PushpinOutlined,
+  SaveOutlined,
   SwitcherOutlined,
   UndoOutlined,
 } from "@antdv-next/icons";
@@ -17,7 +20,7 @@ import { App, Spin, Tooltip, message } from "antdv-next";
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { api, inApp } from "../api";
 import { renderFileIcon } from "../fileIcons";
-import { isDark, isMac, revealWorkspaceFileInTree, store } from "../store";
+import { isDark, isMac, revealWorkspaceFileInTree, setFileViewerMode, store } from "../store";
 import {
   activeEditorTab,
   clearAllEditorTabs,
@@ -43,9 +46,19 @@ const props = withDefaults(
   defineProps<{
     /** When true, fills a dedicated native OS window (`/?window=editor`) instead of an in-page floating panel. */
     standalone?: boolean;
+    /** When true, renders docked inline inside the right WorkspacePanel instead of floating. */
+    docked?: boolean;
+    /** In docked mode, whether the adjacent explorer/search sidebar is collapsed. */
+    explorerCollapsed?: boolean;
   }>(),
-  { standalone: false },
+  { standalone: false, docked: false, explorerCollapsed: false },
 );
+
+const emit = defineEmits<{
+  toggleExplorer: [];
+}>();
+
+const isFloating = computed(() => !props.standalone && !props.docked);
 
 const BOUNDS_KEY = "x-chat.floatingEditorBounds";
 const MIN_W = 420;
@@ -135,7 +148,7 @@ function persistBounds() {
 watch(
   () => workspaceEditor.open,
   (isOpen) => {
-    if (!isOpen || props.standalone) return;
+    if (!isOpen || !isFloating.value) return;
     if (!boundsInitialized) {
       Object.assign(bounds, computeDefaultBounds());
       boundsInitialized = true;
@@ -146,7 +159,7 @@ watch(
 );
 
 const windowStyle = computed(() => {
-  if (props.standalone) return undefined;
+  if (!isFloating.value) return undefined;
   if (workspaceEditor.maximized) {
     const left = sidebarWidth.value + VIEW_PAD;
     const right = effectiveWorkspaceWidth.value + VIEW_PAD;
@@ -175,7 +188,7 @@ let startBounds: WindowBounds = { x: 0, y: 0, w: 0, h: 0 };
 let resizeDir = "";
 
 function onHeaderPointerDown(e: PointerEvent) {
-  if (props.standalone || e.button !== 0) return;
+  if (!isFloating.value || e.button !== 0) return;
   const target = e.target as HTMLElement | null;
   if (target?.closest("button, [role='tab'], input, .xc-tab-strip-item")) return;
   e.preventDefault();
@@ -197,7 +210,7 @@ function onHeaderPointerDown(e: PointerEvent) {
 }
 
 function onResizePointerDown(dir: string, e: PointerEvent) {
-  if (props.standalone || e.button !== 0 || workspaceEditor.maximized) return;
+  if (!isFloating.value || e.button !== 0 || workspaceEditor.maximized) return;
   e.preventDefault();
   e.stopPropagation();
   interacting.value = "resize";
@@ -263,12 +276,16 @@ function onPointerUp() {
 }
 
 function toggleMaximize() {
-  if (props.standalone) return;
+  if (!isFloating.value) return;
   workspaceEditor.maximized = !workspaceEditor.maximized;
 }
 
 function minimizeWindow() {
   workspaceEditor.open = false;
+}
+
+function switchToDocked() {
+  void setFileViewerMode("docked");
 }
 
 async function toggleAlwaysOnTop() {
@@ -390,6 +407,9 @@ function revealInTree(relPath: string) {
     void api.editorSync({ action: "reveal", cwd: workspaceEditor.cwd, path: relPath }).catch(() => {});
     return;
   }
+  if (props.docked && props.explorerCollapsed) {
+    emit("toggleExplorer");
+  }
   revealWorkspaceFileInTree(relPath);
 }
 
@@ -493,11 +513,8 @@ const activeLineCount = computed(() => {
   return text.split("\n").length;
 });
 const activeCharCount = computed(() => (activeTab.value?.draft ?? "").length);
-const hasToolbarPrimaryGroup = computed(
-  () =>
-    (activeDualMode.value && !activeTab.value?.loading && !activeTab.value?.loadError) ||
-    showSourceActions.value ||
-    activeDirty.value,
+const showDualModeToggle = computed(
+  () => activeDualMode.value && !activeTab.value?.loading && !activeTab.value?.loadError,
 );
 const cursorInfo = ref<{ line: number; col: number; lines: number }>({ line: 1, col: 1, lines: 1 });
 
@@ -541,17 +558,6 @@ function handleRevertActive() {
     okButtonProps: { danger: true },
     onOk: () => revertEditorTab(tab.path),
   });
-}
-
-async function handleCopyContent() {
-  const tab = activeTab.value;
-  if (!tab || tab.loading || tab.loadError || tab.sourceLoadError) return;
-  try {
-    await navigator.clipboard.writeText(tab.draft);
-    message.success("已复制到剪贴板");
-  } catch {
-    message.error("复制失败");
-  }
 }
 
 async function handleCopyRelPath() {
@@ -626,26 +632,28 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <Teleport to="body" :disabled="props.standalone">
-    <!-- Multi-Tab Code & Preview Window (native OS window when standalone, in-page floating window in web mode) -->
+  <Teleport to="body" :disabled="props.standalone || props.docked">
+    <!-- Multi-Tab Code & Preview Window (native OS window when standalone, docked in WorkspacePanel when docked, or in-page floating window) -->
     <section
       v-if="props.standalone || (workspaceEditor.open && workspaceEditor.tabs.length > 0)"
       :class="
         props.standalone
           ? 'w-full h-100dvh flex flex-col overflow-hidden bg-modal relative z-1'
-          : [
-              'xc-float-win fixed z-[900] flex flex-col overflow-hidden rounded-[13px] border border-solid border-line-strong shadow-pop',
-              interacting ? 'select-none transition-none' : 'transition-[box-shadow] duration-150',
-            ]
+          : props.docked
+            ? 'w-full h-full min-h-0 flex flex-col overflow-hidden bg-modal relative'
+            : [
+                'xc-float-win fixed z-[900] flex flex-col overflow-hidden rounded-[13px] border border-solid border-line-strong shadow-pop',
+                interacting ? 'select-none transition-none' : 'transition-[box-shadow] duration-150',
+              ]
       "
       :style="windowStyle"
-      :role="props.standalone ? undefined : 'dialog'"
-      :aria-modal="props.standalone ? undefined : 'false'"
+      :role="isFloating ? 'dialog' : undefined"
+      :aria-modal="isFloating ? 'false' : undefined"
       aria-label="代码编辑器窗口"
       @contextmenu.stop
     >
-      <!-- 8-direction resize handles (in-page web floating mode only) -->
-      <template v-if="!props.standalone && !workspaceEditor.maximized">
+      <!-- 8-direction resize handles (in-page floating mode only) -->
+      <template v-if="isFloating && !workspaceEditor.maximized">
         <div class="xc-rz xc-rz-n" @pointerdown="onResizePointerDown('n', $event)" />
         <div class="xc-rz xc-rz-s" @pointerdown="onResizePointerDown('s', $event)" />
         <div class="xc-rz xc-rz-e" @pointerdown="onResizePointerDown('e', $event)" />
@@ -656,13 +664,38 @@ onBeforeUnmount(() => {
         <div class="xc-rz xc-rz-sw" @pointerdown="onResizePointerDown('sw', $event)" />
       </template>
 
-      <!-- Top Draggable Tab Bar -->
+      <!-- Top Tab Bar -->
       <header
-        class="xc-float-tabbar flex-none h-[40px] flex items-stretch border-0 border-b border-solid border-line bg-surface-2 select-none"
-        :class="props.standalone ? 'drag' : interacting === 'drag' ? 'cursor-grabbing' : 'cursor-grab'"
+        class="xc-float-tabbar flex-none h-[38px] flex items-stretch border-0 border-b border-solid border-line bg-surface-2 select-none"
+        :class="
+          props.standalone
+            ? 'drag'
+            : props.docked
+              ? ''
+              : interacting === 'drag'
+                ? 'cursor-grabbing'
+                : 'cursor-grab'
+        "
         @pointerdown="onHeaderPointerDown"
         @dblclick.self="toggleMaximize"
       >
+        <!-- Toggle adjacent file tree / search sidebar button (docked mode) -->
+        <div
+          v-if="props.docked"
+          class="flex-none flex items-center px-[6px] border-0 border-r border-solid border-line"
+        >
+          <Tooltip :title="props.explorerCollapsed ? '展开文件树' : '收起文件树'" :mouse-enter-delay="0.35">
+            <button
+              type="button"
+              class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12px] transition-colors duration-120 hover:bg-hover hover:text-ink"
+              @click="emit('toggleExplorer')"
+            >
+              <MenuUnfoldOutlined v-if="props.explorerCollapsed" />
+              <MenuFoldOutlined v-else />
+            </button>
+          </Tooltip>
+        </div>
+
         <!-- Dedicated macOS traffic lights zone -->
         <div
           v-if="props.standalone && isMac"
@@ -738,7 +771,7 @@ onBeforeUnmount(() => {
 
         <!-- Window Controls -->
         <div
-          class="no-drag flex-none flex items-center gap-[3px] px-[10px]"
+          class="no-drag flex-none flex items-center gap-[3px] px-[8px]"
           :class="props.standalone ? '' : 'border-0 border-l border-solid border-line bg-surface-2'"
         >
           <template v-if="props.standalone">
@@ -760,7 +793,27 @@ onBeforeUnmount(() => {
             </Tooltip>
             <WindowControls />
           </template>
+          <template v-else-if="props.docked">
+            <Tooltip title="关闭所有标签" :mouse-enter-delay="0.35">
+              <button
+                type="button"
+                class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[11.5px] transition-colors duration-120 hover:bg-err-soft hover:text-err"
+                @click="requestCloseWindow"
+              >
+                <CloseOutlined />
+              </button>
+            </Tooltip>
+          </template>
           <template v-else>
+            <Tooltip title="停靠到右侧面板" :mouse-enter-delay="0.35">
+              <button
+                type="button"
+                class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[11.5px] transition-colors duration-120 hover:bg-hover hover:text-ink"
+                @click="switchToDocked"
+              >
+                <LayoutOutlined />
+              </button>
+            </Tooltip>
             <Tooltip title="最小化（保留标签）" :mouse-enter-delay="0.35">
               <button
                 type="button"
@@ -835,7 +888,7 @@ onBeforeUnmount(() => {
 
           <div class="flex-none inline-flex items-center gap-[6px]">
             <div
-              v-if="activeDualMode && !activeTab.loading && !activeTab.loadError"
+              v-if="showDualModeToggle"
               class="ws-pv-seg"
               role="tablist"
               aria-label="预览模式"
@@ -862,31 +915,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <Tooltip v-if="activeDirty" title="撤回更改" :mouse-enter-delay="0.35">
-              <button
-                type="button"
-                class="ws-pv-icon-btn"
-                :disabled="activeTab.saving"
-                @click="handleRevertActive"
-              >
-                <UndoOutlined />
-              </button>
-            </Tooltip>
-
-            <button
-              v-if="showSourceActions"
-              type="button"
-              class="ws-pv-btn"
-              :class="{ primary: activeDirty }"
-              :disabled="!activeDirty || activeTab.saving"
-              title="保存 (⌘S)"
-              @click="handleSaveActive"
-            >
-              <CheckOutlined />
-              <span>{{ activeTab.saving ? "保存中…" : "保存" }}</span>
-            </button>
-
-            <span v-if="hasToolbarPrimaryGroup" class="w-[1px] h-[14px] bg-line mx-[2px] flex-none" />
+            <span v-if="showDualModeToggle" class="w-[1px] h-[14px] bg-line mx-[2px] flex-none" />
 
             <Tooltip title="在主窗口文件树中定位" :mouse-enter-delay="0.35">
               <button
@@ -899,22 +928,41 @@ onBeforeUnmount(() => {
             </Tooltip>
 
             <Tooltip
-              v-if="!activeBinary && !activeTab.loading && !activeTab.loadError && !activeTab.sourceLoadError"
-              title="复制内容"
-              :mouse-enter-delay="0.35"
-            >
-              <button type="button" class="ws-pv-icon-btn" @click="handleCopyContent">
-                <CopyOutlined />
-              </button>
-            </Tooltip>
-
-            <Tooltip
               v-if="inApp || (activeBinary && activeTab.fileInfo?.url)"
               :title="inApp ? '在访达中显示' : '在新标签页打开'"
               :mouse-enter-delay="0.35"
             >
               <button type="button" class="ws-pv-icon-btn" @click="handleOpenExternal">
                 <ExportOutlined />
+              </button>
+            </Tooltip>
+
+            <Tooltip v-if="activeDirty" title="撤回更改" :mouse-enter-delay="0.35">
+              <button
+                type="button"
+                class="ws-pv-icon-btn"
+                :disabled="activeTab.saving"
+                @click="handleRevertActive"
+              >
+                <UndoOutlined />
+              </button>
+            </Tooltip>
+
+            <Tooltip
+              v-if="showSourceActions"
+              :title="activeTab.saving ? '保存中…' : isMac ? '保存 (⌘S)' : '保存 (Ctrl+S)'"
+              :mouse-enter-delay="0.35"
+            >
+              <button
+                type="button"
+                class="ws-pv-icon-btn"
+                :class="{ '!bg-ink-solid !text-ink-inv hover:opacity-90': activeDirty }"
+                :disabled="!activeDirty || activeTab.saving"
+                :aria-label="activeTab.saving ? '保存中…' : '保存'"
+                @click="handleSaveActive"
+              >
+                <LoadingOutlined v-if="activeTab.saving" />
+                <SaveOutlined v-else />
               </button>
             </Tooltip>
           </div>
@@ -993,9 +1041,9 @@ onBeforeUnmount(() => {
       </template>
     </section>
 
-    <!-- Minimized Dock Pill (in-page web mode only) -->
+    <!-- Minimized Dock Pill (in-page floating mode only) -->
     <div
-      v-else-if="!props.standalone && !workspaceEditor.open && workspaceEditor.tabs.length > 0"
+      v-else-if="isFloating && !workspaceEditor.open && workspaceEditor.tabs.length > 0"
       class="xc-float-pill fixed bottom-[18px] z-[880] flex items-center gap-1 pl-[10px] pr-[5px] h-[34px] rounded-full bg-surface-strong glass border border-solid border-line-strong shadow-pop select-none animate-xc-rise"
       :style="{ right: `${effectiveWorkspaceWidth + 18}px` }"
     >

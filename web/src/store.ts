@@ -2,15 +2,18 @@
 import { computed, reactive, ref, watch } from "vue";
 import { api, inApp, subscribe } from "./api";
 import {
+  editorDisplayMode,
   emitEditorFileSaved,
   handleIncomingEditorOpen,
   isDetachedEditorWindow,
   openEditorFile,
   reloadActiveCleanTabLocal,
+  setEditorDisplayModeLocal,
   syncEditorCwdLocal,
   syncEditorDeleteLocal,
   syncEditorRenameLocal,
   workspaceEditor,
+  type FileViewerMode,
 } from "./workspaceEditor";
 import { initNotifications, notifyNeedYou, notifyTurnDone } from "./notify";
 import {
@@ -37,7 +40,7 @@ import type {
 } from "./types";
 
 export type NavMode = "chat" | "bot" | "space";
-export type WorkspaceTab = "files" | "terminal" | "bots";
+export type WorkspaceTab = "files" | "changes" | "terminal" | "bots";
 export type WorkspaceFileMode = "tree" | "search";
 
 export interface QueuedMessage {
@@ -103,14 +106,24 @@ export const store = reactive({
   workspaceOpen: localStorage.getItem("x-chat.workspaceOpen") === "1",
   workspaceTab: ((): WorkspaceTab => {
     const v = localStorage.getItem("x-chat.workspaceTab");
-    if (v === "terminal" || v === "bots") return v;
+    if (v === "changes" || v === "terminal" || v === "bots") return v;
     return "files";
   })(),
-  workspaceWidth: Math.min(720, Math.max(220, Number(localStorage.getItem("x-chat.workspaceWidth.v2")) || 300)),
+  workspaceWidth: Math.min(1100, Math.max(220, Number(localStorage.getItem("x-chat.workspaceWidth.v2")) || 300)),
+  workspaceDockedWidth: Math.min(
+    1100,
+    Math.max(
+      420,
+      Number(localStorage.getItem("x-chat.workspaceDockedWidth")) ||
+        Math.max(Number(localStorage.getItem("x-chat.workspaceWidth.v2")) || 0, 720),
+    ),
+  ),
   workspaceFileMode: "tree" as WorkspaceFileMode,
   workspaceSearchFocusSeq: 0,
   /** Pending file to reveal and highlight in the WorkspacePanel file tree. */
   workspaceReveal: null as { path: string[]; seq: number } | null,
+  /** Pending diff snapshot target to focus in the WorkspacePanel changes tab. */
+  workspaceChangeTarget: null as { turnId: string; filePath?: string; seq: number } | null,
   settingsOpen: false,
   settingsTab: "agents" as string,
   botsOpen: false,
@@ -197,6 +210,10 @@ watch(
 watch(
   () => store.workspaceWidth,
   (v) => localStorage.setItem("x-chat.workspaceWidth.v2", String(Math.round(v))),
+);
+watch(
+  () => store.workspaceDockedWidth,
+  (v) => localStorage.setItem("x-chat.workspaceDockedWidth", String(Math.round(v))),
 );
 watch(
   () => store.currentCwd,
@@ -289,6 +306,7 @@ export function resolveWorkspaceRelPath(target: string, cwd: string): string | n
 }
 
 let workspaceRevealSeq = 0;
+let workspaceChangeSeq = 0;
 
 function extractTargetLocation(target: string): { line?: number; column?: number } {
   const hashMatch = target.match(/#L(\d+)(?:C(\d+))?/i);
@@ -306,7 +324,21 @@ function extractTargetLocation(target: string): { line?: number; column?: number
   return {};
 }
 
-/** Opens a file inside the current workspace in the floating multi-tab code window. */
+export const fileViewerMode = computed<FileViewerMode>(() => editorDisplayMode.value);
+
+export async function setFileViewerMode(mode: FileViewerMode) {
+  const next: FileViewerMode = mode === "floating" ? "floating" : "docked";
+  setEditorDisplayModeLocal(next);
+  if (next === "docked" && workspaceEditor.tabs.length > 0 && workspaceEditor.open) {
+    store.workspaceOpen = true;
+    store.workspaceTab = "files";
+  }
+  if (store.settings && store.settings.fileViewerMode !== next) {
+    await saveSettings({ fileViewerMode: next }).catch(() => {});
+  }
+}
+
+/** Opens a file inside the current workspace in the docked panel or floating code window. */
 export function openWorkspaceFile(target: string, cwd?: string): boolean {
   const base = cwd ?? activeWorkspaceCwd.value;
   const rel = resolveWorkspaceRelPath(target, base);
@@ -319,10 +351,24 @@ export function openWorkspaceFile(target: string, cwd?: string): boolean {
     column: loc.column,
     reloadIfClean: true,
   });
-  if (store.workspaceOpen && store.workspaceTab === "files") {
+  if (editorDisplayMode.value === "docked") {
+    store.workspaceOpen = true;
+    store.workspaceTab = "files";
+  } else if (store.workspaceOpen && store.workspaceTab === "files") {
     store.workspaceReveal = { path: segments, seq: ++workspaceRevealSeq };
   }
   return true;
+}
+
+/** Opens the right workspace panel to the Changes tab, optionally focusing a turn and file. */
+export function openWorkspaceChanges(turnId?: string, filePath?: string) {
+  store.workspaceOpen = true;
+  store.workspaceTab = "changes";
+  store.workspaceChangeTarget = {
+    turnId: turnId ?? "",
+    filePath,
+    seq: ++workspaceChangeSeq,
+  };
 }
 
 /** Opens the right workspace panel to the Explorer tree and highlights `relPath`. */
@@ -393,6 +439,16 @@ watch(
   themeBackground,
   (bg) => {
     document.documentElement.dataset.bg = bg;
+  },
+  { immediate: true },
+);
+
+watch(
+  () => store.settings?.fileViewerMode,
+  (mode) => {
+    if (mode === "floating" || mode === "docked") {
+      setEditorDisplayModeLocal(mode);
+    }
   },
   { immediate: true },
 );

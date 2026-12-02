@@ -651,59 +651,61 @@ async function changeDir(path: string) {
               id="title-edit"
               v-model="titleDraft"
               type="text"
-              maxlength="60"
+              maxlength="120"
               placeholder="输入对话标题…"
-              class="w-[260px] max-w-full h-[26px] px-2 rounded-[7px] border border-solid border-line-strong bg-surface-strong text-[13.5px] font-semibold tracking-[-0.015em] text-ink leading-5 outline-none transition-colors duration-140 focus:border-[color-mix(in_srgb,var(--ink)_36%,var(--border-strong))] focus-visible:shadow-none no-drag"
+              class="flex-1 min-w-[120px] max-w-[560px] h-[26px] px-2 rounded-[7px] border border-solid border-line-strong bg-surface-strong text-[13.5px] font-semibold tracking-[-0.015em] text-ink leading-5 outline-none transition-colors duration-140 focus:border-[color-mix(in_srgb,var(--ink)_36%,var(--border-strong))] focus-visible:shadow-none no-drag"
               @blur="commitTitle"
               @keydown="onTitleKeydown"
             />
             <button
               v-else
-              class="border-0 bg-transparent p-0 text-[13.5px] font-semibold tracking-[-0.015em] text-ink text-left max-w-[340px] cursor-default leading-5 flex items-center flex-[0_1_auto] min-w-0 no-drag"
+              class="border-0 bg-transparent p-0 text-[13.5px] font-semibold tracking-[-0.015em] text-ink text-left max-w-[420px] cursor-default leading-5 flex items-center flex-[0_1_auto] min-w-0 no-drag"
               :title="`${meta.title}（双击重命名）`"
               @dblclick="startEdit"
             >
               <span class="truncate">{{ meta.title || "新对话" }}</span>
             </button>
 
-            <span class="xc-agent-badge inline-flex items-center gap-[5px] h-[22px] px-2 rounded-full bg-hover border border-solid border-line text-[11px] fw-520 text-ink-2 flex-none no-drag">
-              <span
-                class="w-[5px] h-[5px] rounded-full"
-                :class="
-                  live.status === 'ready'
-                    ? 'bg-ok'
-                    : live.status === 'running'
-                      ? 'bg-ok animate-[xc-pulse_1.2s_ease-in-out_infinite]'
-                      : live.status === 'connecting'
-                        ? 'bg-warn animate-[xc-pulse_1.2s_ease-in-out_infinite]'
-                        : live.status === 'error'
-                          ? 'bg-err'
-                          : 'bg-ink-3'
-                "
-              />
-              <span>{{ meta.agentName }}</span>
-            </span>
+            <template v-if="!editing">
+              <span class="xc-agent-badge inline-flex items-center gap-[5px] h-[22px] px-2 rounded-full bg-hover border border-solid border-line text-[11px] fw-520 text-ink-2 flex-none no-drag">
+                <span
+                  class="w-[5px] h-[5px] rounded-full"
+                  :class="
+                    live.status === 'ready'
+                      ? 'bg-ok'
+                      : live.status === 'running'
+                        ? 'bg-ok animate-[xc-pulse_1.2s_ease-in-out_infinite]'
+                        : live.status === 'connecting'
+                          ? 'bg-warn animate-[xc-pulse_1.2s_ease-in-out_infinite]'
+                          : live.status === 'error'
+                            ? 'bg-err'
+                            : 'bg-ink-3'
+                  "
+                />
+                <span>{{ meta.agentName }}</span>
+              </span>
 
-            <Tooltip v-if="meta.botId" :title="`由 Bot「${botDisplayName}」驱动 · 点击管理 Bots`" :mouse-enter-delay="0.35">
-              <button
-                type="button"
-                class="inline-flex items-center gap-[5px] h-[22px] pl-1 pr-2 rounded-full bg-hover border border-solid border-line text-[11px] fw-530 text-ink-2 flex-none cursor-pointer transition-colors duration-140 hover:bg-active hover:text-ink no-drag"
-                @click="openBotSettings"
-              >
-                <BotAvatar :avatar="botAvatar" :name="botDisplayName" :size="16" :state="headerBotState" class="rounded-full" />
-                <span class="max-w-[110px] truncate">{{ botDisplayName }}</span>
-              </button>
-            </Tooltip>
+              <Tooltip v-if="meta.botId" :title="`由 Bot「${botDisplayName}」驱动 · 点击管理 Bots`" :mouse-enter-delay="0.35">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-[5px] h-[22px] pl-1 pr-2 rounded-full bg-hover border border-solid border-line text-[11px] fw-530 text-ink-2 flex-none cursor-pointer transition-colors duration-140 hover:bg-active hover:text-ink no-drag"
+                  @click="openBotSettings"
+                >
+                  <BotAvatar :avatar="botAvatar" :name="botDisplayName" :size="16" :state="headerBotState" class="rounded-full" />
+                  <span class="max-w-[110px] truncate">{{ botDisplayName }}</span>
+                </button>
+              </Tooltip>
 
-            <Tooltip v-if="!meta.worktree && !meta.botId && meta.cwd" :title="`在文件夹中显示：${meta.cwd}`" :mouse-enter-delay="0.4">
-              <button
-                class="xc-cwd-chip inline-flex items-center gap-[5px] h-[22px] px-[7px] rounded-[6px] border-0 bg-transparent text-[11px] text-ink-3 max-w-[240px] min-w-0 flex-[0_1_auto] cursor-pointer font-mono transition-colors duration-140 hover:bg-hover hover:text-ink-2 no-drag"
-                @click="reveal"
-              >
-                <FolderOpenOutlined />
-                <span class="xc-cwd-text truncate">{{ shortCwd }}</span>
-              </button>
-            </Tooltip>
+              <Tooltip v-if="!meta.worktree && !meta.botId && meta.cwd" :title="`在文件夹中显示：${meta.cwd}`" :mouse-enter-delay="0.4">
+                <button
+                  class="xc-cwd-chip inline-flex items-center gap-[5px] h-[22px] px-[7px] rounded-[6px] border-0 bg-transparent text-[11px] text-ink-3 max-w-[240px] min-w-0 flex-[0_1_auto] cursor-pointer font-mono transition-colors duration-140 hover:bg-hover hover:text-ink-2 no-drag"
+                  @click="reveal"
+                >
+                  <FolderOpenOutlined />
+                  <span class="xc-cwd-text truncate">{{ shortCwd }}</span>
+                </button>
+              </Tooltip>
+            </template>
           </div>
         </div>
 

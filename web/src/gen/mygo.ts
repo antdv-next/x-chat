@@ -321,6 +321,8 @@ export interface Settings {
   themeBackground?: string;
   /** time | project */
   conversationGroupBy?: string;
+  /** docked | floating */
+  fileViewerMode?: string;
   /** enter | modEnter */
   sendKey: string;
   /** answer permission requests with "allow once" */

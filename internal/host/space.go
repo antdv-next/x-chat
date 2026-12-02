@@ -2371,7 +2371,7 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 		preview = "[图片消息]"
 	}
 	if spaceDefaultSessionNameRe.MatchString(sess.Name) {
-		if title := oneLine(text, 24); title != "" {
+		if title := cleanTitle(text, 120); title != "" {
 			_, _ = h.spaces.renameSession(spaceID, sessionID, title)
 		} else if preview != "" {
 			_, _ = h.spaces.renameSession(spaceID, sessionID, preview)

@@ -3,6 +3,7 @@ import {
   CloseOutlined,
   CodeOutlined,
   DeleteOutlined,
+  DiffOutlined,
   EditOutlined,
   ExportOutlined,
   FileAddOutlined,
@@ -11,7 +12,8 @@ import {
   FolderOpenOutlined,
   FolderOutlined,
   LinkOutlined,
-  MinusSquareOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
@@ -22,7 +24,7 @@ import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "v
 import type { VNodeChild } from "vue";
 import { api, inApp } from "../api";
 import { renderFileIcon } from "../fileIcons";
-import { store } from "../store";
+import { fileViewerMode, store } from "../store";
 import type { WorkspaceNode } from "../types";
 import {
   hasDirtyTabUnder,
@@ -35,8 +37,10 @@ import {
   useNativeEditorWindow,
   workspaceEditor,
 } from "../workspaceEditor";
+import FloatingCodeWindow from "./FloatingCodeWindow.vue";
 import SpaceBotList from "./SpaceBotList.vue";
 import TerminalPane from "./TerminalPane.vue";
+import WorkspaceChangesPane from "./WorkspaceChangesPane.vue";
 import WorkspaceSearchPane from "./WorkspaceSearchPane.vue";
 
 const DirectoryTree = Tree.DirectoryTree;
@@ -67,11 +71,49 @@ const selectedKeys = ref<string[]>([]);
 const expandedKeys = ref<string[]>([]);
 
 const activeEditorPath = computed(() =>
-  useNativeEditorWindow ? workspaceEditor.remoteActivePath : workspaceEditor.activePath,
+  useNativeEditorWindow.value ? workspaceEditor.remoteActivePath : workspaceEditor.activePath,
 );
-const editorTabCount = computed(() =>
-  useNativeEditorWindow ? workspaceEditor.remoteCount : workspaceEditor.tabs.length,
+
+const isDockedMode = computed(() => fileViewerMode.value === "docked");
+const isDockedSplit = computed(() => isDockedMode.value && store.workspaceTab === "files");
+const showDockedEditor = computed(
+  () => isDockedSplit.value && workspaceEditor.open && workspaceEditor.tabs.length > 0,
 );
+
+/** In docked split mode, allows collapsing/resizing the left Explorer/Search pane alongside the code editor. */
+const dockedExplorerCollapsed = ref(false);
+const dockedExplorerWidth = ref(
+  Math.min(340, Math.max(170, Number(localStorage.getItem("x-chat.dockedExplorerWidth")) || 224)),
+);
+const resizingExplorer = ref(false);
+let explorerStartX = 0;
+let explorerStartW = 0;
+
+function onExplorerResizeStart(e: PointerEvent) {
+  e.preventDefault();
+  resizingExplorer.value = true;
+  explorerStartX = e.clientX;
+  explorerStartW = dockedExplorerWidth.value;
+  window.addEventListener("pointermove", onExplorerResizeMove);
+  window.addEventListener("pointerup", onExplorerResizeEnd);
+}
+
+function onExplorerResizeMove(e: PointerEvent) {
+  const delta = e.clientX - explorerStartX;
+  const maxW = Math.min(360, Math.max(180, Math.floor(effectiveWidth.value * 0.48)));
+  dockedExplorerWidth.value = Math.min(maxW, Math.max(168, Math.round(explorerStartW + delta)));
+}
+
+function onExplorerResizeEnd() {
+  resizingExplorer.value = false;
+  window.removeEventListener("pointermove", onExplorerResizeMove);
+  window.removeEventListener("pointerup", onExplorerResizeEnd);
+  try {
+    localStorage.setItem("x-chat.dockedExplorerWidth", String(dockedExplorerWidth.value));
+  } catch {
+    /* ignore quota errors */
+  }
+}
 
 watch(activeEditorPath, (activePath) => {
   if (activePath) {
@@ -88,10 +130,13 @@ const viewportWidth = ref(typeof window !== "undefined" ? window.innerWidth : 12
 const availableMainWidth = computed(() => Math.max(320, viewportWidth.value - (store.sidebarCollapsed ? 0 : 262)));
 const maxWorkspaceWidth = computed(() => {
   const avail = availableMainWidth.value;
-  const minChat = Math.min(340, Math.floor(avail * 0.42));
+  const minChat = Math.min(320, Math.floor(avail * 0.36));
   return Math.max(220, avail - minChat);
 });
-const effectiveWidth = computed(() => Math.min(store.workspaceWidth, maxWorkspaceWidth.value));
+const effectiveWidth = computed(() => {
+  const desired = isDockedMode.value ? store.workspaceDockedWidth : store.workspaceWidth;
+  return Math.min(desired, maxWorkspaceWidth.value);
+});
 
 function filterNodes(nodes: WorkspaceNode[], q: string): WorkspaceNode[] {
   const out: WorkspaceNode[] = [];
@@ -179,10 +224,6 @@ function onTreeNodeDblClick(_e: MouseEvent, node: { key?: string | number; isLea
   if (!relPath || !node.isLeaf || !props.cwd) return;
   selectedKeys.value = [relPath];
   openEditorFile(props.cwd, relPath, { pin: true });
-}
-
-function collapseAllFolders() {
-  expandedKeys.value = [];
 }
 
 async function loadTree() {
@@ -610,16 +651,21 @@ function onResizeStart(e: PointerEvent) {
   animating.value = false;
   resizing.value = true;
   startX = e.clientX;
-  startW = store.workspaceWidth;
+  startW = effectiveWidth.value;
   window.addEventListener("pointermove", onResizeMove);
   window.addEventListener("pointerup", onResizeEnd);
 }
 
 function onResizeMove(e: PointerEvent) {
   const delta = startX - e.clientX;
-  const maxW = Math.min(720, maxWorkspaceWidth.value);
-  const minW = Math.min(220, maxW);
-  store.workspaceWidth = Math.min(maxW, Math.max(minW, startW + delta));
+  const maxW = Math.min(1100, maxWorkspaceWidth.value);
+  const minW = Math.min(isDockedMode.value ? 420 : 220, maxW);
+  const next = Math.min(maxW, Math.max(minW, startW + delta));
+  if (isDockedMode.value) {
+    store.workspaceDockedWidth = next;
+  } else {
+    store.workspaceWidth = next;
+  }
 }
 
 function onResizeEnd() {
@@ -652,6 +698,8 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", onWindowResize);
   window.removeEventListener("pointermove", onResizeMove);
   window.removeEventListener("pointerup", onResizeEnd);
+  window.removeEventListener("pointermove", onExplorerResizeMove);
+  window.removeEventListener("pointerup", onExplorerResizeEnd);
   window.removeEventListener("pointerdown", closeFileCtx);
   window.removeEventListener("blur", closeFileCtx);
   window.removeEventListener("keydown", onFileCtxKeydown);
@@ -661,15 +709,6 @@ async function refreshFiles() {
   await loadTree();
   reloadActiveCleanTab();
   if (!treeError.value) message.success("已刷新文件列表");
-}
-
-function toggleFloatingWindow() {
-  if (editorTabCount.value === 0) return;
-  if (useNativeEditorWindow) {
-    void api.editorShow().catch(() => {});
-    return;
-  }
-  workspaceEditor.open = !workspaceEditor.open;
 }
 </script>
 
@@ -739,6 +778,21 @@ function toggleFloatingWindow() {
             type="button"
             role="tab"
             class="relative inline-flex items-center gap-[6px] h-full px-[2px] border-0 bg-transparent text-[12.5px] cursor-pointer transition-colors duration-160 ease-xc"
+            :class="store.workspaceTab === 'changes' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
+            :aria-selected="store.workspaceTab === 'changes'"
+            @click="store.workspaceTab = 'changes'"
+          >
+            <DiffOutlined />
+            <span>变更</span>
+            <span
+              class="absolute left-0 right-0 -bottom-[1px] h-[2px] rounded-t-[2px] bg-ink transition-all duration-160 ease-xc"
+              :class="store.workspaceTab === 'changes' ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-50'"
+            />
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class="relative inline-flex items-center gap-[6px] h-full px-[2px] border-0 bg-transparent text-[12.5px] cursor-pointer transition-colors duration-160 ease-xc"
             :class="store.workspaceTab === 'terminal' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
             :aria-selected="store.workspaceTab === 'terminal'"
             @click="store.workspaceTab = 'terminal'"
@@ -755,31 +809,6 @@ function toggleFloatingWindow() {
         <span class="flex-1 min-w-0 text-[11px] text-ink-3 truncate text-right font-mono" :title="props.cwd">{{ shortFolder }}</span>
 
         <div class="inline-flex items-center gap-[2px] flex-none">
-          <Tooltip
-            v-if="editorTabCount > 0"
-            :title="
-              useNativeEditorWindow
-                ? `切换到代码窗口（${editorTabCount} 个标签）`
-                : workspaceEditor.open
-                  ? '收起代码悬浮窗'
-                  : `展开代码悬浮窗（${editorTabCount} 个标签）`
-            "
-            :mouse-enter-delay="0.35"
-          >
-            <button
-              type="button"
-              class="inline-flex items-center gap-[3px] h-[24px] px-[6px] border border-solid rounded-[6px] text-[11px] font-mono cursor-pointer transition-colors duration-120"
-              :class="
-                !useNativeEditorWindow && workspaceEditor.open
-                  ? 'border-line-strong bg-active text-ink'
-                  : 'border-line bg-surface-2 text-ink-2 hover:bg-hover hover:text-ink'
-              "
-              @click="toggleFloatingWindow"
-            >
-              <FileTextOutlined class="text-[11px]" />
-              <span>{{ editorTabCount }}</span>
-            </button>
-          </Tooltip>
           <Tooltip v-if="store.workspaceTab === 'files'" title="刷新目录" :mouse-enter-delay="0.35">
             <button
               type="button"
@@ -817,7 +846,7 @@ function toggleFloatingWindow() {
           <SpaceBotList />
         </div>
 
-        <!-- Files Tab (Explorer Tree + Content Search sub-views) -->
+        <!-- Files Tab (Split layout in docked mode: Explorer/Search sidebar + Code Editor / Empty state side-by-side) -->
         <div v-show="store.workspaceTab === 'files'" class="flex-1 min-h-0 flex flex-col">
           <div
             v-if="!props.cwd"
@@ -826,129 +855,170 @@ function toggleFloatingWindow() {
             <FolderOutlined class="text-[20px] opacity-45" />
             <span>当前对话未指定工作目录</span>
           </div>
-          <template v-else>
-            <!-- Sub-mode Switcher (Explorer vs Content Search) + Explorer Toolbar -->
-            <div class="flex-none flex items-center justify-between gap-2 px-2 py-[6px] border-0 border-b border-solid border-line bg-surface-2">
-              <div class="ws-pv-seg" role="tablist" aria-label="文件面板模式">
-                <button
-                  type="button"
-                  role="tab"
-                  :aria-selected="store.workspaceFileMode === 'tree'"
-                  class="ws-pv-seg-btn inline-flex items-center gap-1"
-                  :class="{ active: store.workspaceFileMode === 'tree' }"
-                  @click="store.workspaceFileMode = 'tree'"
-                >
-                  <FolderOutlined class="text-[11px]" />
-                  <span>文件树</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  :aria-selected="store.workspaceFileMode === 'search'"
-                  class="ws-pv-seg-btn inline-flex items-center gap-1"
-                  :class="{ active: store.workspaceFileMode === 'search' }"
-                  title="全文搜索 (⇧⌘F)"
-                  @click="store.workspaceFileMode = 'search'"
-                >
-                  <SearchOutlined class="text-[11px]" />
-                  <span>内容查找</span>
-                </button>
+          <div v-else class="flex-1 min-h-0 flex flex-row overflow-hidden">
+            <!-- Left Explorer & Content Search Column -->
+            <div
+              v-show="!isDockedSplit || !dockedExplorerCollapsed"
+              class="min-h-0 flex flex-col overflow-hidden relative"
+              :class="
+                isDockedSplit
+                  ? 'flex-none border-0 border-r border-solid border-line bg-surface-2/35'
+                  : 'flex-1 min-w-0'
+              "
+              :style="isDockedSplit ? { width: `${dockedExplorerWidth}px` } : undefined"
+            >
+              <!-- Exact 38px Header aligned with Editor Tab Bar: Left-aligned Icon-only Mode Switcher -->
+              <div class="flex-none h-[38px] flex items-center justify-between gap-2 px-2 border-0 border-b border-solid border-line bg-surface-2">
+                <div class="inline-flex items-center gap-1" role="tablist" aria-label="文件面板模式">
+                  <Tooltip title="文件树" :mouse-enter-delay="0.35">
+                    <button
+                      type="button"
+                      role="tab"
+                      :aria-selected="store.workspaceFileMode === 'tree'"
+                      class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[6px] text-[13px] cursor-pointer transition-colors duration-140"
+                      :class="
+                        store.workspaceFileMode === 'tree'
+                          ? 'bg-active text-ink'
+                          : 'bg-transparent text-ink-3 hover:bg-hover hover:text-ink'
+                      "
+                      @click="store.workspaceFileMode = 'tree'"
+                    >
+                      <FolderOutlined />
+                    </button>
+                  </Tooltip>
+                  <Tooltip title="内容查找 (⇧⌘F)" :mouse-enter-delay="0.35">
+                    <button
+                      type="button"
+                      role="tab"
+                      :aria-selected="store.workspaceFileMode === 'search'"
+                      class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[6px] text-[13px] cursor-pointer transition-colors duration-140"
+                      :class="
+                        store.workspaceFileMode === 'search'
+                          ? 'bg-active text-ink'
+                          : 'bg-transparent text-ink-3 hover:bg-hover hover:text-ink'
+                      "
+                      @click="store.workspaceFileMode = 'search'"
+                    >
+                      <SearchOutlined />
+                    </button>
+                  </Tooltip>
+                </div>
               </div>
 
-              <div v-if="store.workspaceFileMode === 'tree'" class="inline-flex items-center gap-[2px] flex-none">
-                <Tooltip title="新建文件" :mouse-enter-delay="0.35">
+              <!-- Explorer Tree Sub-view -->
+              <div v-show="store.workspaceFileMode === 'tree'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+                <div class="flex-none h-[34px] flex items-center gap-[6px] px-2.5 border-0 border-b border-solid border-line bg-modal">
+                  <SearchOutlined class="text-[11.5px] text-ink-3 flex-none" />
+                  <input
+                    v-model="filterText"
+                    type="text"
+                    class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12px] leading-[18px] placeholder:text-ink-3 focus-visible:shadow-none"
+                    placeholder="过滤文件名…"
+                    @keydown.esc="filterText = ''"
+                  />
                   <button
+                    v-if="filterText"
                     type="button"
-                    class="inline-grid place-items-center w-[22px] h-[22px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer text-[12px] transition-colors duration-120 hover:bg-hover hover:text-ink"
-                    @click="openEntryModal('newFile', '', true)"
+                    class="inline-grid place-items-center w-4 h-4 border-0 p-0 rounded-full bg-hover text-ink-3 text-[9px] cursor-pointer hover:bg-active hover:text-ink"
+                    @click="filterText = ''"
                   >
-                    <FileAddOutlined />
+                    <CloseOutlined />
                   </button>
-                </Tooltip>
-                <Tooltip title="新建文件夹" :mouse-enter-delay="0.35">
-                  <button
-                    type="button"
-                    class="inline-grid place-items-center w-[22px] h-[22px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer text-[12px] transition-colors duration-120 hover:bg-hover hover:text-ink"
-                    @click="openEntryModal('newFolder', '', true)"
-                  >
-                    <FolderAddOutlined />
-                  </button>
-                </Tooltip>
-                <Tooltip title="折叠全部文件夹" :mouse-enter-delay="0.35">
-                  <button
-                    type="button"
-                    class="inline-grid place-items-center w-[22px] h-[22px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer text-[12px] transition-colors duration-120 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-40 disabled:cursor-not-allowed"
-                    :disabled="expandedKeys.length === 0"
-                    @click="collapseAllFolders"
-                  >
-                    <MinusSquareOutlined />
-                  </button>
-                </Tooltip>
+                </div>
+
+                <div v-if="treeError" class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-err p-6 text-center">
+                  {{ treeError }}
+                </div>
+                <div v-else-if="loadingTree && tree.length === 0" class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3 p-6 text-center">
+                  <Spin size="small" />
+                  <span>正在读取项目文件…</span>
+                </div>
+                <div
+                  v-else-if="treeData.length === 0"
+                  class="flex-1 flex flex-col items-center justify-center gap-2 text-[12px] text-ink-3 p-6 text-center"
+                >
+                  <span>{{ filterText.trim() ? "没有匹配的文件名" : "当前目录为空" }}</span>
+                </div>
+                <div
+                  v-else
+                  ref="treeContainerRef"
+                  class="xc-ws-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
+                  @contextmenu="onTreeContextMenu"
+                >
+                  <DirectoryTree
+                    :tree-data="treeData"
+                    :expanded-keys="effectiveExpandedKeys"
+                    :selected-keys="selectedKeys"
+                    :show-icon="true"
+                    :block-node="true"
+                    expand-action="click"
+                    @expand="onTreeExpand"
+                    @click="onTreeNodeClick"
+                    @dblclick="onTreeNodeDblClick"
+                  />
+                </div>
+              </div>
+
+              <!-- Content Search Sub-view (kept mounted with v-show so query & results persist) -->
+              <div v-show="store.workspaceFileMode === 'search'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+                <WorkspaceSearchPane
+                  :cwd="props.cwd"
+                  :active="props.open && store.workspaceTab === 'files' && store.workspaceFileMode === 'search' && (!isDockedSplit || !dockedExplorerCollapsed)"
+                />
+              </div>
+
+              <!-- Inner Drag Handle between Explorer and Docked Editor -->
+              <div
+                v-if="isDockedSplit"
+                class="group/exrz absolute top-0 bottom-0 -right-[3px] w-[6px] cursor-col-resize z-20"
+                title="拖动调整文件树宽度"
+                @pointerdown="onExplorerResizeStart"
+              >
+                <span
+                  class="absolute top-0 bottom-0 left-[2px] w-[2px] transition-colors duration-140"
+                  :class="resizingExplorer ? 'bg-line-strong' : 'bg-transparent group-hover/exrz:bg-line-strong'"
+                />
               </div>
             </div>
 
-            <!-- Explorer Tree Sub-view -->
-            <div v-show="store.workspaceFileMode === 'tree'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-              <div class="flex-none flex items-center gap-[6px] py-[6px] pr-2 pl-[10px] border-0 border-b border-solid border-line bg-surface-2">
-                <SearchOutlined class="text-[12px] text-ink-3 flex-none" />
-                <input
-                  v-model="filterText"
-                  type="text"
-                  class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12px] leading-[18px] placeholder:text-ink-3 focus-visible:shadow-none"
-                  placeholder="过滤文件名…"
-                  @keydown.esc="filterText = ''"
-                />
-                <button
-                  v-if="filterText"
-                  type="button"
-                  class="inline-grid place-items-center w-4 h-4 border-0 p-0 rounded-full bg-hover text-ink-3 text-[9px] cursor-pointer hover:bg-active hover:text-ink"
-                  @click="filterText = ''"
-                >
-                  <CloseOutlined />
-                </button>
-              </div>
-
-              <div v-if="treeError" class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-err p-6 text-center">
-                {{ treeError }}
-              </div>
-              <div v-else-if="loadingTree && tree.length === 0" class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3 p-6 text-center">
-                <Spin size="small" />
-                <span>正在读取项目文件…</span>
-              </div>
-              <div
-                v-else-if="treeData.length === 0"
-                class="flex-1 flex flex-col items-center justify-center gap-2 text-[12px] text-ink-3 p-6 text-center"
-              >
-                <span>{{ filterText.trim() ? "没有匹配的文件名" : "当前目录为空" }}</span>
-              </div>
-              <div
-                v-else
-                ref="treeContainerRef"
-                class="xc-ws-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
-                @contextmenu="onTreeContextMenu"
-              >
-                <DirectoryTree
-                  :tree-data="treeData"
-                  :expanded-keys="effectiveExpandedKeys"
-                  :selected-keys="selectedKeys"
-                  :show-icon="true"
-                  :block-node="true"
-                  expand-action="click"
-                  @expand="onTreeExpand"
-                  @click="onTreeNodeClick"
-                  @dblclick="onTreeNodeDblClick"
-                />
-              </div>
-            </div>
-
-            <!-- Content Search Sub-view (kept mounted with v-show so query & results persist) -->
-            <div v-show="store.workspaceFileMode === 'search'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-              <WorkspaceSearchPane
-                :cwd="props.cwd"
-                :active="props.open && store.workspaceTab === 'files' && store.workspaceFileMode === 'search'"
+            <!-- Right Docked Code Editor / Empty State Column (always present in docked mode) -->
+            <div
+              v-if="isDockedSplit"
+              class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-modal"
+              :class="{ 'pointer-events-none select-none': resizingExplorer }"
+            >
+              <FloatingCodeWindow
+                v-if="showDockedEditor"
+                docked
+                :explorer-collapsed="dockedExplorerCollapsed"
+                @toggle-explorer="dockedExplorerCollapsed = !dockedExplorerCollapsed"
               />
+              <div v-else class="flex-1 min-h-0 flex flex-col overflow-hidden">
+                <header class="flex-none h-[38px] flex items-center px-[6px] border-0 border-b border-solid border-line bg-surface-2">
+                  <Tooltip :title="dockedExplorerCollapsed ? '展开文件树' : '收起文件树'" :mouse-enter-delay="0.35">
+                    <button
+                      type="button"
+                      class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12px] transition-colors duration-120 hover:bg-hover hover:text-ink"
+                      @click="dockedExplorerCollapsed = !dockedExplorerCollapsed"
+                    >
+                      <MenuUnfoldOutlined v-if="dockedExplorerCollapsed" />
+                      <MenuFoldOutlined v-else />
+                    </button>
+                  </Tooltip>
+                </header>
+                <div class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3 p-6 text-center select-none">
+                  <FileTextOutlined class="text-[22px] opacity-35" />
+                  <span>未打开文件</span>
+                  <span class="text-[11.5px] opacity-70">从左侧文件树或内容查找中选择文件查看或编辑</span>
+                </div>
+              </div>
             </div>
-          </template>
+          </div>
+        </div>
+
+        <!-- Changes Tab (Turn Diff Snapshots) -->
+        <div v-show="store.workspaceTab === 'changes'" class="flex-1 min-h-0 flex flex-col">
+          <WorkspaceChangesPane :cwd="props.cwd" />
         </div>
 
         <!-- Terminal Tab (kept mounted with v-show so running processes stay alive) -->

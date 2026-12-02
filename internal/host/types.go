@@ -11,6 +11,7 @@ type Settings struct {
 	Theme               string                   `json:"theme"`                         // system | light | dark
 	ThemeBackground     string                   `json:"themeBackground,omitempty"`     // acrylic | solid
 	ConversationGroupBy string                   `json:"conversationGroupBy,omitempty"` // time | project
+	FileViewerMode      string                   `json:"fileViewerMode,omitempty"`      // docked | floating
 	SendKey             string                   `json:"sendKey"`                       // enter | modEnter
 	AutoAllow           bool                     `json:"autoAllow"`                     // answer permission requests with "allow once"
 	NotifyNeedYou       bool                     `json:"notifyNeedYou"`                 // notify when an agent waits for user confirmation

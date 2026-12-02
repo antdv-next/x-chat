@@ -1,13 +1,57 @@
-import { computed, reactive } from "vue";
+import { computed, reactive, ref } from "vue";
 import { api, inApp } from "./api";
 import type { RichPreviewKind } from "./components/FilePreview.vue";
 import type { EditorOpenRequest, WorkspaceFileInfo } from "./types";
 
+export type FileViewerMode = "docked" | "floating";
+
 export const isDetachedEditorWindow =
   typeof window !== "undefined" && new URLSearchParams(window.location.search).get("window") === "editor";
 
-/** In desktop mode, the main window delegates code viewing to a separate native OS window. */
-export const useNativeEditorWindow = inApp && !isDetachedEditorWindow;
+const storedMode = typeof localStorage !== "undefined" ? localStorage.getItem("x-chat.fileViewerMode") : null;
+export const editorDisplayMode = ref<FileViewerMode>(storedMode === "floating" ? "floating" : "docked");
+
+/** In desktop floating mode, the main window delegates code viewing to a separate native OS window. */
+export const useNativeEditorWindow = computed(
+  () => inApp && !isDetachedEditorWindow && editorDisplayMode.value === "floating",
+);
+
+export function setEditorDisplayModeLocal(mode: FileViewerMode) {
+  const next: FileViewerMode = mode === "floating" ? "floating" : "docked";
+  if (editorDisplayMode.value === next) return;
+  const prevNative = useNativeEditorWindow.value;
+  editorDisplayMode.value = next;
+  try {
+    localStorage.setItem("x-chat.fileViewerMode", next);
+  } catch {
+    /* ignore quota errors */
+  }
+  const nowNative = useNativeEditorWindow.value;
+  if (!prevNative && nowNative && workspaceEditor.open && workspaceEditor.cwd && workspaceEditor.activePath) {
+    const cwd = workspaceEditor.cwd;
+    const active = workspaceEditor.activePath;
+    const openPaths = workspaceEditor.tabs.map((t) => ({ path: t.path, pin: !t.preview }));
+    workspaceEditor.open = false;
+    for (const item of openPaths) {
+      if (item.path !== active) {
+        void api.editorOpen({ cwd, path: item.path, pin: item.pin }).catch(() => {});
+      }
+    }
+    workspaceEditor.remoteActivePath = active;
+    void api.editorOpen({ cwd, path: active, pin: true }).catch(() => {});
+    workspaceEditor.tabs = [];
+    workspaceEditor.activePath = null;
+  } else if (prevNative && !nowNative && workspaceEditor.remoteCount > 0) {
+    const active = workspaceEditor.remoteActivePath;
+    const cwd = workspaceEditor.cwd;
+    void api.editorClose().catch(() => {});
+    workspaceEditor.remoteCount = 0;
+    workspaceEditor.remoteActivePath = null;
+    if (cwd && active) {
+      openEditorFileLocal(cwd, active, { pin: true });
+    }
+  }
+}
 
 export type PreviewKind = RichPreviewKind | "code";
 
@@ -335,7 +379,8 @@ export function openEditorFileLocal(cwd: string, relPath: string, opts: OpenEdit
 
 export function openEditorFile(cwd: string, relPath: string, opts: OpenEditorOptions = {}) {
   if (!cwd || !relPath) return;
-  if (useNativeEditorWindow) {
+  if (useNativeEditorWindow.value) {
+    workspaceEditor.cwd = cwd;
     workspaceEditor.remoteActivePath = relPath;
     void api
       .editorOpen({
@@ -481,7 +526,7 @@ export function syncEditorCwdLocal(cwd: string) {
 }
 
 export function syncEditorCwd(cwd: string) {
-  if (useNativeEditorWindow) {
+  if (useNativeEditorWindow.value) {
     if (workspaceEditor.remoteCount > 0) {
       void api.editorSync({ action: "cwd", cwd }).catch(() => {});
     }
@@ -517,7 +562,7 @@ export function syncEditorRenameLocal(oldRel: string, newRel: string) {
 }
 
 export function syncEditorRename(oldRel: string, newRel: string) {
-  if (useNativeEditorWindow) {
+  if (useNativeEditorWindow.value) {
     if (workspaceEditor.remoteCount > 0) {
       void api.editorSync({ action: "rename", path: oldRel, newPath: newRel }).catch(() => {});
     }
@@ -535,7 +580,7 @@ export function syncEditorDeleteLocal(relPath: string) {
 }
 
 export function syncEditorDelete(relPath: string) {
-  if (useNativeEditorWindow) {
+  if (useNativeEditorWindow.value) {
     if (workspaceEditor.remoteCount > 0) {
       void api.editorSync({ action: "delete", path: relPath }).catch(() => {});
     }
@@ -552,7 +597,7 @@ export function reloadActiveCleanTabLocal() {
 }
 
 export function reloadActiveCleanTab() {
-  if (useNativeEditorWindow) {
+  if (useNativeEditorWindow.value) {
     if (workspaceEditor.remoteCount > 0) {
       void api.editorSync({ action: "reload" }).catch(() => {});
     }

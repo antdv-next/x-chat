@@ -64,3 +64,51 @@ func TestStoreRetriesFailedTranscriptWrite(t *testing.T) {
 	}
 	t.Fatal("retry did not write the transcript")
 }
+
+func TestOpenStoreHealsLegacyTruncatedAutoTitle(t *testing.T) {
+	dir := t.TempDir()
+	st, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fullText = "收录超时错误提示调整：之前是：当前服务繁忙，响应超出预期，请稍后重试"
+	st.create(Meta{
+		ID:      "c-auto",
+		Title:   oneLine(fullText, 28),
+		Preview: oneLine(fullText, 80),
+	})
+	st.append("c-auto", Event{
+		"type": "user_message",
+		"blocks": []map[string]any{
+			{"type": "text", "text": fullText},
+		},
+	})
+	st.create(Meta{
+		ID:          "c-locked",
+		Title:       "用户手动加的省略号…",
+		TitleLocked: true,
+	})
+	st.flush()
+
+	reopened, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		reopened.mu.Lock()
+		defer reopened.mu.Unlock()
+		if reopened.timer != nil {
+			reopened.timer.Stop()
+			reopened.timer = nil
+		}
+	})
+
+	autoMeta, ok := reopened.meta("c-auto")
+	if !ok || autoMeta.Title != fullText {
+		t.Fatalf("expected healed full title %q, got %q", fullText, autoMeta.Title)
+	}
+	lockedMeta, ok := reopened.meta("c-locked")
+	if !ok || lockedMeta.Title != "用户手动加的省略号…" {
+		t.Fatalf("expected locked title untouched, got %q", lockedMeta.Title)
+	}
+}

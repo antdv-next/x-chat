@@ -187,6 +187,7 @@ export interface Settings {
   theme: "system" | "light" | "dark";
   themeBackground?: "acrylic" | "solid";
   conversationGroupBy?: "time" | "project";
+  fileViewerMode?: "docked" | "floating";
   sendKey: "enter" | "modEnter";
   autoAllow: boolean;
   notifyNeedYou: boolean;

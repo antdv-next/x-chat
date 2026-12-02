@@ -2252,7 +2252,7 @@ async function confirmDeleteSpaceSession() {
       @ok="confirmRename"
       @cancel="renaming = null"
     >
-      <Input ref="renameInput" v-model:value="newTitle" :maxlength="60" @press-enter="confirmRename" />
+      <Input ref="renameInput" v-model:value="newTitle" :maxlength="120" @press-enter="confirmRename" />
     </Modal>
     <Modal
       :open="Boolean(toDelete)"

@@ -759,7 +759,7 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 			mm.Preview = fallbackPreview
 		}
 		if first && !mm.TitleLocked && mm.Title == "新对话" {
-			if t := oneLine(displayText, 28); t != "" {
+			if t := cleanTitle(displayText, 120); t != "" {
 				mm.Title = t
 			} else if fallbackPreview != "" {
 				mm.Title = fallbackPreview
@@ -971,6 +971,17 @@ func oneLine(s string, max int) string {
 	r := []rune(s)
 	if len(r) > max {
 		return string(r[:max]) + "…"
+	}
+	return s
+}
+
+// cleanTitle normalizes whitespace into a single line and caps length without
+// baking a literal ellipsis into stored titles; the UI handles visual overflow.
+func cleanTitle(s string, max int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	r := []rune(s)
+	if max > 0 && len(r) > max {
+		return string(r[:max])
 	}
 	return s
 }

@@ -17,7 +17,7 @@ import { Think } from "@antdv-next/x";
 import { message } from "antdv-next";
 import { computed, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { api, inApp } from "../api";
-import { activeMeta, openWorkspaceFile } from "../store";
+import { activeMeta, openWorkspaceChanges, openWorkspaceFile } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import type { Segment } from "../transcript";
 import type { PlanEntry, ToolCall } from "../types";
@@ -33,6 +33,7 @@ import TextBlock from "./TextBlock.vue";
 const props = defineProps<{
   segments: Segment[];
   live: boolean;
+  turnId?: string;
 }>();
 
 const KIND_META: Record<string, { label: string; activeText: string; icon: () => unknown }> = {
@@ -667,8 +668,8 @@ function toggleStep(id: string) {
             :key="st.path"
             type="button"
             class="inline-flex items-center gap-1.5 h-[22px] px-2 rounded-[6px] border border-solid border-line bg-surface-2 text-[11px] font-mono text-ink-2 cursor-pointer transition-colors duration-140 hover:border-line-strong hover:text-ink"
-            :title="`在文件树中打开：${st.path}`"
-            @click="openLocation(st.path)"
+            :title="`查看改动快照：${st.path}`"
+            @click="openWorkspaceChanges(props.turnId, st.path)"
           >
             <span class="truncate max-w-[160px]">{{ st.name }}</span>
             <span v-if="st.added > 0" class="text-diff-add-text">+{{ st.added }}</span>

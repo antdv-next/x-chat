@@ -52,6 +52,7 @@ watch(
       local.value.recentDirs = local.value.recentDirs ?? [];
       local.value.themeBackground = local.value.themeBackground === "solid" ? "solid" : "acrylic";
       local.value.conversationGroupBy = local.value.conversationGroupBy === "project" ? "project" : "time";
+      local.value.fileViewerMode = local.value.fileViewerMode === "floating" ? "floating" : "docked";
       if (store.settingsTab) {
         tab.value = store.settingsTab;
         store.settingsTab = "";
@@ -1349,6 +1350,39 @@ const activeNav = computed(() => {
                 @click="local.conversationGroupBy = 'project'"
               >
                 按项目
+              </button>
+            </div>
+          </section>
+
+          <section class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
+            <div class="flex-1 min-w-0">
+              <div class="text-[13px] fw-530">文件预览方式</div>
+              <div class="text-[11.5px] text-ink-3 mt-[1px]">默认在右侧面板内嵌打开文件，也可切换为浮层 / 独立窗口</div>
+            </div>
+            <div class="inline-flex items-center gap-[2px] p-[3px] rounded-[9px] bg-hover border border-solid border-line-strong flex-none" role="radiogroup" aria-label="文件预览方式">
+              <button
+                type="button"
+                class="h-[26px] px-[11px] border-0 rounded-[6px] text-[12px] cursor-pointer whitespace-nowrap transition-all duration-160 ease-xc"
+                :class="
+                  local.fileViewerMode !== 'floating'
+                    ? 'bg-ink-solid text-ink-inv fw-580 shadow-[0_1px_4px_rgba(0,0,0,0.24)]'
+                    : 'bg-transparent text-ink-2 font-medium hover:text-ink hover:bg-surface-2'
+                "
+                @click="local.fileViewerMode = 'docked'"
+              >
+                右侧内嵌
+              </button>
+              <button
+                type="button"
+                class="h-[26px] px-[11px] border-0 rounded-[6px] text-[12px] cursor-pointer whitespace-nowrap transition-all duration-160 ease-xc"
+                :class="
+                  local.fileViewerMode === 'floating'
+                    ? 'bg-ink-solid text-ink-inv fw-580 shadow-[0_1px_4px_rgba(0,0,0,0.24)]'
+                    : 'bg-transparent text-ink-2 font-medium hover:text-ink hover:bg-surface-2'
+                "
+                @click="local.fileViewerMode = 'floating'"
+              >
+                浮层窗口
               </button>
             </div>
           </section>

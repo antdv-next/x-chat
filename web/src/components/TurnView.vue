@@ -4,16 +4,18 @@ import type { ItemType as ActionItemType } from "@antdv-next/x";
 import { ReloadOutlined, WarningOutlined } from "@antdv-next/icons";
 import { Image } from "antdv-next";
 import { computed, h, ref } from "vue";
-import { store } from "../store";
+import { activeMeta, store } from "../store";
 import { stateForTurn } from "../botAvatar";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import { answerText, userText, type Segment, type Turn } from "../transcript";
+import { extractTurnDiffs } from "../turnDiffs";
 import type { Block } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import TaskDurationDivider, { type TaskRunStatus } from "./TaskDurationDivider.vue";
 import TextBlock from "./TextBlock.vue";
 import ToolTimeline from "./ToolTimeline.vue";
+import TurnDiffCard from "./TurnDiffCard.vue";
 
 const props = defineProps<{
   turn: Turn;
@@ -106,6 +108,8 @@ const botState = computed(() =>
 const toolCallCount = computed(() =>
   props.turn.segments.reduce((n, seg) => (seg.kind === "tools" ? n + seg.calls.length : n), 0),
 );
+
+const turnDiffFiles = computed(() => extractTurnDiffs(props.turn.segments, activeMeta.value?.cwd));
 
 const taskDurationMs = computed<number | undefined>(() => {
   const d = props.turn.end?.durationMs;
@@ -486,6 +490,7 @@ const actionItems = computed<ActionItemType[]>(() => {
                 v-if="block.kind === 'process'"
                 :segments="block.segments"
                 :live="streaming && block.isLast"
+                :turn-id="turn.id"
               />
               <div
                 v-else-if="block.kind === 'notice' && isSwitchNotice(block.text)"
@@ -529,6 +534,13 @@ const actionItems = computed<ActionItemType[]>(() => {
             <div v-else-if="turn.end?.stopReason === 'cancelled' && !streaming" class="notice flex items-center gap-[7px] text-[12.5px] text-ink-2 mt-[6px] mb-[10px]">
               已停止生成
             </div>
+
+            <!-- GPT-style end-of-turn edited files snapshot card -->
+            <TurnDiffCard
+              v-if="!streaming && turnDiffFiles.length > 0"
+              :turn-id="turn.id"
+              :files="turnDiffFiles"
+            />
           </div>
         </template>
 

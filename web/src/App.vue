@@ -17,7 +17,7 @@ import WorkspacePanel from "./components/WorkspacePanel.vue";
 import { api, inApp } from "./api";
 import { activeWorkspaceCwd, dispose, init, initEditorWindow, isDark, newConversation, openWorkspaceFile, openWorkspaceSearch, store, themeBackground } from "./store";
 import { antdThemeFor } from "./theme";
-import { isDetachedEditorWindow, useNativeEditorWindow } from "./workspaceEditor";
+import { editorDisplayMode, isDetachedEditorWindow, useNativeEditorWindow } from "./workspaceEditor";
 
 const theme = computed(() => antdThemeFor(isDark.value, themeBackground.value === "solid"));
 const textAreaConfig = { changeOnComposing: true };
@@ -240,7 +240,7 @@ onBeforeUnmount(() => {
                 <SettingsDialog v-model:open="store.settingsOpen" />
                 <BotsDialog v-model:open="store.botsOpen" />
                 <SpaceDialog v-model:open="store.spaceDialogOpen" />
-                <FloatingCodeWindow v-if="!useNativeEditorWindow" />
+                <FloatingCodeWindow v-if="editorDisplayMode === 'floating' && !useNativeEditorWindow" />
               </template>
             </template>
 

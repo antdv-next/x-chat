@@ -515,7 +515,7 @@ func sanitizeSessionTitle(raw string, isBot bool) string {
 			}
 		}
 	}
-	return oneLine(trimmed, 40)
+	return cleanTitle(trimmed, 120)
 }
 
 func (h *Host) ensureBotMapsLocked() {

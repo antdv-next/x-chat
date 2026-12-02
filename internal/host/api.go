@@ -451,7 +451,7 @@ func (a *API) Rename(id, title string) (Meta, error) {
 	if title == "" {
 		return Meta{}, errors.New("标题不能为空")
 	}
-	m, ok := a.h.store.update(id, func(m *Meta) { m.Title = oneLine(title, 60); m.TitleLocked = true })
+	m, ok := a.h.store.update(id, func(m *Meta) { m.Title = cleanTitle(title, 120); m.TitleLocked = true })
 	if !ok {
 		return Meta{}, errors.New("对话不存在")
 	}
