@@ -15,7 +15,7 @@
  * stdout carries protocol frames only — logs go to stderr.
  */
 import { existsSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, join, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import { createInterface } from "node:readline";
 import { version } from "../../package.json";
 import {
@@ -299,15 +299,20 @@ function fixPiAcpCommand(agent: AgentLaunch, env: Record<string, string>): void 
     .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
     .filter(Boolean);
   for (const dir of dirs) {
+    // A relative PATH entry would resolve against the sidecar's cwd, making
+    // the executed binary depend on where x-chat was launched from. Skip it.
+    if (!isAbsolute(dir)) continue;
     for (const name of ["pi.exe", "pi.cmd", "pi.bat"]) {
-      // Absolute so pi-acp resolves it from its own cwd, not the sidecar's.
-      const candidate = resolve(dir, name);
+      const candidate = join(dir, name);
       try {
         if (!statSync(candidate).isFile()) continue;
       } catch {
         continue;
       }
-      env.PI_ACP_PI_COMMAND = candidate;
+      // Only the native exe needs the override. For .cmd/.bat, pi-acp's
+      // default already resolves the same PATH entry, and passing a path with
+      // spaces could break its shell launch.
+      if (name === "pi.exe") env.PI_ACP_PI_COMMAND = candidate;
       return;
     }
   }
