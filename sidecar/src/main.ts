@@ -176,6 +176,8 @@ interface Live {
   watchdog: { timer: NodeJS.Timeout; stage: 1 | 2 } | null;
   /** True between an accepted prompt and its turn_end, for the silence watchdog. */
   turnActive: boolean;
+  /** Latest config options pushed by the agent, used to confirm an applied-but-rejected setConfig. */
+  lastConfigOptions?: unknown[];
 }
 
 const adapters = new Map<
@@ -480,6 +482,13 @@ function pump(live: Live): void {
       for await (const event of live.session.events) {
         if (event.type === "raw") {
           const update = event.update as Record<string, unknown> | null;
+          if (
+            update?.sessionUpdate === "config_option_update" &&
+            Array.isArray(update.configOptions) &&
+            update.configOptions.length
+          ) {
+            live.lastConfigOptions = update.configOptions;
+          }
           const end = update?.[TURN_END] as Record<string, unknown> | undefined;
           if (end) {
             disarmWatchdog(live);
@@ -556,6 +565,44 @@ function liveOf(params: Record<string, unknown> | undefined): Live {
   const live = lives.get(key);
   if (!live) throw new AdapterError("unknown", `会话未连接：${key}`);
   return live;
+}
+
+function configOptionValue(options: unknown[] | undefined, configId: string): string | undefined {
+  if (!options) return undefined;
+  for (const raw of options) {
+    if (!raw || typeof raw !== "object" || !("id" in raw) || raw.id !== configId) continue;
+    const current = "currentValue" in raw ? raw.currentValue : undefined;
+    return current == null ? "" : String(current);
+  }
+  return undefined;
+}
+
+/**
+ * Some agents (notably oh-my-pi) apply a config option, push config_option_update,
+ * and only then reject the set_config_option RPC. The request is effectively
+ * satisfied, so reporting an error would leave the UI showing a model the host
+ * never persisted. Wait briefly for the pushed update and return it.
+ *
+ * `before` is the value when the request started: re-selecting the active value
+ * is a no-op, and an error there is real even though the values match.
+ */
+async function appliedConfigOptions(
+  live: Live,
+  configId: string,
+  value: unknown,
+  before: string,
+): Promise<unknown[] | undefined> {
+  const want = value == null ? "" : String(value);
+  if (want === "" || want === before) return undefined;
+  if (configOptionValue(live.lastConfigOptions, configId) === want) return live.lastConfigOptions;
+  const deadline = Date.now() + 300;
+  while (Date.now() < deadline) {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, 25);
+    await promise;
+    if (configOptionValue(live.lastConfigOptions, configId) === want) return live.lastConfigOptions;
+  }
+  return undefined;
 }
 
 function describeSession(session: AcpSession, caps: AgentCapabilities, resumed: boolean) {
@@ -684,9 +731,13 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       watchdog: null,
       turnActive: false,
     };
+    // Seed from the session's own options so the "applied before the error"
+    // check compares against what the agent really reports, not an empty set.
+    const described = describeSession(session, caps, resumed);
+    live.lastConfigOptions = described.configOptions;
     lives.set(key, live);
     pump(live);
-    return describeSession(session, caps, resumed);
+    return described;
   },
 
   async prompt(params) {
@@ -799,10 +850,23 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       typeof value === "boolean"
         ? { sessionId: live.session.id, configId, type: "boolean" as const, value }
         : { sessionId: live.session.id, configId, value: String(value) };
-    const response = await live.session.setConfigOption(request);
-    const configOptions = (response as { configOptions?: unknown[] }).configOptions ?? [];
-    enqueue(live, { type: "config_update", configOptions } as never);
-    flush(live);
+    const before = configOptionValue(live.lastConfigOptions, configId) ?? "";
+    let configOptions: unknown[] = [];
+    try {
+      const response = await live.session.setConfigOption(request);
+      if (Array.isArray(response.configOptions)) configOptions = response.configOptions;
+    } catch (error) {
+      const applied = await appliedConfigOptions(live, configId, value, before);
+      if (!applied) throw error;
+      configOptions = applied;
+    }
+    // An empty list means the agent omitted configOptions from its response;
+    // pushing it would clear every option in the host's live state.
+    if (configOptions.length) {
+      live.lastConfigOptions = configOptions;
+      enqueue(live, { type: "config_update", configOptions } as never);
+      flush(live);
+    }
     return { configOptions };
   },
 
@@ -899,9 +963,38 @@ function promptErrorOf(result: unknown): string | undefined {
   return undefined;
 }
 
+/** Keep error frames bounded: some agents put a whole HTTP body or stack in `details`. */
+const MAX_ERROR_TEXT = 1200;
+
+/**
+ * Preserve the JSON-RPC error code. Callers need it to tell "the agent applied
+ * the change but answered -32603" apart from a genuine failure; matching on the
+ * message text breaks as soon as an agent localizes or wraps it.
+ */
+function errorCode(error: unknown): string {
+  if (error && typeof error === "object" && "code" in error) {
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "number") return code === -32603 ? "internal_error" : String(code);
+    if (typeof code === "string" && code) return code;
+  }
+  return "unknown";
+}
+
 function errorFrame(id: number, error: unknown) {
   if (error instanceof AdapterError) return { id, error: { message: error.message, code: error.code } };
-  return { id, error: { message: error instanceof Error ? error.message : String(error), code: "unknown" } };
+  const message = error instanceof Error ? error.message : String(error);
+  // ACP agents answer thrown handlers with a generic JSON-RPC "Internal error";
+  // the useful text is in error.data.details. Surface it instead of losing it.
+  let detail = "";
+  if (error && typeof error === "object" && "data" in error) {
+    const data = error.data;
+    if (data && typeof data === "object" && "details" in data && typeof data.details === "string") {
+      detail = data.details.trim();
+    }
+  }
+  const text = detail && detail !== message ? `${message}: ${detail}` : message;
+  const bounded = text.length > MAX_ERROR_TEXT ? `${text.slice(0, MAX_ERROR_TEXT)}…` : text;
+  return { id, error: { message: bounded, code: errorCode(error) } };
 }
 
 function serve(): void {

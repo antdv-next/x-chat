@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -289,7 +290,16 @@ func (a *API) SetConfig(ctx context.Context, id, configID string, value any) err
 	prevOpts := a.h.liveState(id).ConfigOptions
 	prevVal := currentConfigOptionValue(configID, prevOpts)
 	if err := a.h.callLive(ctx, id, "setConfig", map[string]any{"configId": configID, "value": value}); err != nil {
-		return err
+		// Host-side fallback only: the sidecar waits for the agent's
+		// config_option_update before it surfaces the error, so the main check
+		// lives there (appliedConfigOptions). This still guards a rejected RPC
+		// whose applied value reached live state through another route. Keep
+		// the choice only when the live options actually moved to the requested
+		// value; a request for the value that was already selected just
+		// re-selects a no-op and must still surface its error.
+		if !configSwitchApplied(err, configID, prevVal, configValueString(value), a.h.liveState(id).ConfigOptions) {
+			return err
+		}
 	}
 	// ACP keeps config options in the session only. Remember the model choice
 	// on the conversation so open() can re-apply it after a restart or resume.
@@ -334,16 +344,46 @@ func isModelConfigOption(configID string, options []any) bool {
 	return strings.Contains(strings.ToLower(configID), "model")
 }
 
+// configSwitchApplied reports whether a failed setConfig is safe to treat as
+// applied: the agent answered with an internal error, yet the live options now
+// show the requested value and it differs from the value before the request.
+// The "differs" check matters: agents reject re-selecting the current model
+// (missing provider auth, for example) and that failure is real.
+func configSwitchApplied(err error, configID, before, requested string, opts []any) bool {
+	if requested == "" || requested == before {
+		return false
+	}
+	var rpcErr *RPCError
+	if !errors.As(err, &rpcErr) || rpcErr.Code != "internal_error" {
+		return false
+	}
+	return currentConfigOptionValue(configID, opts) == requested
+}
+
+// configValueString normalizes an ACP config value for comparison. ACP uses
+// strings for select options and booleans for toggles, so both sides of a
+// comparison must render them the same way.
+func configValueString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return x
+	case bool:
+		return strconv.FormatBool(x)
+	case float64:
+		return strconv.FormatFloat(x, 'f', -1, 64)
+	}
+	return fmt.Sprint(v)
+}
+
 func currentConfigOptionValue(configID string, options []any) string {
 	for _, raw := range options {
 		opt, ok := raw.(map[string]any)
 		if !ok || opt["id"] != configID {
 			continue
 		}
-		if cur, ok := opt["currentValue"].(string); ok {
-			return cur
-		}
-		break
+		return configValueString(opt["currentValue"])
 	}
 	return ""
 }
