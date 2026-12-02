@@ -392,7 +392,7 @@ func normalizeBots(bots []Bot) ([]Bot, error) {
 // so the host must use the same effective policy instead of the global setting.
 func isPiAgentID(id string) bool {
 	id = strings.ToLower(strings.TrimSpace(id))
-	return id == "pi" || id == "omp" || strings.Contains(id, "oh-my-pi")
+	return id == "pi" || id == "omp" || id == "oh-my-pi"
 }
 
 func (h *Host) effectiveAutoAllow(m Meta) bool {

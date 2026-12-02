@@ -853,8 +853,8 @@ export function currentPermissionMode(): PermissionMode {
 
 /** Pi / Oh My Pi only supports full access; the host forces the same policy. */
 export function isPiAgent(agentId: string): boolean {
-  const id = (agentId ?? "").toLowerCase();
-  return id === "pi" || id === "omp" || id.includes("oh-my-pi");
+  const id = (agentId ?? "").trim().toLowerCase();
+  return id === "pi" || id === "omp" || id === "oh-my-pi";
 }
 
 export interface WorktreeLaunchOptions {

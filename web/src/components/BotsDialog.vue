@@ -936,7 +936,7 @@ async function revealBotDir() {
                       :key="opt.value"
                       type="button"
                       :disabled="piAgent"
-                      class="h-[23px] px-2.5 border-0 rounded-[5px] text-[11.5px] cursor-pointer whitespace-nowrap transition-colors"
+                      class="h-[23px] px-2.5 border-0 rounded-[5px] text-[11.5px] cursor-pointer whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-60"
                       :class="
                         permissionPolicy === opt.value
                           ? 'bg-ink-solid text-ink-inv fw-560'
