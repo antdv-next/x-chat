@@ -482,7 +482,11 @@ function pump(live: Live): void {
       for await (const event of live.session.events) {
         if (event.type === "raw") {
           const update = event.update as Record<string, unknown> | null;
-          if (update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) {
+          if (
+            update?.sessionUpdate === "config_option_update" &&
+            Array.isArray(update.configOptions) &&
+            update.configOptions.length
+          ) {
             live.lastConfigOptions = update.configOptions;
           }
           const end = update?.[TURN_END] as Record<string, unknown> | undefined;

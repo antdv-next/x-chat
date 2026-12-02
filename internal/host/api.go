@@ -290,11 +290,13 @@ func (a *API) SetConfig(ctx context.Context, id, configID string, value any) err
 	prevOpts := a.h.liveState(id).ConfigOptions
 	prevVal := currentConfigOptionValue(configID, prevOpts)
 	if err := a.h.callLive(ctx, id, "setConfig", map[string]any{"configId": configID, "value": value}); err != nil {
-		// Some agents apply the option, push config_option_update, then reject
-		// the RPC as an internal error. Keep the choice only when the live
-		// options actually moved to the requested value; a request for the
-		// value that was already selected just re-selects a no-op and must
-		// still surface its error.
+		// Host-side fallback only: the sidecar waits for the agent's
+		// config_option_update before it surfaces the error, so the main check
+		// lives there (appliedConfigOptions). This still guards a rejected RPC
+		// whose applied value reached live state through another route. Keep
+		// the choice only when the live options actually moved to the requested
+		// value; a request for the value that was already selected just
+		// re-selects a no-op and must still surface its error.
 		if !configSwitchApplied(err, configID, prevVal, configValueString(value), a.h.liveState(id).ConfigOptions) {
 			return err
 		}
