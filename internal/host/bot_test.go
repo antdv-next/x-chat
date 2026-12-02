@@ -244,6 +244,13 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 	if h.effectiveAutoAllow(Meta{AgentID: "codex"}) != false {
 		t.Fatalf("codex should follow global false")
 	}
+	// Only built-in ids are forced. "omp" is Oh My Pi's binary name, and ids
+	// that merely contain or case-shift a built-in id belong to custom agents.
+	for _, id := range []string{"omp", "PI", "Oh-My-Pi", "my-oh-my-pi-fork"} {
+		if h.effectiveAutoAllow(Meta{AgentID: id}) != false {
+			t.Fatalf("custom agent id %q must not force full access", id)
+		}
+	}
 	// Pi only supports full access, so even an explicit per-bot "ask" cannot
 	// be honored; the composer shows the same thing.
 	if h.effectiveAutoAllow(Meta{BotID: "bot-pi", AgentID: "pi"}) != true {
@@ -271,6 +278,22 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 	saved.Bots[0].Schedule = "every 5s"
 	if _, err := api.SaveSettings(saved); err == nil {
 		t.Fatalf("expected invalid schedule error")
+	}
+
+	// A custom agent may not reuse a reserved Pi id (case-insensitively);
+	// "omp" is the binary name, not a built-in agent id, so it stays legal.
+	saved.AutoAllow = false
+	saved.Bots[0].Schedule = "daily 09:00"
+	saved.CustomAgents = []CustomAgent{{ID: "PI", Name: "Fake Pi", Command: "sh"}}
+	if _, err := api.SaveSettings(saved); err == nil || !strings.Contains(err.Error(), "内置 Agent") {
+		t.Fatalf("expected reserved id error, got %v", err)
+	}
+	saved.CustomAgents = []CustomAgent{{ID: "omp", Name: "My OMP", Command: "sh"}}
+	if _, err := api.SaveSettings(saved); err != nil {
+		t.Fatalf("omp is not reserved: %v", err)
+	}
+	if h.effectiveAutoAllow(Meta{AgentID: "omp"}) != false {
+		t.Fatalf("custom omp agent should keep its own policy")
 	}
 }
 
@@ -502,4 +525,3 @@ func TestSanitizeSessionTitleAndHealOnLoad(t *testing.T) {
 		t.Fatalf("expected openStore to heal corrupted bot title, got %q", healed.Title)
 	}
 }
-

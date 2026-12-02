@@ -450,6 +450,13 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 		if c.ID == "" {
 			c.ID = "custom-" + newID()
 		}
+		// Reserved Pi ids carry a forced permission policy; a custom agent
+		// reusing one (even case-insensitively) would silently inherit it.
+		for _, reserved := range piAgentIDs {
+			if strings.EqualFold(c.ID, reserved) {
+				return Settings{}, fmt.Errorf("自定义 Agent 的 ID 不能使用内置 Agent 的 ID：%s", c.ID)
+			}
+		}
 		if strings.TrimSpace(c.Command) == "" {
 			return Settings{}, errors.New("自定义 agent 需要填写启动命令")
 		}
@@ -475,24 +482,49 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	h.scMu.Unlock()
 	if sc != nil && sc.alive() {
 		go func() {
+			// Broadcast the global value first: one call reaches every live
+			// session, so tightening (true -> false) is fail-safe even if a
+			// later per-session call times out. Sessions whose effective
+			// policy differs (Pi, bot/space overrides) are corrected below.
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			// Push each live session its own effective value. Broadcasting one
-			// global value first would overwrite Pi's forced full access and
-			// the space policies until the per-session pass ran.
+			if err := sc.call(ctx, "setAutoAllow", map[string]any{"autoAllow": s.AutoAllow}, nil); err != nil {
+				logf("broadcast autoAllow=%v: %v", s.AutoAllow, err)
+			}
+			cancel()
+
+			type sessionPolicy struct {
+				id    string
+				allow bool
+			}
 			h.liveMu.Lock()
 			liveIDs := make([]string, 0, len(h.lives))
 			for id := range h.lives {
 				liveIDs = append(liveIDs, id)
 			}
 			h.liveMu.Unlock()
+			policies := make([]sessionPolicy, 0, len(liveIDs))
 			for _, id := range liveIDs {
 				if m, ok := h.store.meta(id); ok {
-					_ = sc.call(ctx, "setAutoAllow", map[string]any{"key": id, "autoAllow": h.effectiveAutoAllow(m)}, nil)
+					policies = append(policies, sessionPolicy{id: id, allow: h.effectiveAutoAllow(m)})
+				}
+			}
+			// Apply tightening (false) before widening: a timed-out call must
+			// not leave a session auto-approving while the UI shows "ask".
+			for _, allow := range []bool{false, true} {
+				for _, p := range policies {
+					if p.allow != allow || allow == s.AutoAllow {
+						continue
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					err := sc.call(ctx, "setAutoAllow", map[string]any{"key": p.id, "autoAllow": allow}, nil)
+					cancel()
+					if err != nil {
+						logf("setAutoAllow for %s: %v", p.id, err)
+					}
 				}
 			}
 			for _, sp := range h.spaces.list() {
-				h.applySpaceAutoAllow(ctx, sp)
+				h.applySpaceAutoAllow(sp)
 			}
 		}()
 	}

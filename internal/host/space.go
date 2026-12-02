@@ -1655,21 +1655,25 @@ func (h *Host) effectiveSpaceAutoAllow(sp Space, bot Bot) bool {
 
 func (h *Host) applySpaceAutoAllowLive(sp Space) {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		h.applySpaceAutoAllow(ctx, sp)
+		h.applySpaceAutoAllow(sp)
 	}()
 }
 
 // applySpaceAutoAllow pushes the space policy to its live member sessions.
-func (h *Host) applySpaceAutoAllow(ctx context.Context, sp Space) {
+// Each call gets its own deadline so one busy member cannot starve the rest.
+func (h *Host) applySpaceAutoAllow(sp Space) {
 	h.scMu.Lock()
 	sc := h.sc
 	h.scMu.Unlock()
 	if sc == nil || !sc.alive() {
 		return
 	}
-	type liveRef struct{ sessionID, botID string }
+	type liveRef struct {
+		sessionID string
+		botID     string
+		allow     bool
+		ok        bool
+	}
 	h.spaceMu.Lock()
 	prefix := sp.ID + "/"
 	var liveBots []liveRef
@@ -1685,13 +1689,29 @@ func (h *Host) applySpaceAutoAllow(ctx context.Context, sp Space) {
 	if len(liveBots) == 0 {
 		return
 	}
-	for _, ref := range liveBots {
-		if bot, _, _, ok := h.resolveSpaceActor(sp, ref.botID); ok {
-			eff := h.effectiveSpaceAutoAllow(sp, bot)
-			_ = sc.call(ctx, "setAutoAllow", map[string]any{
-				"key":       spaceSessionKey(sp.ID, ref.sessionID, ref.botID),
-				"autoAllow": eff,
+	for i := range liveBots {
+		if bot, _, _, ok := h.resolveSpaceActor(sp, liveBots[i].botID); ok {
+			liveBots[i].allow = h.effectiveSpaceAutoAllow(sp, bot)
+			liveBots[i].ok = true
+		}
+	}
+	// Apply tightening (false) before widening: a timed-out call must not
+	// leave a session auto-approving while the UI shows "ask".
+	for _, allow := range []bool{false, true} {
+		for _, ref := range liveBots {
+			if !ref.ok || ref.allow != allow {
+				continue
+			}
+			key := spaceSessionKey(sp.ID, ref.sessionID, ref.botID)
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			err := sc.call(ctx, "setAutoAllow", map[string]any{
+				"key":       key,
+				"autoAllow": allow,
 			}, nil)
+			cancel()
+			if err != nil {
+				logf("set space autoAllow for %s: %v", key, err)
+			}
 		}
 	}
 }

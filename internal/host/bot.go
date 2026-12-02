@@ -387,12 +387,22 @@ func normalizeBots(bots []Bot) ([]Bot, error) {
 	return out, nil
 }
 
+// piAgentIDs are the built-in agents whose UI only offers full access. Match
+// exactly: "omp" is Oh My Pi's binary name, not an agent id, and custom agents
+// (including ones named "PI" or "Oh-My-Pi") must keep their own policy.
+var piAgentIDs = []string{"pi", "oh-my-pi"}
+
 // isPiAgentID reports whether an agent only supports full access. The UI
 // forces Pi / Oh My Pi to "full access" and offers no other permission mode,
 // so the host must use the same effective policy instead of the global setting.
 func isPiAgentID(id string) bool {
-	id = strings.ToLower(strings.TrimSpace(id))
-	return id == "pi" || id == "omp" || id == "oh-my-pi"
+	id = strings.TrimSpace(id)
+	for _, reserved := range piAgentIDs {
+		if id == reserved {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Host) effectiveAutoAllow(m Meta) bool {
