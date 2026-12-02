@@ -222,12 +222,13 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 		{Name: "Inherit", AgentID: "codex", Schedule: "daily 09:00", Enabled: true},
 		{ID: "bot-allow", Name: "Auto", AgentID: "codex", AutoAllow: &allowTrue},
 		{ID: "bot-deny", Name: "Strict", AgentID: "codex", AutoAllow: &allowFalse},
+		{ID: "bot-pi", Name: "Pi", AgentID: "pi", AutoAllow: &allowFalse},
 	}
 	saved, err := api.SaveSettings(s)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(saved.Bots) != 3 || !strings.HasPrefix(saved.Bots[0].ID, "bot-") {
+	if len(saved.Bots) != 4 || !strings.HasPrefix(saved.Bots[0].ID, "bot-") {
 		t.Fatalf("unexpected saved bots: %+v", saved.Bots)
 	}
 
@@ -236,6 +237,30 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 	}
 	if h.effectiveAutoAllow(Meta{BotID: "bot-allow"}) != true {
 		t.Fatalf("bot-allow should override global false -> true")
+	}
+	if h.effectiveAutoAllow(Meta{AgentID: "oh-my-pi"}) != true {
+		t.Fatalf("oh-my-pi should force full access")
+	}
+	if h.effectiveAutoAllow(Meta{AgentID: "codex"}) != false {
+		t.Fatalf("codex should follow global false")
+	}
+	// Only built-in ids are forced. "omp" is Oh My Pi's binary name, and ids
+	// that merely contain or case-shift a built-in id belong to custom agents.
+	for _, id := range []string{"omp", "PI", "Oh-My-Pi", "my-oh-my-pi-fork"} {
+		if h.effectiveAutoAllow(Meta{AgentID: id}) != false {
+			t.Fatalf("custom agent id %q must not force full access", id)
+		}
+	}
+	// Pi only supports full access, so even an explicit per-bot "ask" cannot
+	// be honored; the composer shows the same thing.
+	if h.effectiveAutoAllow(Meta{BotID: "bot-pi", AgentID: "pi"}) != true {
+		t.Fatalf("pi bot should force full access over its per-bot policy")
+	}
+	if h.effectiveSpaceAutoAllow(Space{AutoAllow: &allowFalse}, Bot{AgentID: "oh-my-pi"}) != true {
+		t.Fatalf("oh-my-pi in a space should force full access")
+	}
+	if h.effectiveSpaceAutoAllow(Space{AutoAllow: &allowFalse}, Bot{AgentID: "codex"}) != false {
+		t.Fatalf("codex in a space should follow the space policy")
 	}
 
 	saved.AutoAllow = true
@@ -253,6 +278,37 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 	saved.Bots[0].Schedule = "every 5s"
 	if _, err := api.SaveSettings(saved); err == nil {
 		t.Fatalf("expected invalid schedule error")
+	}
+
+	// A custom agent may not reuse a reserved Pi id (case-insensitively);
+	// "omp" is the binary name, not a built-in agent id, so it stays legal.
+	saved.AutoAllow = false
+	saved.Bots[0].Schedule = "daily 09:00"
+	saved.CustomAgents = []CustomAgent{{ID: "PI", Name: "Fake Pi", Command: "sh"}}
+	if _, err := api.SaveSettings(saved); err == nil || !strings.Contains(err.Error(), "内置 Agent") {
+		t.Fatalf("expected reserved id error, got %v", err)
+	}
+	saved.CustomAgents = []CustomAgent{{ID: "omp", Name: "My OMP", Command: "sh"}}
+	if _, err := api.SaveSettings(saved); err != nil {
+		t.Fatalf("omp is not reserved: %v", err)
+	}
+	if h.effectiveAutoAllow(Meta{AgentID: "omp"}) != false {
+		t.Fatalf("custom omp agent should keep its own policy")
+	}
+
+	// Settings written by an older version may already contain a reserved id.
+	// Those stay savable, while a newly introduced collision is still rejected.
+	legacy := h.getSettings()
+	legacy.CustomAgents = append(legacy.CustomAgents, CustomAgent{ID: "PI", Name: "Legacy Pi", Command: "sh"})
+	h.settingsMu.Lock()
+	h.settings = legacy
+	h.settingsMu.Unlock()
+	if _, err := api.SaveSettings(legacy); err != nil {
+		t.Fatalf("legacy reserved id must stay savable: %v", err)
+	}
+	legacy.CustomAgents = append(legacy.CustomAgents, CustomAgent{ID: "oh-my-pi", Name: "New Pi", Command: "sh"})
+	if _, err := api.SaveSettings(legacy); err == nil || !strings.Contains(err.Error(), "内置 Agent") {
+		t.Fatalf("new reserved id must still be rejected, got %v", err)
 	}
 }
 
@@ -484,4 +540,3 @@ func TestSanitizeSessionTitleAndHealOnLoad(t *testing.T) {
 		t.Fatalf("expected openStore to heal corrupted bot title, got %q", healed.Title)
 	}
 }
-

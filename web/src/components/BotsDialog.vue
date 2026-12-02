@@ -16,7 +16,7 @@ import { App, Button, Input, Modal, Popover, Select, Tooltip, message } from "an
 import { computed, ref, watch } from "vue";
 import { api, inApp } from "../api";
 import { getBotPreset, makeBotAvatar, randomBotAvatar, resolveBotAvatar } from "../botAvatar";
-import { openBotChat, probeModels, refreshAgents, saveSettings, select, store } from "../store";
+import { isPiAgent, openBotChat, probeModels, refreshAgents, saveSettings, select, store } from "../store";
 import type { Bot, BotFiles, ConfigSelectOption, Meta } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import BotAvatarPicker from "./BotAvatarPicker.vue";
@@ -251,8 +251,11 @@ const modelSelectOptions = computed(() => [
 ]);
 const probingCurrentModel = computed(() => Boolean(draft.value?.agentId && store.probingModels[draft.value.agentId]));
 
+const piAgent = computed(() => isPiAgent(draft.value?.agentId ?? ""));
+
 const permissionPolicy = computed<PermissionPolicy>({
   get() {
+    if (piAgent.value) return "allow";
     if (!draft.value || draft.value.autoAllow == null) return "inherit";
     return draft.value.autoAllow ? "allow" : "ask";
   },
@@ -268,7 +271,7 @@ const advancedSummary = computed(() => {
   const matched = val ? modelMeta.value.options.find((o) => o.value === val) : null;
   const modelLabel = matched?.label || val || "跟随 Agent 模型";
   const permLabel =
-    draft.value.autoAllow === true
+    piAgent.value || draft.value.autoAllow === true
       ? "完全权限"
       : draft.value.autoAllow === false
         ? "人工确认"
@@ -921,25 +924,29 @@ async function revealBotDir() {
 
               <div class="flex items-center justify-between gap-2">
                 <span class="text-[12px] text-ink-2">权限模式</span>
-                <div class="inline-flex items-center gap-[2px] p-[2px] rounded-[7px] bg-modal border border-solid border-line-strong">
-                  <button
-                    v-for="opt in [
-                      { value: 'allow', label: '完全权限' },
-                      { value: 'ask', label: '人工确认' },
-                      { value: 'inherit', label: '跟随全局' },
-                    ]"
-                    :key="opt.value"
-                    type="button"
-                    class="h-[23px] px-2.5 border-0 rounded-[5px] text-[11.5px] cursor-pointer whitespace-nowrap transition-colors"
-                    :class="
-                      permissionPolicy === opt.value
-                        ? 'bg-ink-solid text-ink-inv fw-560'
-                        : 'bg-transparent text-ink-2 hover:text-ink'
-                    "
-                    @click="permissionPolicy = opt.value as PermissionPolicy"
-                  >
-                    {{ opt.label }}
-                  </button>
+                <div class="flex items-center gap-2">
+                  <span v-if="piAgent" class="text-[11px] text-ink-3">仅支持完全访问</span>
+                  <div class="inline-flex items-center gap-[2px] p-[2px] rounded-[7px] bg-modal border border-solid border-line-strong">
+                    <button
+                      v-for="opt in [
+                        { value: 'allow', label: '完全权限' },
+                        { value: 'ask', label: '人工确认' },
+                        { value: 'inherit', label: '跟随全局' },
+                      ]"
+                      :key="opt.value"
+                      type="button"
+                      :disabled="piAgent"
+                      class="h-[23px] px-2.5 border-0 rounded-[5px] text-[11.5px] cursor-pointer whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-60"
+                      :class="
+                        permissionPolicy === opt.value
+                          ? 'bg-ink-solid text-ink-inv fw-560'
+                          : 'bg-transparent text-ink-2 hover:text-ink'
+                      "
+                      @click="permissionPolicy = opt.value as PermissionPolicy"
+                    >
+                      {{ opt.label }}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
