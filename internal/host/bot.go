@@ -405,6 +405,19 @@ func isPiAgentID(id string) bool {
 	return false
 }
 
+// isReservedPiAgentID reports whether id collides with a built-in Pi agent id
+// ignoring case. New custom agents may not use these ids; settings saved by
+// older versions may already contain one, see SaveSettings.
+func isReservedPiAgentID(id string) bool {
+	id = strings.TrimSpace(id)
+	for _, reserved := range piAgentIDs {
+		if strings.EqualFold(id, reserved) {
+			return true
+		}
+	}
+	return false
+}
+
 func (h *Host) effectiveAutoAllow(m Meta) bool {
 	// Pi / Oh My Pi only supports full access. The composer offers no other
 	// mode for it, so forcing the policy here keeps the visible mode and the

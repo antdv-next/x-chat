@@ -445,17 +445,22 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	if s.ConversationGroupBy != "project" {
 		s.ConversationGroupBy = "time"
 	}
+	// Older versions allowed custom agent ids that now collide with a built-in
+	// Pi id. Keep those savable so an unrelated settings change is not blocked;
+	// only a newly introduced collision is rejected.
+	legacyCustomIDs := map[string]bool{}
+	for _, c := range h.getSettings().CustomAgents {
+		legacyCustomIDs[strings.ToLower(strings.TrimSpace(c.ID))] = true
+	}
 	for i, c := range s.CustomAgents {
 		c.ID = strings.TrimSpace(c.ID)
 		if c.ID == "" {
 			c.ID = "custom-" + newID()
 		}
-		// Reserved Pi ids carry a forced permission policy; a custom agent
+		// Reserved Pi ids carry a forced permission policy; a new custom agent
 		// reusing one (even case-insensitively) would silently inherit it.
-		for _, reserved := range piAgentIDs {
-			if strings.EqualFold(c.ID, reserved) {
-				return Settings{}, fmt.Errorf("自定义 Agent 的 ID 不能使用内置 Agent 的 ID：%s", c.ID)
-			}
+		if isReservedPiAgentID(c.ID) && !legacyCustomIDs[strings.ToLower(c.ID)] {
+			return Settings{}, fmt.Errorf("自定义 Agent 的 ID 不能使用内置 Agent 的 ID：%s", c.ID)
 		}
 		if strings.TrimSpace(c.Command) == "" {
 			return Settings{}, errors.New("自定义 agent 需要填写启动命令")
@@ -482,13 +487,15 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	h.scMu.Unlock()
 	if sc != nil && sc.alive() {
 		go func() {
-			// Broadcast the global value first: one call reaches every live
-			// session, so tightening (true -> false) is fail-safe even if a
-			// later per-session call times out. Sessions whose effective
-			// policy differs (Pi, bot/space overrides) are corrected below.
+			// Reset every live session to "ask" first. The broadcast must never
+			// widen: a bot or space session explicitly set to "ask" would
+			// auto-approve until its correction lands, and a timed-out
+			// correction would leave it that way. Resetting is also fail-safe:
+			// if a per-session call times out, the session keeps asking instead
+			// of auto-approving while the UI shows "ask".
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			if err := sc.call(ctx, "setAutoAllow", map[string]any{"autoAllow": s.AutoAllow}, nil); err != nil {
-				logf("broadcast autoAllow=%v: %v", s.AutoAllow, err)
+			if err := sc.call(ctx, "setAutoAllow", map[string]any{"autoAllow": false}, nil); err != nil {
+				logf("broadcast autoAllow=false: %v", err)
 			}
 			cancel()
 
@@ -508,11 +515,12 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 					policies = append(policies, sessionPolicy{id: id, allow: h.effectiveAutoAllow(m)})
 				}
 			}
-			// Apply tightening (false) before widening: a timed-out call must
-			// not leave a session auto-approving while the UI shows "ask".
+			// Re-apply each session's effective policy (Pi, bot overrides),
+			// tightening (false) before widening (true). The false pass also
+			// repairs any session the broadcast did not reach in time.
 			for _, allow := range []bool{false, true} {
 				for _, p := range policies {
-					if p.allow != allow || allow == s.AutoAllow {
+					if p.allow != allow {
 						continue
 					}
 					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)

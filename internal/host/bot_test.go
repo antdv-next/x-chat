@@ -295,6 +295,21 @@ func TestEffectiveAutoAllowAndSettingsBots(t *testing.T) {
 	if h.effectiveAutoAllow(Meta{AgentID: "omp"}) != false {
 		t.Fatalf("custom omp agent should keep its own policy")
 	}
+
+	// Settings written by an older version may already contain a reserved id.
+	// Those stay savable, while a newly introduced collision is still rejected.
+	legacy := h.getSettings()
+	legacy.CustomAgents = append(legacy.CustomAgents, CustomAgent{ID: "PI", Name: "Legacy Pi", Command: "sh"})
+	h.settingsMu.Lock()
+	h.settings = legacy
+	h.settingsMu.Unlock()
+	if _, err := api.SaveSettings(legacy); err != nil {
+		t.Fatalf("legacy reserved id must stay savable: %v", err)
+	}
+	legacy.CustomAgents = append(legacy.CustomAgents, CustomAgent{ID: "oh-my-pi", Name: "New Pi", Command: "sh"})
+	if _, err := api.SaveSettings(legacy); err == nil || !strings.Contains(err.Error(), "内置 Agent") {
+		t.Fatalf("new reserved id must still be rejected, got %v", err)
+	}
 }
 
 func TestBotOwnWorkspaceDoesNotMutateUserDefaultsAndReentrancy(t *testing.T) {
