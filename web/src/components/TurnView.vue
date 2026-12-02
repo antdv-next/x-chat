@@ -9,8 +9,9 @@ import { stateForTurn } from "../botAvatar";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import { answerText, userText, type Segment, type Turn } from "../transcript";
 import { extractTurnDiffs } from "../turnDiffs";
-import type { Block } from "../types";
+import type { Block, PlanEntry } from "../types";
 import BotAvatar from "./BotAvatar.vue";
+import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import TaskDurationDivider, { type TaskRunStatus } from "./TaskDurationDivider.vue";
 import TextBlock from "./TextBlock.vue";
@@ -135,6 +136,7 @@ const showTaskDuration = computed(() => {
 });
 
 type RenderBlock =
+  | { kind: "plan"; id: string; entries: PlanEntry[] }
   | { kind: "process"; id: string; segments: Segment[]; isLast: boolean }
   | { kind: "text"; id: string; text: string; isLast: boolean }
   | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; agentId?: string; agentName?: string };
@@ -282,8 +284,13 @@ const renderBlocks = computed<RenderBlock[]>(() => {
   const segs = props.turn.segments;
   const blocks: RenderBlock[] = [];
   let buf: Segment[] = [];
+  let pendingPlan: { id: string; entries: PlanEntry[] } | null = null;
 
   const flushBuf = (isLast: boolean) => {
+    if (pendingPlan) {
+      blocks.push({ kind: "plan", id: pendingPlan.id, entries: pendingPlan.entries });
+      pendingPlan = null;
+    }
     if (!buf.length) return;
     blocks.push({ kind: "process", id: `proc-${buf[0].id}`, segments: buf, isLast });
     buf = [];
@@ -291,8 +298,12 @@ const renderBlocks = computed<RenderBlock[]>(() => {
 
   for (let i = leadingSwitchCount.value; i < segs.length; i++) {
     const seg = segs[i];
-    if (seg.kind === "thought" || seg.kind === "tools" || seg.kind === "plan") {
+    if (seg.kind === "thought" || seg.kind === "tools") {
       buf.push(seg);
+    } else if (seg.kind === "plan") {
+      if (seg.entries.length > 0) {
+        pendingPlan = { id: seg.id, entries: seg.entries };
+      }
     } else if (seg.kind === "text") {
       flushBuf(false);
       blocks.push({ kind: "text", id: seg.id, text: seg.text, isLast: i === segs.length - 1 });
@@ -486,11 +497,14 @@ const actionItems = computed<ActionItemType[]>(() => {
         <template #content>
           <div class="min-w-0">
             <template v-for="block in renderBlocks" :key="block.id">
+              <PlanCard
+                v-if="block.kind === 'plan'"
+                :entries="block.entries"
+              />
               <ToolTimeline
-                v-if="block.kind === 'process'"
+                v-else-if="block.kind === 'process'"
                 :segments="block.segments"
                 :live="streaming && block.isLast"
-                :turn-id="turn.id"
               />
               <div
                 v-else-if="block.kind === 'notice' && isSwitchNotice(block.text)"

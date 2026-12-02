@@ -17,23 +17,21 @@ import { Think } from "@antdv-next/x";
 import { message } from "antdv-next";
 import { computed, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { api, inApp } from "../api";
-import { activeMeta, openWorkspaceChanges, openWorkspaceFile } from "../store";
+import { activeMeta, openWorkspaceFile } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import type { Segment } from "../transcript";
-import type { PlanEntry, ToolCall } from "../types";
+import type { ToolCall } from "../types";
 import DiffView from "./DiffView.vue";
-import PlanCard from "./PlanCard.vue";
 import TextBlock from "./TextBlock.vue";
 
 /**
- * Consolidates a turn's reasoning, tool calls, and plan into a single
+ * Consolidates a turn's reasoning and tool calls into a single
  * collapsed-by-default `@antdv-next/x` Think timeline, keeping the final
- * answer prominent while letting users inspect every step on demand.
+ * answer and execution plan prominent while letting users inspect steps on demand.
  */
 const props = defineProps<{
   segments: Segment[];
   live: boolean;
-  turnId?: string;
 }>();
 
 const KIND_META: Record<string, { label: string; activeText: string; icon: () => unknown }> = {
@@ -50,17 +48,9 @@ const KIND_META: Record<string, { label: string; activeText: string; icon: () =>
 
 type TimelineItem =
   | { kind: "thought"; id: string; text: string; live: boolean; durationSec?: number }
-  | { kind: "tool"; id: string; call: ToolCall }
-  | { kind: "plan"; id: string; entries: PlanEntry[] };
+  | { kind: "tool"; id: string; call: ToolCall };
 
-interface FileStat {
-  path: string;
-  name: string;
-  added: number;
-  removed: number;
-}
-
-const fileName = (p: string) => p.split("/").filter(Boolean).pop() ?? p;
+const fileName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
 function commandOf(call: ToolCall): string {
   if (call.kind !== "execute" || !call.rawInput) return "";
@@ -166,20 +156,6 @@ function thoughtPreview(raw: string): string {
   return cleaned.length > 72 ? `${cleaned.slice(0, 72)}…` : cleaned;
 }
 
-function diffCounts(oldText: string | null | undefined, newText: string): { add: number; del: number } {
-  const b = newText.split("\n");
-  if (!oldText) return { add: b.length, del: 0 };
-  const a = oldText.split("\n");
-  let head = 0;
-  while (head < a.length && head < b.length && a[head] === b[head]) head++;
-  let tail = 0;
-  while (tail < a.length - head && tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
-  return {
-    add: Math.max(0, b.length - head - tail),
-    del: Math.max(0, a.length - head - tail),
-  };
-}
-
 const timelineItems = computed<TimelineItem[]>(() => {
   const out: TimelineItem[] = [];
   for (const seg of props.segments) {
@@ -193,8 +169,6 @@ const timelineItems = computed<TimelineItem[]>(() => {
       for (const call of seg.calls) {
         out.push({ kind: "tool", id: call.toolCallId, call });
       }
-    } else if (seg.kind === "plan" && seg.entries.length > 0) {
-      out.push({ kind: "plan", id: seg.id, entries: seg.entries });
     }
   }
   return out;
@@ -219,31 +193,15 @@ const totalThoughtSeconds = computed(() => {
   return ms > 0 ? Math.max(1, Math.round(ms / 1000)) : 0;
 });
 
-const planEntryCount = computed(() => {
-  let count = 0;
-  for (const item of timelineItems.value) {
-    if (item.kind === "plan") count = item.entries.length;
-  }
-  return count;
-});
-
-const fileStats = computed<FileStat[]>(() => {
-  const map = new Map<string, FileStat>();
+const changedFileCount = computed(() => {
+  const seen = new Set<string>();
   for (const call of allToolCalls.value) {
     for (const d of diffsOf(call)) {
-      const key = d.path || call.locations?.[0]?.path || "";
-      if (!key) continue;
-      const { add, del } = diffCounts(d.oldText, d.newText);
-      const existing = map.get(key);
-      if (existing) {
-        existing.added += add;
-        existing.removed += del;
-      } else {
-        map.set(key, { path: key, name: fileName(key), added: add, removed: del });
-      }
+      const key = (d.path || call.locations?.[0]?.path || "").trim();
+      if (key) seen.add(key);
     }
   }
-  return [...map.values()];
+  return seen.size;
 });
 
 const activeTool = computed<ToolCall | null>(() => {
@@ -353,12 +311,12 @@ watch(rawStatusText, (nextText) => {
 onBeforeUnmount(clearStatusTimers);
 
 const onlyThought = computed(
-  () => thoughtCount.value > 0 && allToolCalls.value.length === 0 && planEntryCount.value === 0,
+  () => thoughtCount.value > 0 && allToolCalls.value.length === 0,
 );
 
 const headerTitle = computed(() => {
   const steps = allToolCalls.value.length;
-  const files = fileStats.value.length;
+  const files = changedFileCount.value;
 
   if (isProcessing.value) {
     const stepSuffix = steps > 1 ? ` · 第 ${steps} 步` : "";
@@ -378,9 +336,6 @@ const headerTitle = computed(() => {
   }
   if (files > 0) {
     parts.push(`修改 ${files} 个文件`);
-  }
-  if (parts.length === 0 && planEntryCount.value > 0) {
-    parts.push(`执行计划 (${planEntryCount.value} 项)`);
   }
   return parts.length ? parts.join(" · ") : "执行过程";
 });
@@ -443,16 +398,11 @@ function toggleStep(id: string) {
         />
       </div>
 
-      <!-- Full chronological timeline: thought + plan + tool steps + file change stats -->
+      <!-- Full chronological timeline: thought + tool steps + file change stats -->
       <div v-else class="flex flex-col gap-[2px]">
         <template v-for="(item, idx) in timelineItems" :key="item.id">
-          <!-- Plan step -->
-          <div v-if="item.kind === 'plan'" class="py-1">
-            <PlanCard :entries="item.entries" />
-          </div>
-
           <!-- Thought step -->
-          <div v-else-if="item.kind === 'thought'" class="flex items-stretch gap-2 min-w-0">
+          <div v-if="item.kind === 'thought'" class="flex items-stretch gap-2 min-w-0">
             <div class="w-[16px] flex-none flex flex-col items-center pt-[5px]">
               <svg
                 viewBox="0 0 24 24"
@@ -657,25 +607,6 @@ function toggleStep(id: string) {
             </div>
           </div>
         </template>
-
-        <!-- File-change stats chips (assistant-ui Tool timeline style) -->
-        <div
-          v-if="fileStats.length > 0"
-          class="flex items-center flex-wrap gap-1.5 pt-2 mt-1 border-0 border-t border-dashed border-line"
-        >
-          <button
-            v-for="st in fileStats"
-            :key="st.path"
-            type="button"
-            class="inline-flex items-center gap-1.5 h-[22px] px-2 rounded-[6px] border border-solid border-line bg-surface-2 text-[11px] font-mono text-ink-2 cursor-pointer transition-colors duration-140 hover:border-line-strong hover:text-ink"
-            :title="`查看改动快照：${st.path}`"
-            @click="openWorkspaceChanges(props.turnId, st.path)"
-          >
-            <span class="truncate max-w-[160px]">{{ st.name }}</span>
-            <span v-if="st.added > 0" class="text-diff-add-text">+{{ st.added }}</span>
-            <span v-if="st.removed > 0" class="text-diff-del-text">−{{ st.removed }}</span>
-          </button>
-        </div>
       </div>
     </Think>
   </div>
