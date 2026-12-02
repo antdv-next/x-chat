@@ -1,8 +1,10 @@
 package host
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -92,5 +94,163 @@ func TestWorkspaceMutationRejectsSymlinks(t *testing.T) {
 	}
 	if contents, err := os.ReadFile(filepath.Join(outside, "keep.txt")); err != nil || string(contents) != "keep" {
 		t.Fatalf("file outside workspace changed: data=%q err=%v", contents, err)
+	}
+}
+
+func TestWorkspaceSearchContent(t *testing.T) {
+	root := t.TempDir()
+
+	write := func(rel string, data []byte) {
+		t.Helper()
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write("src/app.ts", []byte("  const greeting = 'Hello World';\nconst helloWorld = true;\n// 中文前缀 Hello 后缀\n"))
+	write("src/util.go", []byte("package util\n\nfunc Hello() string { return \"hello\" }\n"))
+	write("README.md", []byte("# Hello\nWelcome to x-chat.\n"))
+	write("node_modules/pkg/index.js", []byte("const hello = 1;\n"))
+	write("assets/bin.dat", []byte{0x00, 0x01, 'h', 'e', 'l', 'l', 'o', 0x00})
+
+	// 1. Default case-insensitive substring search (ignores node_modules and binary)
+	res, err := searchWorkspaceContent(context.Background(), root, "hello", WorkspaceSearchOptions{})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if res.TotalFiles != 3 || res.TotalMatches != 5 {
+		t.Fatalf("unexpected counts: files=%d matches=%d (%+v)", res.TotalFiles, res.TotalMatches, res.Files)
+	}
+
+	// Verify UTF-16 offset on CJK line
+	var cjkMatch *WorkspaceSearchMatch
+	for _, f := range res.Files {
+		if f.Path == "src/app.ts" {
+			for i := range f.Matches {
+				if f.Matches[i].Line == 3 {
+					cjkMatch = &f.Matches[i]
+				}
+			}
+		}
+	}
+	if cjkMatch == nil {
+		t.Fatalf("missing CJK line match")
+	}
+	// "// 中文前缀 " is 8 UTF-16 code units -> Start=8, End=13
+	if cjkMatch.Start != 8 || cjkMatch.End != 13 || cjkMatch.Length != 5 {
+		t.Fatalf("unexpected UTF-16 offsets: %+v", cjkMatch)
+	}
+
+	// 2. Case-sensitive + whole word
+	res, err = searchWorkspaceContent(context.Background(), root, "Hello", WorkspaceSearchOptions{
+		CaseSensitive: true,
+		WholeWord:     true,
+	})
+	if err != nil {
+		t.Fatalf("case+word search failed: %v", err)
+	}
+	// Should match README.md:1, src/app.ts:1, src/app.ts:3, src/util.go:3 (NOT helloWorld)
+	if res.TotalMatches != 4 {
+		t.Fatalf("expected 4 whole-word case-sensitive matches, got %d (%+v)", res.TotalMatches, res.Files)
+	}
+
+	// 3. Include / Exclude globs
+	res, err = searchWorkspaceContent(context.Background(), root, "hello", WorkspaceSearchOptions{
+		Include: "*.ts, *.go",
+		Exclude: "*.go",
+	})
+	if err != nil {
+		t.Fatalf("glob search failed: %v", err)
+	}
+	if res.TotalFiles != 1 || res.Files[0].Path != "src/app.ts" {
+		t.Fatalf("expected only src/app.ts, got %+v", res.Files)
+	}
+
+	// 4. Regex & invalid regex error
+	res, err = searchWorkspaceContent(context.Background(), root, `func\s+Hello\(\)`, WorkspaceSearchOptions{Regex: true})
+	if err != nil {
+		t.Fatalf("regex search failed: %v", err)
+	}
+	if res.TotalFiles != 1 || res.Files[0].Path != "src/util.go" {
+		t.Fatalf("expected src/util.go regex match, got %+v", res.Files)
+	}
+	if _, err := searchWorkspaceContent(context.Background(), root, "[invalid", WorkspaceSearchOptions{Regex: true}); err == nil || !strings.Contains(err.Error(), "正则") {
+		t.Fatalf("expected invalid regex error, got %v", err)
+	}
+}
+
+func TestWorkspaceSearchResolvesSymlinkedRoot(t *testing.T) {
+	realRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(realRoot, "app.ts"), []byte("const needle = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(t.TempDir(), "workspace")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	res, err := searchWorkspaceContent(context.Background(), linkRoot, "needle", WorkspaceSearchOptions{})
+	if err != nil {
+		t.Fatalf("search through symlinked root failed: %v", err)
+	}
+	if res.TotalFiles != 1 || res.Files[0].Path != "app.ts" {
+		t.Fatalf("expected app.ts through symlinked root, got %+v", res.Files)
+	}
+}
+
+func TestWorkspaceSearchSkipsSymlinks(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "inside.txt"), []byte("needle inside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("needle outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(root, "linked.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "linked-dir")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	res, err := searchWorkspaceContent(context.Background(), root, "needle", WorkspaceSearchOptions{})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if res.TotalFiles != 1 || res.Files[0].Path != "inside.txt" {
+		t.Fatalf("symlink outside the root leaked into results: %+v", res.Files)
+	}
+}
+
+func TestWorkspaceSearchScanBudget(t *testing.T) {
+	oldFiles, oldBytes := workspaceSearchMaxScanFiles, workspaceSearchMaxScanBytes
+	workspaceSearchMaxScanFiles = 2
+	workspaceSearchMaxScanBytes = 1 << 20
+	defer func() {
+		workspaceSearchMaxScanFiles, workspaceSearchMaxScanBytes = oldFiles, oldBytes
+	}()
+
+	root := t.TempDir()
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("needle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := searchWorkspaceContent(context.Background(), root, "needle", WorkspaceSearchOptions{})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatalf("expected scan budget to mark results truncated")
+	}
+	if res.TotalFiles != 2 {
+		t.Fatalf("expected traversal to stop after 2 files, got %+v", res.Files)
 	}
 }

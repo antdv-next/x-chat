@@ -312,7 +312,7 @@ type AgentUpdateProgress struct {
 
 // Push is what the host tells the pages, as the "push" event.
 type Push struct {
-	Kind           string               `json:"kind"` // events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_session_removed | space_removed
+	Kind           string               `json:"kind"` // events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_session_removed | space_removed | editor_open | editor_sync
 	ConversationID string               `json:"conversationId,omitempty"`
 	SpaceID        string               `json:"spaceId,omitempty"`
 	SessionID      string               `json:"sessionId,omitempty"`
@@ -325,6 +325,30 @@ type Push struct {
 	AgentUpdate    *AgentUpdateProgress `json:"agentUpdate,omitempty"`
 	TermOut        *TermOut             `json:"termOut,omitempty"`
 	TermExit       *TermExit            `json:"termExit,omitempty"`
+	EditorOpen     *EditorOpenRequest   `json:"editorOpen,omitempty"`
+	EditorSync     *EditorSyncEvent     `json:"editorSync,omitempty"`
+}
+
+// EditorOpenRequest asks the detached desktop editor window to open or focus a file tab.
+type EditorOpenRequest struct {
+	Seq           int64  `json:"seq,omitempty"`
+	Cwd           string `json:"cwd"`
+	Path          string `json:"path"`
+	Pin           bool   `json:"pin,omitempty"`
+	Line          int    `json:"line,omitempty"`
+	Column        int    `json:"column,omitempty"`
+	Length        int    `json:"length,omitempty"`
+	ReloadIfClean bool   `json:"reloadIfClean,omitempty"`
+}
+
+// EditorSyncEvent coordinates state between the main window and detached editor window.
+type EditorSyncEvent struct {
+	Action  string `json:"action"` // rename | delete | cwd | reload | saved | reveal | state | closed
+	Cwd     string `json:"cwd,omitempty"`
+	Path    string `json:"path,omitempty"`
+	NewPath string `json:"newPath,omitempty"`
+	Count   int    `json:"count,omitempty"`
+	Active  string `json:"active,omitempty"`
 }
 
 // WorkspaceNode describes a file or directory for the workspace file tree.
@@ -341,6 +365,41 @@ type WorkspaceFileInfo struct {
 	MimeType string `json:"mimeType"`
 	Size     int64  `json:"size"`
 	ModTime  int64  `json:"modTime"`
+}
+
+// WorkspaceSearchOptions controls content search across a workspace directory.
+type WorkspaceSearchOptions struct {
+	CaseSensitive bool   `json:"caseSensitive,omitempty"`
+	WholeWord     bool   `json:"wholeWord,omitempty"`
+	Regex         bool   `json:"regex,omitempty"`
+	Include       string `json:"include,omitempty"`
+	Exclude       string `json:"exclude,omitempty"`
+}
+
+// WorkspaceSearchMatch describes a single matching line inside a workspace file.
+// Column is 1-based UTF-16 offset on the original line; Start/End are 0-based
+// UTF-16 offsets inside Text (trimmed snippet) for exact JS highlight slicing.
+type WorkspaceSearchMatch struct {
+	Line   int    `json:"line"`
+	Column int    `json:"column"`
+	Length int    `json:"length"`
+	Start  int    `json:"start"`
+	End    int    `json:"end"`
+	Text   string `json:"text"`
+}
+
+// WorkspaceSearchFile groups content search matches for one workspace-relative file.
+type WorkspaceSearchFile struct {
+	Path    string                 `json:"path"`
+	Matches []WorkspaceSearchMatch `json:"matches"`
+}
+
+// WorkspaceSearchResult is returned by Host.WorkspaceSearch.
+type WorkspaceSearchResult struct {
+	Files        []WorkspaceSearchFile `json:"files"`
+	TotalMatches int                   `json:"totalMatches"`
+	TotalFiles   int                   `json:"totalFiles"`
+	Truncated    bool                  `json:"truncated,omitempty"`
 }
 
 // TermInfo describes a newly spawned PTY terminal session.

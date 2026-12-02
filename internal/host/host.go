@@ -39,6 +39,12 @@ type Options struct {
 	Notify       func(conversationID, title, subtitle, body string, sound bool) error
 	// CheckUpdates opens the update window; nil in web mode.
 	CheckUpdates func()
+	// Detached native editor window hooks; nil in web mode.
+	OpenEditorWindow     func() error
+	CloseEditorWindow    func() error
+	FocusMainWindow      func() error
+	SetEditorAlwaysOnTop func(bool) error
+	SetEditorDirty       func(bool) error
 }
 
 // Host owns the conversations and the sidecar.
@@ -85,6 +91,11 @@ type Host struct {
 	fileSrv        *http.Server
 	fileSrvBaseURL string
 	fileSrvToken   string
+
+	editorMu      sync.Mutex
+	editorReady   bool
+	editorSeq     int64
+	editorPending []EditorOpenRequest
 
 	botMu      sync.Mutex
 	botRunning map[string]string
@@ -1131,6 +1142,15 @@ func (h *Host) gitDeleteBranch(ctx context.Context, path, branch string, force b
 		return GitInfo{}, fmt.Errorf("删除分支失败：%s", msg)
 	}
 	return h.gitInfo(ctx, dir)
+}
+
+// MarkEditorClosed resets detached editor window readiness when the OS window closes.
+func (h *Host) MarkEditorClosed() {
+	h.editorMu.Lock()
+	h.editorReady = false
+	h.editorPending = nil
+	h.editorMu.Unlock()
+	h.opts.Push(Push{Kind: "editor_sync", EditorSync: &EditorSyncEvent{Action: "closed"}})
 }
 
 func logf(format string, args ...any) { log.Printf("x-chat: "+format, args...) }

@@ -224,8 +224,10 @@ const imgStyle = computed(() => {
   </div>
 
   <!-- Markdown preview -->
-  <div v-else-if="kind === 'markdown'" class="flex-1 min-h-0 overflow-y-auto px-5 py-4 select-text">
-    <TextBlock :content="textContent" :streaming="false" />
+  <div v-else-if="kind === 'markdown'" class="flex-1 min-h-0 overflow-y-auto px-8 py-6 pb-12 select-text">
+    <div class="max-w-[820px] mx-auto">
+      <TextBlock :content="textContent" :streaming="false" />
+    </div>
   </div>
 
   <!-- PDF preview -->

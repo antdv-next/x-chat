@@ -12,10 +12,12 @@ import SettingsDialog from "./components/SettingsDialog.vue";
 import SpaceDialog from "./components/SpaceDialog.vue";
 import SpaceView from "./components/SpaceView.vue";
 import SpaceWelcome from "./components/SpaceWelcome.vue";
+import FloatingCodeWindow from "./components/FloatingCodeWindow.vue";
 import WorkspacePanel from "./components/WorkspacePanel.vue";
 import { api, inApp } from "./api";
-import { activeWorkspaceCwd, dispose, init, isDark, newConversation, openWorkspaceFile, store, themeBackground } from "./store";
+import { activeWorkspaceCwd, dispose, init, initEditorWindow, isDark, newConversation, openWorkspaceFile, openWorkspaceSearch, store, themeBackground } from "./store";
 import { antdThemeFor } from "./theme";
+import { isDetachedEditorWindow, useNativeEditorWindow } from "./workspaceEditor";
 
 const theme = computed(() => antdThemeFor(isDark.value, themeBackground.value === "solid"));
 const textAreaConfig = { changeOnComposing: true };
@@ -41,6 +43,9 @@ function onKey(e: KeyboardEvent) {
   } else if (key === "j") {
     e.preventDefault();
     store.workspaceOpen = !store.workspaceOpen;
+  } else if (key === "f" && e.shiftKey) {
+    e.preventDefault();
+    openWorkspaceSearch();
   } else if (key === ",") {
     e.preventDefault();
     store.settingsOpen = true;
@@ -139,6 +144,12 @@ function onLinkClick(e: MouseEvent) {
 }
 
 onMounted(() => {
+  if (isDetachedEditorWindow) {
+    window.addEventListener("pointerdown", closeCtxMenu);
+    window.addEventListener("blur", closeCtxMenu);
+    void initEditorWindow();
+    return;
+  }
   window.addEventListener("keydown", onKey);
   window.addEventListener("click", onLinkClick, true);
   window.addEventListener("pointerdown", closeCtxMenu);
@@ -146,8 +157,10 @@ onMounted(() => {
   void init();
 });
 onBeforeUnmount(() => {
-  window.removeEventListener("keydown", onKey);
-  window.removeEventListener("click", onLinkClick, true);
+  if (!isDetachedEditorWindow) {
+    window.removeEventListener("keydown", onKey);
+    window.removeEventListener("click", onLinkClick, true);
+  }
   window.removeEventListener("pointerdown", closeCtxMenu);
   window.removeEventListener("blur", closeCtxMenu);
   dispose();
@@ -160,71 +173,75 @@ onBeforeUnmount(() => {
       <XProProvider :theme="theme" :locale="xProZhCN">
         <AntApp>
           <div class="flex h-100dvh overflow-hidden relative bg-bg" @contextmenu="onContextMenu">
-            <!-- Subtle Beacon-style ambient light layer refracted through acrylic panels -->
-            <div v-if="themeBackground !== 'solid'" class="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
-              <span
-                class="absolute rounded-full blur-[95px] will-change-transform w-[560px] h-[560px] -top-[180px] -left-[100px]"
-                :class="isDark ? 'bg-[rgba(56,139,253,0.14)]' : 'bg-[rgba(125,179,255,0.32)]'"
-              />
-              <span
-                class="absolute rounded-full blur-[95px] will-change-transform w-[520px] h-[520px] top-[12%] -right-[140px]"
-                :class="isDark ? 'bg-[rgba(129,140,248,0.12)]' : 'bg-[rgba(186,168,255,0.24)]'"
-              />
-              <span
-                class="absolute rounded-full blur-[95px] will-change-transform w-[480px] h-[480px] -bottom-[200px] left-[34%]"
-                :class="isDark ? 'bg-[rgba(20,184,166,0.085)]' : 'bg-[rgba(125,224,212,0.2)]'"
-              />
-            </div>
-
-            <div v-if="!store.ready" class="flex-1 relative z-1 grid place-content-center justify-items-center gap-3">
-              <div
-                class="w-[42px] h-[42px] rounded-[12px] grid place-items-center bg-surface glass border border-solid border-line-strong shadow-card text-ink animate-xc-pulse"
-                aria-hidden="true"
-              >
-                <svg viewBox="0 0 24 24" fill="none" class="w-5 h-5">
-                  <rect x="3" y="4" width="18" height="14" rx="4" stroke="currentColor" stroke-width="2" />
-                  <path d="M8 10h8M8 14h5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-                  <path d="M9 18l-2 3v-3" fill="currentColor" />
-                </svg>
-              </div>
-              <p v-if="store.bootError" class="max-w-[460px] text-[13px] text-err text-center m-0 selectable">{{ store.bootError }}</p>
-              <p v-else class="text-ink-3 text-[13px] m-0">正在准备你的工作台…</p>
-            </div>
+            <FloatingCodeWindow v-if="isDetachedEditorWindow" standalone />
             <template v-else>
-              <div
-                class="xc-sidebar-slot flex-none h-full overflow-hidden relative z-2 glass border-0 border-r border-solid transition-[width,background-color,border-color] ease-xc"
-                :class="
-                  store.sidebarCollapsed
-                    ? 'is-collapsed w-0 bg-transparent border-r-transparent pointer-events-none duration-220'
-                    : 'w-[262px] bg-sidebar border-r-line duration-240'
-                "
-              >
-                <AppSidebar />
-              </div>
-              <main class="flex-1 min-w-0 flex relative z-1 bg-transparent">
-                <div class="flex-1 min-w-0 flex flex-col h-full min-h-0">
-                  <template v-if="store.navMode === 'space'">
-                    <SpaceView v-if="store.activeSpaceId && store.spaces[store.activeSpaceId]" />
-                    <SpaceWelcome v-else />
-                  </template>
-                  <template v-else-if="store.navMode === 'bot'">
-                    <ChatView v-if="store.activeId && store.metas[store.activeId]?.botId" />
-                    <BotWelcome v-else />
-                  </template>
-                  <template v-else>
-                    <ChatView v-if="store.activeId && store.metas[store.activeId] && !store.metas[store.activeId].botId" />
-                    <NewChat v-else />
-                  </template>
-                </div>
-                <WorkspacePanel
-                  :open="store.workspaceOpen"
-                  :cwd="activeWorkspaceCwd"
-                  @close="store.workspaceOpen = false"
+              <!-- Subtle Beacon-style ambient light layer refracted through acrylic panels -->
+              <div v-if="themeBackground !== 'solid'" class="fixed inset-0 pointer-events-none overflow-hidden z-0" aria-hidden="true">
+                <span
+                  class="absolute rounded-full blur-[95px] will-change-transform w-[560px] h-[560px] -top-[180px] -left-[100px]"
+                  :class="isDark ? 'bg-[rgba(56,139,253,0.14)]' : 'bg-[rgba(125,179,255,0.32)]'"
                 />
-              </main>
-              <SettingsDialog v-model:open="store.settingsOpen" />
-              <BotsDialog v-model:open="store.botsOpen" />
-              <SpaceDialog v-model:open="store.spaceDialogOpen" />
+                <span
+                  class="absolute rounded-full blur-[95px] will-change-transform w-[520px] h-[520px] top-[12%] -right-[140px]"
+                  :class="isDark ? 'bg-[rgba(129,140,248,0.12)]' : 'bg-[rgba(186,168,255,0.24)]'"
+                />
+                <span
+                  class="absolute rounded-full blur-[95px] will-change-transform w-[480px] h-[480px] -bottom-[200px] left-[34%]"
+                  :class="isDark ? 'bg-[rgba(20,184,166,0.085)]' : 'bg-[rgba(125,224,212,0.2)]'"
+                />
+              </div>
+
+              <div v-if="!store.ready" class="flex-1 relative z-1 grid place-content-center justify-items-center gap-3">
+                <div
+                  class="w-[42px] h-[42px] rounded-[12px] grid place-items-center bg-surface glass border border-solid border-line-strong shadow-card text-ink animate-xc-pulse"
+                  aria-hidden="true"
+                >
+                  <svg viewBox="0 0 24 24" fill="none" class="w-5 h-5">
+                    <rect x="3" y="4" width="18" height="14" rx="4" stroke="currentColor" stroke-width="2" />
+                    <path d="M8 10h8M8 14h5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+                    <path d="M9 18l-2 3v-3" fill="currentColor" />
+                  </svg>
+                </div>
+                <p v-if="store.bootError" class="max-w-[460px] text-[13px] text-err text-center m-0 selectable">{{ store.bootError }}</p>
+                <p v-else class="text-ink-3 text-[13px] m-0">正在准备你的工作台…</p>
+              </div>
+              <template v-else>
+                <div
+                  class="xc-sidebar-slot flex-none h-full overflow-hidden relative z-2 glass border-0 border-r border-solid transition-[width,background-color,border-color] ease-xc"
+                  :class="
+                    store.sidebarCollapsed
+                      ? 'is-collapsed w-0 bg-transparent border-r-transparent pointer-events-none duration-220'
+                      : 'w-[262px] bg-sidebar border-r-line duration-240'
+                  "
+                >
+                  <AppSidebar />
+                </div>
+                <main class="flex-1 min-w-0 flex relative z-1 bg-transparent">
+                  <div class="flex-1 min-w-0 flex flex-col h-full min-h-0">
+                    <template v-if="store.navMode === 'space'">
+                      <SpaceView v-if="store.activeSpaceId && store.spaces[store.activeSpaceId]" />
+                      <SpaceWelcome v-else />
+                    </template>
+                    <template v-else-if="store.navMode === 'bot'">
+                      <ChatView v-if="store.activeId && store.metas[store.activeId]?.botId" />
+                      <BotWelcome v-else />
+                    </template>
+                    <template v-else>
+                      <ChatView v-if="store.activeId && store.metas[store.activeId] && !store.metas[store.activeId].botId" />
+                      <NewChat v-else />
+                    </template>
+                  </div>
+                  <WorkspacePanel
+                    :open="store.workspaceOpen"
+                    :cwd="activeWorkspaceCwd"
+                    @close="store.workspaceOpen = false"
+                  />
+                </main>
+                <SettingsDialog v-model:open="store.settingsOpen" />
+                <BotsDialog v-model:open="store.botsOpen" />
+                <SpaceDialog v-model:open="store.spaceDialogOpen" />
+                <FloatingCodeWindow v-if="!useNativeEditorWindow" />
+              </template>
             </template>
 
             <div

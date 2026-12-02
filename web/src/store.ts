@@ -1,6 +1,17 @@
 // App state: one reactive store, fed by the host's pushes.
 import { computed, reactive, ref, watch } from "vue";
 import { api, inApp, subscribe } from "./api";
+import {
+  emitEditorFileSaved,
+  handleIncomingEditorOpen,
+  isDetachedEditorWindow,
+  openEditorFile,
+  reloadActiveCleanTabLocal,
+  syncEditorCwdLocal,
+  syncEditorDeleteLocal,
+  syncEditorRenameLocal,
+  workspaceEditor,
+} from "./workspaceEditor";
 import { initNotifications, notifyNeedYou, notifyTurnDone } from "./notify";
 import {
   apply,
@@ -27,6 +38,7 @@ import type {
 
 export type NavMode = "chat" | "bot" | "space";
 export type WorkspaceTab = "files" | "terminal" | "bots";
+export type WorkspaceFileMode = "tree" | "search";
 
 export interface QueuedMessage {
   id: string;
@@ -94,8 +106,10 @@ export const store = reactive({
     if (v === "terminal" || v === "bots") return v;
     return "files";
   })(),
-  workspaceWidth: Math.min(820, Math.max(340, Number(localStorage.getItem("x-chat.workspaceWidth")) || 480)),
-  /** Pending file to open and highlight in the WorkspacePanel file tree. */
+  workspaceWidth: Math.min(720, Math.max(220, Number(localStorage.getItem("x-chat.workspaceWidth.v2")) || 300)),
+  workspaceFileMode: "tree" as WorkspaceFileMode,
+  workspaceSearchFocusSeq: 0,
+  /** Pending file to reveal and highlight in the WorkspacePanel file tree. */
   workspaceReveal: null as { path: string[]; seq: number } | null,
   settingsOpen: false,
   settingsTab: "agents" as string,
@@ -182,7 +196,7 @@ watch(
 );
 watch(
   () => store.workspaceWidth,
-  (v) => localStorage.setItem("x-chat.workspaceWidth", String(Math.round(v))),
+  (v) => localStorage.setItem("x-chat.workspaceWidth.v2", String(Math.round(v))),
 );
 watch(
   () => store.currentCwd,
@@ -276,17 +290,57 @@ export function resolveWorkspaceRelPath(target: string, cwd: string): string | n
 
 let workspaceRevealSeq = 0;
 
-/** Opens a file inside the current workspace in the right-hand WorkspacePanel file tree. */
+function extractTargetLocation(target: string): { line?: number; column?: number } {
+  const hashMatch = target.match(/#L(\d+)(?:C(\d+))?/i);
+  if (hashMatch) {
+    const line = Number(hashMatch[1]);
+    const column = hashMatch[2] ? Number(hashMatch[2]) : undefined;
+    return { line: line > 0 ? line : undefined, column: column && column > 0 ? column : undefined };
+  }
+  const colonMatch = target.replace(/#.*$/, "").match(/:(\d+)(?::(\d+))?$/);
+  if (colonMatch) {
+    const line = Number(colonMatch[1]);
+    const column = colonMatch[2] ? Number(colonMatch[2]) : undefined;
+    return { line: line > 0 ? line : undefined, column: column && column > 0 ? column : undefined };
+  }
+  return {};
+}
+
+/** Opens a file inside the current workspace in the floating multi-tab code window. */
 export function openWorkspaceFile(target: string, cwd?: string): boolean {
   const base = cwd ?? activeWorkspaceCwd.value;
   const rel = resolveWorkspaceRelPath(target, base);
   if (!rel) return false;
   const segments = rel.split("/").filter(Boolean);
   if (!segments.length) return false;
+  const loc = extractTargetLocation(target);
+  openEditorFile(base, segments.join("/"), {
+    line: loc.line,
+    column: loc.column,
+    reloadIfClean: true,
+  });
+  if (store.workspaceOpen && store.workspaceTab === "files") {
+    store.workspaceReveal = { path: segments, seq: ++workspaceRevealSeq };
+  }
+  return true;
+}
+
+/** Opens the right workspace panel to the Explorer tree and highlights `relPath`. */
+export function revealWorkspaceFileInTree(relPath: string) {
+  const segments = relPath.split("/").filter(Boolean);
+  if (!segments.length) return;
   store.workspaceOpen = true;
   store.workspaceTab = "files";
+  store.workspaceFileMode = "tree";
   store.workspaceReveal = { path: segments, seq: ++workspaceRevealSeq };
-  return true;
+}
+
+/** Opens the right workspace panel directly into Content Search mode and focuses the query box. */
+export function openWorkspaceSearch() {
+  store.workspaceOpen = true;
+  store.workspaceTab = "files";
+  store.workspaceFileMode = "search";
+  store.workspaceSearchFocusSeq++;
 }
 
 type TermOutListener = (id: string, data: string) => void;
@@ -587,6 +641,34 @@ function onPush(p: Push) {
       }
       return;
     }
+    case "editor_open":
+      if (isDetachedEditorWindow && p.editorOpen) {
+        handleIncomingEditorOpen(p.editorOpen);
+      }
+      return;
+    case "editor_sync": {
+      const ev = p.editorSync;
+      if (!ev) return;
+      if (isDetachedEditorWindow) {
+        if (ev.action === "rename" && ev.path && ev.newPath) syncEditorRenameLocal(ev.path, ev.newPath);
+        else if (ev.action === "delete" && ev.path) syncEditorDeleteLocal(ev.path);
+        else if (ev.action === "cwd" && ev.cwd !== undefined) syncEditorCwdLocal(ev.cwd);
+        else if (ev.action === "reload") reloadActiveCleanTabLocal();
+        return;
+      }
+      if (ev.action === "saved" && ev.cwd && ev.path) {
+        emitEditorFileSaved(ev.cwd, ev.path);
+      } else if (ev.action === "reveal" && ev.path) {
+        revealWorkspaceFileInTree(ev.path);
+      } else if (ev.action === "state") {
+        workspaceEditor.remoteCount = ev.count ?? 0;
+        workspaceEditor.remoteActivePath = ev.active || null;
+      } else if (ev.action === "closed") {
+        workspaceEditor.remoteCount = 0;
+        workspaceEditor.remoteActivePath = null;
+      }
+      return;
+    }
   }
 }
 
@@ -647,6 +729,33 @@ function clearPushSubscription() {
 
 export function dispose() {
   clearPushSubscription();
+}
+
+export async function initEditorWindow() {
+  clearPushSubscription();
+  const unsub = subscribe(
+    (p) => {
+      if (p.kind === "settings") {
+        store.settings = p.settings;
+      } else if (p.kind === "editor_open" || p.kind === "editor_sync") {
+        onPush(p);
+      }
+    },
+    () => {},
+  );
+  (globalThis as Record<PropertyKey, unknown>)[PUSH_UNSUB_KEY] = unsub;
+  try {
+    const boot = await api.bootstrap();
+    store.boot = boot;
+    store.settings = boot.settings;
+    store.ready = true;
+    const pending = await api.editorTakePending();
+    for (const req of pending) {
+      handleIncomingEditorOpen(req);
+    }
+  } catch (e) {
+    store.bootError = e instanceof Error ? e.message : String(e);
+  }
 }
 
 export async function init() {

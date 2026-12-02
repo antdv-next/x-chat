@@ -13,21 +13,24 @@ import { vue } from "@codemirror/lang-vue";
 import { xml } from "@codemirror/lang-xml";
 import { yaml } from "@codemirror/lang-yaml";
 import { syntaxHighlighting } from "@codemirror/language";
-import { Compartment, EditorState, type Extension } from "@codemirror/state";
+import { Compartment, EditorState, StateEffect, StateField, type Extension } from "@codemirror/state";
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
-import { EditorView, keymap } from "@codemirror/view";
+import { Decoration, EditorView, keymap, type DecorationSet } from "@codemirror/view";
 import { basicSetup } from "codemirror";
 import { onBeforeUnmount, onMounted, ref, watch } from "vue";
+import type { EditorJumpTarget } from "../workspaceEditor";
 
 const props = defineProps<{
   modelValue: string;
   filename: string;
   dark: boolean;
+  jumpTarget?: EditorJumpTarget | null;
 }>();
 
 const emit = defineEmits<{
   "update:modelValue": [value: string];
   save: [];
+  cursor: [info: { line: number; col: number; lines: number }];
 }>();
 
 const hostRef = ref<HTMLDivElement | null>(null);
@@ -35,6 +38,31 @@ let view: EditorView | null = null;
 const langComp = new Compartment();
 const themeComp = new Compartment();
 let syncingFromProp = false;
+let lastAppliedJumpSeq = -1;
+let highlightClearTimer: ReturnType<typeof setTimeout> | null = null;
+let jumpSettleTimer: ReturnType<typeof setTimeout> | null = null;
+
+// Temporary line-flash decoration when jumping from search results or file links.
+const setJumpLineEffect = StateEffect.define<number | null>();
+const jumpLineDeco = Decoration.line({ class: "cm-jump-highlight" });
+const jumpLineField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decos, tr) {
+    decos = decos.map(tr.changes);
+    for (const e of tr.effects) {
+      if (e.is(setJumpLineEffect)) {
+        if (e.value == null || e.value < 0 || e.value > tr.state.doc.length) {
+          decos = Decoration.none;
+        } else {
+          const line = tr.state.doc.lineAt(e.value);
+          decos = Decoration.set([jumpLineDeco.range(line.from)]);
+        }
+      }
+    }
+    return decos;
+  },
+  provide: (f) => EditorView.decorations.from(f),
+});
 
 function languageFor(filename: string): Extension {
   const lower = filename.toLowerCase();
@@ -96,14 +124,21 @@ function buildChromeTheme(dark: boolean): Extension {
     {
       "&": {
         height: "100%",
+        maxHeight: "100%",
+        minHeight: "0",
+        overflow: "hidden",
         fontSize: "12.5px",
         backgroundColor: "transparent",
         color: dark ? "#d8dee9" : "var(--text)",
       },
       ".cm-scroller": {
+        flex: "1 1 auto",
+        minHeight: "0",
+        height: "100%",
         fontFamily: "var(--mono)",
         lineHeight: "1.66",
-        overflow: "auto",
+        overflow: "auto !important",
+        overscrollBehavior: "contain",
       },
       ".cm-content": {
         padding: "10px 0",
@@ -116,21 +151,28 @@ function buildChromeTheme(dark: boolean): Extension {
         padding: "0 14px",
       },
       ".cm-gutters": {
-        backgroundColor: "transparent",
+        position: "sticky",
+        left: "0",
+        zIndex: "20",
+        backgroundColor: "var(--modal-bg) !important",
         color: "var(--text-3)",
-        borderRight: "1px solid var(--border)",
-        minWidth: "40px",
+        borderRight: "1px solid var(--border) !important",
+        minWidth: "44px",
       },
       ".cm-lineNumbers .cm-gutterElement": {
-        padding: "0 10px 0 12px",
+        padding: "0 8px 0 12px",
         fontSize: "11.5px",
       },
       ".cm-foldGutter .cm-gutterElement": {
-        padding: "0 4px 0 0",
+        padding: "0 6px 0 2px",
         color: "var(--text-3)",
       },
       ".cm-activeLine": {
         backgroundColor: dark ? "rgba(255, 255, 255, 0.032)" : "rgba(15, 23, 42, 0.032)",
+      },
+      ".cm-jump-highlight": {
+        backgroundColor: dark ? "rgba(251, 191, 36, 0.16)" : "rgba(217, 119, 6, 0.14)",
+        transition: "background-color 0.35s ease",
       },
       ".cm-activeLineGutter": {
         backgroundColor: "transparent",
@@ -141,7 +183,7 @@ function buildChromeTheme(dark: boolean): Extension {
       },
       "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground, .cm-selectionBackground, .cm-content ::selection":
         {
-          backgroundColor: dark ? "rgba(148, 163, 184, 0.22)" : "rgba(15, 23, 42, 0.12)",
+          backgroundColor: dark ? "rgba(148, 163, 184, 0.24)" : "rgba(15, 23, 42, 0.13)",
         },
       ".cm-matchingBracket": {
         backgroundColor: dark ? "rgba(255, 255, 255, 0.1)" : "rgba(15, 23, 42, 0.08)",
@@ -178,6 +220,90 @@ function themeFor(dark: boolean): Extension {
   return dark ? [syntaxHighlighting(oneDarkHighlightStyle), darkChrome] : [lightChrome];
 }
 
+function emitCursor(state: EditorState) {
+  const pos = state.selection.main.head;
+  const line = state.doc.lineAt(pos);
+  emit("cursor", {
+    line: line.number,
+    col: pos - line.from + 1,
+    lines: state.doc.lines,
+  });
+}
+
+function centerPositionInView(pos: number, keepLeftZero: boolean, dispatchScroll = true) {
+  if (!view) return;
+  const scroller = view.scrollDOM;
+  if (!scroller || scroller.clientHeight <= 0) return;
+
+  const block = view.lineBlockAt(pos);
+  const desiredTop = Math.max(0, block.top - scroller.clientHeight / 2 + block.height / 2);
+  if (Math.abs(scroller.scrollTop - desiredTop) > 24) {
+    scroller.scrollTop = desiredTop;
+  }
+  if (keepLeftZero) {
+    scroller.scrollLeft = 0;
+  }
+  if (dispatchScroll) {
+    const curView = view;
+    requestAnimationFrame(() => {
+      if (!curView || curView !== view) return;
+      curView.dispatch({
+        effects: EditorView.scrollIntoView(pos, {
+          y: "center",
+          x: keepLeftZero ? "start" : "nearest",
+        }),
+      });
+    });
+  }
+}
+
+function applyJumpIfNeeded() {
+  const target = props.jumpTarget;
+  if (!view || !target || target.seq === lastAppliedJumpSeq) return;
+  const doc = view.state.doc;
+  if (doc.length === 0 && target.line > 1) return;
+  lastAppliedJumpSeq = target.seq;
+
+  const lineNum = Math.max(1, Math.min(target.line, doc.lines));
+  const lineInfo = doc.line(lineNum);
+  const colOffset = Math.max(0, (target.column ?? 1) - 1);
+  const from = Math.min(lineInfo.from + colOffset, lineInfo.to);
+  const to = target.length && target.length > 0 ? Math.min(from + target.length, lineInfo.to) : from;
+  const keepLeftZero = colOffset < 36;
+
+  view.dispatch({
+    selection: { anchor: from, head: to },
+    effects: [
+      EditorView.scrollIntoView(from, {
+        y: "center",
+        x: keepLeftZero ? "start" : "nearest",
+      }),
+      setJumpLineEffect.of(lineInfo.from),
+    ],
+  });
+  emitCursor(view.state);
+
+  // CodeMirror 6 starts with an estimated height map on mount and native windows
+  // may still be settling their initial frame size; verify & re-center once layout settles.
+  view.requestMeasure({
+    read: () => null,
+    write: () => centerPositionInView(from, keepLeftZero),
+  });
+
+  if (jumpSettleTimer) clearTimeout(jumpSettleTimer);
+  jumpSettleTimer = setTimeout(() => {
+    jumpSettleTimer = null;
+    if (!view || lastAppliedJumpSeq !== target.seq) return;
+    centerPositionInView(from, keepLeftZero);
+  }, 120);
+
+  if (highlightClearTimer) clearTimeout(highlightClearTimer);
+  highlightClearTimer = setTimeout(() => {
+    highlightClearTimer = null;
+    view?.dispatch({ effects: setJumpLineEffect.of(null) });
+  }, 1800);
+}
+
 onMounted(() => {
   if (!hostRef.value) return;
   const saveKeymap = keymap.of([
@@ -195,6 +321,9 @@ onMounted(() => {
     if (u.docChanged && !syncingFromProp) {
       emit("update:modelValue", u.state.doc.toString());
     }
+    if (u.selectionSet || u.docChanged) {
+      emitCursor(u.state);
+    }
   });
 
   view = new EditorView({
@@ -204,12 +333,16 @@ onMounted(() => {
         basicSetup,
         saveKeymap,
         updateListener,
+        jumpLineField,
         langComp.of(languageFor(props.filename)),
         themeComp.of(themeFor(props.dark)),
       ],
     }),
     parent: hostRef.value,
   });
+
+  emitCursor(view.state);
+  requestAnimationFrame(() => applyJumpIfNeeded());
 });
 
 watch(
@@ -217,12 +350,22 @@ watch(
   (next) => {
     if (!view) return;
     const current = view.state.doc.toString();
-    if (next === current) return;
-    syncingFromProp = true;
-    view.dispatch({
-      changes: { from: 0, to: current.length, insert: next },
-    });
-    syncingFromProp = false;
+    if (next !== current) {
+      syncingFromProp = true;
+      view.dispatch({
+        changes: { from: 0, to: current.length, insert: next },
+      });
+      syncingFromProp = false;
+      emitCursor(view.state);
+    }
+    requestAnimationFrame(() => applyJumpIfNeeded());
+  },
+);
+
+watch(
+  () => props.jumpTarget?.seq,
+  () => {
+    requestAnimationFrame(() => applyJumpIfNeeded());
   },
 );
 
@@ -241,6 +384,8 @@ watch(
 );
 
 onBeforeUnmount(() => {
+  if (highlightClearTimer) clearTimeout(highlightClearTimer);
+  if (jumpSettleTimer) clearTimeout(jumpSettleTimer);
   view?.destroy();
   view = null;
 });

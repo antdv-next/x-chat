@@ -162,7 +162,7 @@ export type SpaceEvent = { t?: number; seq?: number; runId?: string; botId?: str
       resolved?: { optionId: string | null; auto?: boolean };
     }
   | { type: "permission_resolved"; requestId: string; optionId: string | null; auto?: boolean }
-  | { type: "notice"; level: "info" | "warn" | "error"; text: string }
+  | { type: "notice"; level: "info" | "warn" | "error"; text: string; agentId?: string; agentName?: string }
   | { type: "agent_error"; message: string }
 );
 
@@ -340,7 +340,7 @@ export type HostEvent = { t?: number } & (
     }
   | { type: "permission_resolved"; requestId: string; optionId: string | null; auto?: boolean }
   | { type: "turn_end"; stopReason: string; error?: string; durationMs?: number }
-  | { type: "notice"; level: "info" | "warn" | "error"; text: string }
+  | { type: "notice"; level: "info" | "warn" | "error"; text: string; agentId?: string; agentName?: string }
   | { type: "agent_error"; message: string }
   | { type: "session_info"; title?: string }
   | { type: "mode_update" | "commands_update" | "config_update" | "usage" | "raw"; [k: string]: unknown }
@@ -428,6 +428,35 @@ export interface WorkspaceFileInfo {
   modTime: number;
 }
 
+export interface WorkspaceSearchOptions {
+  caseSensitive?: boolean;
+  wholeWord?: boolean;
+  regex?: boolean;
+  include?: string;
+  exclude?: string;
+}
+
+export interface WorkspaceSearchMatch {
+  line: number;
+  column: number;
+  length: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface WorkspaceSearchFile {
+  path: string;
+  matches: WorkspaceSearchMatch[];
+}
+
+export interface WorkspaceSearchResult {
+  files: WorkspaceSearchFile[];
+  totalMatches: number;
+  totalFiles: number;
+  truncated?: boolean;
+}
+
 export interface TermInfo {
   id: string;
   cwd: string;
@@ -444,6 +473,26 @@ export interface TermExit {
   exitCode: number;
 }
 
+export interface EditorOpenRequest {
+  seq?: number;
+  cwd: string;
+  path: string;
+  pin?: boolean;
+  line?: number;
+  column?: number;
+  length?: number;
+  reloadIfClean?: boolean;
+}
+
+export interface EditorSyncEvent {
+  action: "rename" | "delete" | "cwd" | "reload" | "saved" | "reveal" | "state" | "closed";
+  cwd?: string;
+  path?: string;
+  newPath?: string;
+  count?: number;
+  active?: string;
+}
+
 export type Push =
   | { kind: "events"; conversationId: string; events: HostEvent[] }
   | { kind: "live"; conversationId: string; live: LiveState }
@@ -458,7 +507,9 @@ export type Push =
   | { kind: "space_meta"; spaceId: string; space: Space }
   | { kind: "space_live"; spaceId: string; sessionId?: string; spaceMembers: SpaceMemberLive[] }
   | { kind: "space_session_removed"; spaceId: string; sessionId: string }
-  | { kind: "space_removed"; spaceId: string };
+  | { kind: "space_removed"; spaceId: string }
+  | { kind: "editor_open"; editorOpen: EditorOpenRequest }
+  | { kind: "editor_sync"; editorSync: EditorSyncEvent };
 
 export type AgentUpdateChannel = "mise" | "npm" | "bun" | "pnpm" | "brew" | "native" | "unknown";
 

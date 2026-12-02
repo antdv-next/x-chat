@@ -26,7 +26,7 @@ export type Segment =
       options: PermissionOption[];
       resolved?: { optionId: string | null; auto?: boolean };
     }
-  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string };
+  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; agentId?: string; agentName?: string };
 
 export interface Turn {
   id: string;
@@ -178,14 +178,30 @@ function applyOne(tr: Transcript, e: HostEvent): void {
     }
     case "notice": {
       const turn = tr.turns[tr.turns.length - 1];
+      const seg: Extract<Segment, { kind: "notice" }> = {
+        kind: "notice",
+        id: sid(),
+        level: e.level,
+        text: e.text,
+        agentId: e.agentId,
+        agentName: e.agentName,
+      };
       if (turn && !turn.end) {
         const lastSeg = turn.segments[turn.segments.length - 1];
         if (lastSeg?.kind === "notice" && lastSeg.text === e.text) return;
-        turn.segments.push({ kind: "notice", id: sid(), level: e.level, text: e.text });
+        turn.segments.push(seg);
       } else {
         const lastSeg = turn?.segments[turn.segments.length - 1];
         if (lastSeg?.kind === "notice" && lastSeg.text === e.text) return;
-        tr.turns.push({ id: sid(), user: null, segments: [{ kind: "notice", id: sid(), level: e.level, text: e.text }], startedAt: t, end: { stopReason: "notice", t } });
+        tr.turns.push({
+          id: sid(),
+          user: null,
+          agentId: e.agentId,
+          agentName: e.agentName,
+          segments: [seg],
+          startedAt: t,
+          end: { stopReason: "notice", t },
+        });
       }
       return;
     }

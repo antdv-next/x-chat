@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"syscall"
 
 	"github.com/egoist/mygo"
@@ -84,12 +85,112 @@ func desktop() {
 	mygo.Use(updater.Plugin)
 	data, cache := dataDirs()
 	var win *mygo.Window
-	h, err := host.New(host.Options{
-		DataDir:  data,
-		CacheDir: cache,
-		Version:  appVersion(),
-		Mode:     "desktop",
-		Push:     func(p host.Push) { PushEvent.Broadcast(p) },
+	var editorMu sync.Mutex
+	var editorWin *mygo.Window
+	var editorAlwaysOnTop bool
+	var h *host.Host
+
+	openEditorWindow := func() error {
+		editorMu.Lock()
+		existing := editorWin
+		pinTop := editorAlwaysOnTop
+		if existing != nil && !existing.IsDestroyed() {
+			editorMu.Unlock()
+			if existing.IsMinimized() {
+				existing.Restore()
+			}
+			existing.Show()
+			existing.Focus()
+			return nil
+		}
+		opts := mygo.WindowOptions{
+			Title:             "代码编辑器 · x-chat",
+			URL:               "/?window=editor",
+			Width:             920,
+			Height:            680,
+			MinWidth:          480,
+			MinHeight:         340,
+			TitleBarStyle:     mygo.TitleBarHiddenInset,
+			HideWindowButtons: runtime.GOOS != "darwin",
+			AlwaysOnTop:       pinTop,
+			StateKey:          "workspace-editor",
+		}
+		if runtime.GOOS == "darwin" {
+			opts.TrafficLightPosition = &mygo.Point{X: 14, Y: 14}
+		}
+		ew := mygo.NewWindow(opts)
+		editorWin = ew
+		editorMu.Unlock()
+
+		ew.OnClosed(func() {
+			editorMu.Lock()
+			if editorWin == ew {
+				editorWin = nil
+			}
+			editorMu.Unlock()
+			if h != nil {
+				h.MarkEditorClosed()
+			}
+		})
+		ew.Show()
+		ew.Focus()
+		return nil
+	}
+
+	closeEditorWindow := func() error {
+		editorMu.Lock()
+		ew := editorWin
+		editorMu.Unlock()
+		if ew != nil && !ew.IsDestroyed() {
+			ew.Close()
+		}
+		return nil
+	}
+
+	focusMainWindow := func() error {
+		if win != nil && !win.IsDestroyed() {
+			if win.IsMinimized() {
+				win.Restore()
+			}
+			win.Show()
+			win.Focus()
+		}
+		return nil
+	}
+
+	setEditorAlwaysOnTop := func(v bool) error {
+		editorMu.Lock()
+		editorAlwaysOnTop = v
+		ew := editorWin
+		editorMu.Unlock()
+		if ew != nil && !ew.IsDestroyed() {
+			ew.SetAlwaysOnTop(v)
+		}
+		return nil
+	}
+
+	setEditorDirty := func(v bool) error {
+		editorMu.Lock()
+		ew := editorWin
+		editorMu.Unlock()
+		if ew != nil && !ew.IsDestroyed() {
+			ew.SetDocumentEdited(v)
+		}
+		return nil
+	}
+
+	var err error
+	h, err = host.New(host.Options{
+		DataDir:              data,
+		CacheDir:             cache,
+		Version:              appVersion(),
+		Mode:                 "desktop",
+		Push:                 func(p host.Push) { PushEvent.Broadcast(p) },
+		OpenEditorWindow:     openEditorWindow,
+		CloseEditorWindow:    closeEditorWindow,
+		FocusMainWindow:      focusMainWindow,
+		SetEditorAlwaysOnTop: setEditorAlwaysOnTop,
+		SetEditorDirty:       setEditorDirty,
 		PickFolder: func(ctx context.Context) (string, error) {
 			paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 				Parent:    mygo.CallerWindow(ctx),
@@ -158,7 +259,9 @@ func desktop() {
 			opts.TrafficLightPosition = &mygo.Point{X: 18, Y: 18}
 		}
 		win = mygo.NewWindow(opts)
-		_ = win
+		win.OnClosed(func() {
+			_ = closeEditorWindow()
+		})
 		if runtime.GOOS == "darwin" {
 			mygo.App.SetMenu(appMenu())
 		}
