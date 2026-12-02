@@ -37,17 +37,22 @@ import type {
 
 export const inApp = isMyGo();
 
-async function call<T>(method: string, ...args: unknown[]): Promise<T> {
+async function request<T>(method: string, args: unknown[], signal?: AbortSignal): Promise<T> {
   if (inApp) return mygoCall<T>(`Host.${method}`, ...args);
   const res = await fetch(`api/call/${method}`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify(args),
     credentials: "same-origin",
+    signal,
   });
   const body = (await res.json().catch(() => ({ error: `HTTP ${res.status}` }))) as { result?: T; error?: string };
   if (!res.ok || body.error) throw new Error(body.error ?? `HTTP ${res.status}`);
   return body.result as T;
+}
+
+async function call<T>(method: string, ...args: unknown[]): Promise<T> {
+  return request<T>(method, args);
 }
 
 export const api = {
@@ -131,8 +136,12 @@ export const api = {
   workspaceRename: (cwd: string, oldRelPath: string, newRelPath: string) =>
     call<void>("WorkspaceRename", cwd, oldRelPath, newRelPath),
   workspaceDelete: (cwd: string, relPath: string) => call<void>("WorkspaceDelete", cwd, relPath),
-  workspaceSearch: (cwd: string, query: string, opts: WorkspaceSearchOptions = {}) =>
-    call<WorkspaceSearchResult>("WorkspaceSearch", cwd, query, opts),
+  workspaceSearch: (
+    cwd: string,
+    query: string,
+    opts: WorkspaceSearchOptions = {},
+    signal?: AbortSignal,
+  ) => request<WorkspaceSearchResult>("WorkspaceSearch", [cwd, query, opts], signal),
   editorOpen: (req: EditorOpenRequest) => call<void>("EditorOpen", req),
   editorTakePending: () => call<EditorOpenRequest[]>("EditorTakePending"),
   editorSync: (ev: EditorSyncEvent) => call<void>("EditorSync", ev),

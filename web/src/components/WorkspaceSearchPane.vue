@@ -38,7 +38,13 @@ const activeMatchKey = ref("");
 
 const inputRef = ref<HTMLInputElement | null>(null);
 let searchSeq = 0;
+let abortController: AbortController | null = null;
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelSearch() {
+  abortController?.abort();
+  abortController = null;
+}
 
 function focusInput() {
   void nextTick(() => {
@@ -67,6 +73,7 @@ watch(
   () => props.cwd,
   () => {
     searchSeq++;
+    cancelSearch();
     if (debounceTimer) {
       clearTimeout(debounceTimer);
       debounceTimer = null;
@@ -87,6 +94,7 @@ async function runSearch() {
   const cwd = props.cwd;
   if (!cwd || !q) {
     searchSeq++;
+    cancelSearch();
     searching.value = false;
     searchError.value = "";
     result.value = null;
@@ -94,24 +102,33 @@ async function runSearch() {
   }
 
   const seq = ++searchSeq;
+  cancelSearch();
+  const controller = new AbortController();
+  abortController = controller;
   searching.value = true;
   searchError.value = "";
   try {
-    const res = await api.workspaceSearch(cwd, q, {
-      caseSensitive: caseSensitive.value,
-      wholeWord: wholeWord.value,
-      regex: useRegex.value,
-      include: includePattern.value.trim() || undefined,
-      exclude: excludePattern.value.trim() || undefined,
-    });
+    const res = await api.workspaceSearch(
+      cwd,
+      q,
+      {
+        caseSensitive: caseSensitive.value,
+        wholeWord: wholeWord.value,
+        regex: useRegex.value,
+        include: includePattern.value.trim() || undefined,
+        exclude: excludePattern.value.trim() || undefined,
+      },
+      controller.signal,
+    );
     if (seq !== searchSeq || props.cwd !== cwd) return;
     result.value = res;
     for (const k of Object.keys(collapsedFiles)) delete collapsedFiles[k];
   } catch (e) {
-    if (seq !== searchSeq) return;
+    if (controller.signal.aborted || seq !== searchSeq) return;
     searchError.value = e instanceof Error ? e.message : String(e);
     result.value = null;
   } finally {
+    if (abortController === controller) abortController = null;
     if (seq === searchSeq) {
       searching.value = false;
     }
@@ -148,6 +165,8 @@ function triggerImmediateSearch() {
 
 function clearQuery() {
   query.value = "";
+  searchSeq++;
+  cancelSearch();
   searchError.value = "";
   result.value = null;
   activeMatchKey.value = "";
@@ -200,6 +219,7 @@ function onSelectMatch(filePath: string, match: WorkspaceSearchMatch, pin: boole
 
 onBeforeUnmount(() => {
   if (debounceTimer) clearTimeout(debounceTimer);
+  cancelSearch();
 });
 </script>
 

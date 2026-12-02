@@ -24,6 +24,14 @@ const (
 	workspaceSearchMaxSnippetRunes   = 220
 )
 
+// Traversal budget: the matcher result limits above only bound matches, so a
+// query with few hits in a huge tree would otherwise read every file. Overridable
+// in tests.
+var (
+	workspaceSearchMaxScanFiles = 20000
+	workspaceSearchMaxScanBytes = int64(200 << 20)
+)
+
 var workspaceSearchSkipFiles = map[string]bool{
 	".DS_Store": true,
 	"Thumbs.db": true,
@@ -249,6 +257,12 @@ func searchWorkspaceContent(ctx context.Context, root, query string, opts Worksp
 	if err != nil {
 		return empty, err
 	}
+	// WalkDir lstat's its root and never follows a symlinked root, which would
+	// yield zero results when cwd itself is a link. Resolve it once; symlinks
+	// inside the tree are still skipped below.
+	if resolved, evalErr := filepath.EvalSymlinks(cleanRoot); evalErr == nil {
+		cleanRoot = resolved
+	}
 	st, err := os.Stat(cleanRoot)
 	if err != nil || !st.IsDir() {
 		return empty, fmt.Errorf("工作目录不存在：%s", cleanRoot)
@@ -266,6 +280,8 @@ func searchWorkspaceContent(ctx context.Context, root, query string, opts Worksp
 	}
 
 	errStop := errors.New("search limit reached")
+	scannedFiles := 0
+	scannedBytes := int64(0)
 
 	walkErr := filepath.WalkDir(cleanRoot, func(fullPath string, d fs.DirEntry, err error) error {
 		if ctx != nil && ctx.Err() != nil {
@@ -296,7 +312,7 @@ func searchWorkspaceContent(ctx context.Context, root, query string, opts Worksp
 		}
 
 		rel, relErr := filepath.Rel(cleanRoot, fullPath)
-		if relErr != nil || strings.HasPrefix(rel, "..") {
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
 			return nil
 		}
 		relSlash := filepath.ToSlash(rel)
@@ -311,6 +327,13 @@ func searchWorkspaceContent(ctx context.Context, root, query string, opts Worksp
 		info, infoErr := d.Info()
 		if infoErr != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > workspaceSearchMaxFileBytes {
 			return nil
+		}
+
+		scannedFiles++
+		scannedBytes += info.Size()
+		if scannedFiles > workspaceSearchMaxScanFiles || scannedBytes > workspaceSearchMaxScanBytes {
+			res.Truncated = true
+			return errStop
 		}
 
 		data, readErr := os.ReadFile(fullPath)

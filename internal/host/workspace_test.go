@@ -182,3 +182,75 @@ func TestWorkspaceSearchContent(t *testing.T) {
 		t.Fatalf("expected invalid regex error, got %v", err)
 	}
 }
+
+func TestWorkspaceSearchResolvesSymlinkedRoot(t *testing.T) {
+	realRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(realRoot, "app.ts"), []byte("const needle = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	linkRoot := filepath.Join(t.TempDir(), "workspace")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	res, err := searchWorkspaceContent(context.Background(), linkRoot, "needle", WorkspaceSearchOptions{})
+	if err != nil {
+		t.Fatalf("search through symlinked root failed: %v", err)
+	}
+	if res.TotalFiles != 1 || res.Files[0].Path != "app.ts" {
+		t.Fatalf("expected app.ts through symlinked root, got %+v", res.Files)
+	}
+}
+
+func TestWorkspaceSearchSkipsSymlinks(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "inside.txt"), []byte("needle inside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("needle outside\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(root, "linked.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "linked-dir")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	res, err := searchWorkspaceContent(context.Background(), root, "needle", WorkspaceSearchOptions{})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if res.TotalFiles != 1 || res.Files[0].Path != "inside.txt" {
+		t.Fatalf("symlink outside the root leaked into results: %+v", res.Files)
+	}
+}
+
+func TestWorkspaceSearchScanBudget(t *testing.T) {
+	oldFiles, oldBytes := workspaceSearchMaxScanFiles, workspaceSearchMaxScanBytes
+	workspaceSearchMaxScanFiles = 2
+	workspaceSearchMaxScanBytes = 1 << 20
+	defer func() {
+		workspaceSearchMaxScanFiles, workspaceSearchMaxScanBytes = oldFiles, oldBytes
+	}()
+
+	root := t.TempDir()
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		if err := os.WriteFile(filepath.Join(root, name), []byte("needle\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := searchWorkspaceContent(context.Background(), root, "needle", WorkspaceSearchOptions{})
+	if err != nil {
+		t.Fatalf("search failed: %v", err)
+	}
+	if !res.Truncated {
+		t.Fatalf("expected scan budget to mark results truncated")
+	}
+	if res.TotalFiles != 2 {
+		t.Fatalf("expected traversal to stop after 2 files, got %+v", res.Files)
+	}
+}
