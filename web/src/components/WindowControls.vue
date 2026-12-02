@@ -12,6 +12,7 @@ const iconClass = "w-[16px] h-[16px] fill-none stroke-current";
 
 const maximized = ref(false);
 let resizeFrame = 0;
+let syncTimer: ReturnType<typeof setTimeout> | undefined;
 
 function syncMaximized() {
   if (!show.value) return;
@@ -34,7 +35,8 @@ async function toggleMaximize() {
     maximized.value = !next;
     return;
   }
-  setTimeout(syncMaximized, 120);
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncMaximized, 120);
 }
 
 /** Coalesce resize storms into one bridge call per frame. */
@@ -54,6 +56,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener("resize", onResize);
   if (resizeFrame) cancelAnimationFrame(resizeFrame);
+  clearTimeout(syncTimer);
 });
 </script>
 
