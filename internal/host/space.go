@@ -21,6 +21,7 @@ const (
 	spaceLeaderBotID = "__leader__"
 	maxSpaceHops     = 6
 	maxSpaceQueue    = 8 // per-bot pending invokes before new ones are dropped
+	spaceFlushRetry  = time.Second
 )
 
 func effectiveLeaderMode(sp Space) string {
@@ -102,14 +103,18 @@ type spaceStore struct {
 	dir string
 
 	mu       sync.Mutex
+	flushMu  sync.Mutex
 	spaces   map[string]*Space
 	sessions map[string][]*SpaceSession             // spaceID -> sessions (creation order)
 	events   map[string][]Event                     // runKey -> events
 	seqs     map[string]int64                       // runKey -> last seq
 	states   map[string]map[string]SpaceMemberState // runKey -> botID -> member state
 	dirty    map[string]bool                        // "\x00index", "ev:<runKey>", "st:<runKey>", "ss:<spaceID>"
+	dirtyRev map[string]uint64
+	revision uint64
 	gone     map[string]bool
 	timer    *time.Timer
+	write    func(string, []byte) error
 }
 
 func openSpaceStore(dir string) (*spaceStore, error) {
@@ -124,7 +129,9 @@ func openSpaceStore(dir string) (*spaceStore, error) {
 		seqs:     map[string]int64{},
 		states:   map[string]map[string]SpaceMemberState{},
 		dirty:    map[string]bool{},
+		dirtyRev: map[string]uint64{},
 		gone:     map[string]bool{},
+		write:    writeAtomic,
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "spaces_index.json"))
 	if err == nil {
@@ -208,12 +215,12 @@ func (s *spaceStore) loadSessionsLocked(spaceID string) []*SpaceSession {
 		}
 		t := now()
 		ss = []*SpaceSession{{ID: sid, Name: "会话 1", CreatedAt: t, UpdatedAt: t}}
-		s.dirty["ss:"+spaceID] = true
+		s.markDirtyLocked("ss:" + spaceID)
 		s.schedule()
 	}
 	if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == "" {
 		sp.ActiveSessionID = ss[0].ID
-		s.dirty["\x00index"] = true
+		s.markDirtyLocked("\x00index")
 		s.schedule()
 	}
 	s.sessions[spaceID] = ss
@@ -281,10 +288,10 @@ func (s *spaceStore) create(sp Space) Space {
 	s.events[runKey] = []Event{}
 	s.seqs[runKey] = 0
 	s.states[runKey] = map[string]SpaceMemberState{}
-	s.dirty["\x00index"] = true
-	s.dirty["ss:"+sp.ID] = true
-	s.dirty["ev:"+runKey] = true
-	s.dirty["st:"+runKey] = true
+	s.markDirtyLocked("\x00index")
+	s.markDirtyLocked("ss:" + sp.ID)
+	s.markDirtyLocked("ev:" + runKey)
+	s.markDirtyLocked("st:" + runKey)
 	s.schedule()
 	cp.Sessions = cloneSessions(s.sessions[sp.ID])
 	return cp
@@ -298,7 +305,7 @@ func (s *spaceStore) update(id string, fn func(sp *Space)) (Space, bool) {
 		return Space{}, false
 	}
 	fn(sp)
-	s.dirty["\x00index"] = true
+	s.markDirtyLocked("\x00index")
 	s.schedule()
 	cp := cloneSpace(*sp)
 	cp.Sessions = cloneSessions(s.loadSessionsLocked(id))
@@ -331,7 +338,7 @@ func (s *spaceStore) remove(id string) {
 		}
 	}
 	s.gone[id] = true
-	s.dirty["\x00index"] = true
+	s.markDirtyLocked("\x00index")
 	s.schedule()
 	s.mu.Unlock()
 	_ = os.RemoveAll(s.spaceDir(id))
@@ -375,26 +382,33 @@ func (s *spaceStore) latestSeq(runKey string) int64 {
 	return s.seqs[runKey]
 }
 
-func (s *spaceStore) append(runKey string, events ...Event) []Event {
+func (s *spaceStore) append(runKey string, events ...Event) ([]Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	spaceID, _ := splitSpaceRunKey(runKey)
+	spaceID, sessionID := splitSpaceRunKey(runKey)
 	if _, ok := s.spaces[spaceID]; !ok {
-		return nil
+		return nil, errors.New("协作空间不存在")
 	}
 	ev := s.loadEventsLocked(runKey)
+	artifacts := &spaceArtifactStore{root: s.sessionDir(spaceID, sessionID)}
 	stamped := make([]Event, 0, len(events))
-	for _, e := range events {
-		cp := cloneEvent(e)
-		s.seqs[runKey]++
-		cp["seq"] = s.seqs[runKey]
+	nextSeq := s.seqs[runKey]
+	for _, event := range events {
+		normalized, err := normalizeSpaceEvent(event, artifacts)
+		if err != nil {
+			return nil, err
+		}
+		cp := normalized
+		nextSeq++
+		cp["seq"] = nextSeq
 		ev = compactSpaceEvent(ev, cp)
 		stamped = append(stamped, cp)
 	}
+	s.seqs[runKey] = nextSeq
 	s.events[runKey] = ev
-	s.dirty["ev:"+runKey] = true
+	s.markDirtyLocked("ev:" + runKey)
 	s.schedule()
-	return stamped
+	return stamped, nil
 }
 
 // ------------------------------------------------------------ sessions CRUD
@@ -414,10 +428,10 @@ func (s *spaceStore) createSession(spaceID, name string) (SpaceSession, error) {
 	s.events[runKey] = []Event{}
 	s.seqs[runKey] = 0
 	s.states[runKey] = map[string]SpaceMemberState{}
-	s.dirty["ss:"+spaceID] = true
-	s.dirty["\x00index"] = true
-	s.dirty["ev:"+runKey] = true
-	s.dirty["st:"+runKey] = true
+	s.markDirtyLocked("ss:" + spaceID)
+	s.markDirtyLocked("\x00index")
+	s.markDirtyLocked("ev:" + runKey)
+	s.markDirtyLocked("st:" + runKey)
 	s.schedule()
 	return sess, nil
 }
@@ -430,7 +444,7 @@ func (s *spaceStore) renameSession(spaceID, sessionID, name string) (SpaceSessio
 		if x.ID == sessionID {
 			x.Name = name
 			x.UpdatedAt = now()
-			s.dirty["ss:"+spaceID] = true
+			s.markDirtyLocked("ss:" + spaceID)
 			s.schedule()
 			return *x, nil
 		}
@@ -459,7 +473,7 @@ func (s *spaceStore) archiveSession(spaceID, sessionID string, archived bool) (S
 		return SpaceSession{}, errors.New("空间至少保留一个活跃会话")
 	}
 	target.Archived = archived
-	s.dirty["ss:"+spaceID] = true
+	s.markDirtyLocked("ss:" + spaceID)
 	if archived {
 		if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == sessionID {
 			var next *SpaceSession
@@ -473,7 +487,7 @@ func (s *spaceStore) archiveSession(spaceID, sessionID string, archived bool) (S
 			}
 			if next != nil {
 				sp.ActiveSessionID = next.ID
-				s.dirty["\x00index"] = true
+				s.markDirtyLocked("\x00index")
 			}
 		}
 	}
@@ -506,7 +520,7 @@ func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
 	delete(s.states, runKey)
 	delete(s.dirty, "ev:"+runKey)
 	delete(s.dirty, "st:"+runKey)
-	s.dirty["ss:"+spaceID] = true
+	s.markDirtyLocked("ss:" + spaceID)
 	if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == sessionID {
 		var next *SpaceSession
 		for _, x := range s.sessions[spaceID] {
@@ -528,7 +542,7 @@ func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
 		}
 		sp.ActiveSessionID = next.ID
 	}
-	s.dirty["\x00index"] = true
+	s.markDirtyLocked("\x00index")
 	s.schedule()
 	s.mu.Unlock()
 	_ = os.RemoveAll(s.sessionDir(spaceID, sessionID))
@@ -546,7 +560,7 @@ func (s *spaceStore) updateSessionPreview(spaceID, sessionID, preview string) bo
 				x.Preview = preview
 			}
 			x.UpdatedAt = now()
-			s.dirty["ss:"+spaceID] = true
+			s.markDirtyLocked("ss:" + spaceID)
 			s.schedule()
 			return true
 		}
@@ -591,9 +605,15 @@ func (s *spaceStore) setMemberState(spaceID, sessionID, botID string, fn func(*S
 	fn(&ms)
 	ms.BotID = botID
 	st[botID] = ms
-	s.dirty["st:"+runKey] = true
+	s.markDirtyLocked("st:" + runKey)
 	s.schedule()
 	return ms
+}
+
+func (s *spaceStore) markDirtyLocked(key string) {
+	s.revision++
+	s.dirty[key] = true
+	s.dirtyRev[key] = s.revision
 }
 
 func (s *spaceStore) schedule() {
@@ -604,11 +624,29 @@ func (s *spaceStore) schedule() {
 }
 
 func (s *spaceStore) flush() {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+
 	s.mu.Lock()
-	s.timer = nil
-	jobs := map[string][]byte{}
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	if len(s.dirty) == 0 {
+		s.mu.Unlock()
+		return
+	}
+	type flushJob struct {
+		path     string
+		data     any
+		revision uint64
+		indent   bool
+	}
+	jobs := map[string]flushJob{}
 	for key := range s.dirty {
-		if key == "\x00index" {
+		job := flushJob{revision: s.dirtyRev[key]}
+		switch {
+		case key == "\x00index":
 			list := make([]*Space, 0, len(s.spaces))
 			for _, sp := range s.spaces {
 				cp := cloneSpace(*sp)
@@ -619,39 +657,88 @@ func (s *spaceStore) flush() {
 				list = append(list, &cp)
 			}
 			sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
-			b, _ := json.MarshalIndent(list, "", "  ")
-			jobs[filepath.Join(s.dir, "spaces_index.json")] = b
-			continue
-		}
-		if strings.HasPrefix(key, "ss:") {
+			job.path = filepath.Join(s.dir, "spaces_index.json")
+			job.data = list
+			job.indent = true
+		case strings.HasPrefix(key, "ss:"):
 			id := strings.TrimPrefix(key, "ss:")
-			if ss, ok := s.sessions[id]; ok {
-				b, _ := json.MarshalIndent(ss, "", "  ")
-				jobs[s.sessionsPath(id)] = b
+			ss, ok := s.sessions[id]
+			if !ok {
+				continue
 			}
-			continue
-		}
-		if strings.HasPrefix(key, "ev:") {
+			job.path = s.sessionsPath(id)
+			job.data = cloneSessions(ss)
+			job.indent = true
+		case strings.HasPrefix(key, "ev:"):
 			runKey := strings.TrimPrefix(key, "ev:")
-			if ev, ok := s.events[runKey]; ok {
-				b, _ := json.Marshal(ev)
-				jobs[s.transcriptPath(runKey)] = b
+			ev, ok := s.events[runKey]
+			if !ok {
+				continue
 			}
+			job.path = s.transcriptPath(runKey)
+			job.data = cloneSpaceEvents(ev)
+		case strings.HasPrefix(key, "st:"):
+			runKey := strings.TrimPrefix(key, "st:")
+			st, ok := s.states[runKey]
+			if !ok {
+				continue
+			}
+			cp := make(map[string]SpaceMemberState, len(st))
+			for botID, state := range st {
+				cp[botID] = state
+			}
+			job.path = s.statePath(runKey)
+			job.data = cp
+			job.indent = true
+		default:
 			continue
 		}
-		if strings.HasPrefix(key, "st:") {
-			runKey := strings.TrimPrefix(key, "st:")
-			if st, ok := s.states[runKey]; ok {
-				b, _ := json.MarshalIndent(st, "", "  ")
-				jobs[s.statePath(runKey)] = b
-			}
+		jobs[key] = job
+	}
+	s.mu.Unlock()
+
+	failed := map[string]bool{}
+	var failures []error
+	for key, job := range jobs {
+		var data []byte
+		var err error
+		if job.indent {
+			data, err = json.MarshalIndent(job.data, "", "  ")
+		} else {
+			data, err = json.Marshal(job.data)
+		}
+		if err != nil {
+			failed[key] = true
+			failures = append(failures, fmt.Errorf("encode %s: %w", job.path, err))
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(job.path), 0o755); err != nil {
+			failed[key] = true
+			failures = append(failures, fmt.Errorf("write %s: %w", job.path, err))
+			continue
+		}
+		if err := s.write(job.path, data); err != nil {
+			failed[key] = true
+			failures = append(failures, fmt.Errorf("write %s: %w", job.path, err))
 		}
 	}
-	s.dirty = map[string]bool{}
+
+	s.mu.Lock()
+	for key := range s.dirty {
+		if job, ok := jobs[key]; ok && s.dirtyRev[key] == job.revision {
+			delete(s.dirty, key)
+			delete(s.dirtyRev, key)
+		}
+	}
+	for key := range failed {
+		s.dirty[key] = true
+	}
+	if len(failed) > 0 && s.timer == nil {
+		s.timer = time.AfterFunc(spaceFlushRetry, s.flush)
+	}
 	s.mu.Unlock()
-	for path, b := range jobs {
-		_ = os.MkdirAll(filepath.Dir(path), 0o755)
-		_ = writeAtomic(path, b)
+	if len(failed) > 0 {
+		logf("保存协作空间失败，将重试: %v", errors.Join(failures...))
 	}
 }
 
@@ -673,6 +760,43 @@ func cloneSpace(sp Space) Space {
 		cp.AutoAllow = &v
 	}
 	return cp
+}
+
+func cloneSpaceEvents(events []Event) []Event {
+	out := make([]Event, len(events))
+	for i, event := range events {
+		out[i] = cloneSpaceEventValue(event).(Event)
+	}
+	return out
+}
+
+func cloneSpaceEventValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for key, item := range v {
+			out[key] = cloneSpaceEventValue(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			out[i] = cloneSpaceEventValue(item)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(v))
+		for i, item := range v {
+			out[i] = cloneSpaceEventValue(item).(map[string]any)
+		}
+		return out
+	case []string:
+		return append([]string(nil), v...)
+	case []byte:
+		return append([]byte(nil), v...)
+	default:
+		return value
+	}
 }
 
 func eventSeq(e Event) int64 {
@@ -735,6 +859,7 @@ func compactSpaceEvent(ev []Event, e Event) []Event {
 			for k, v := range call {
 				merged[k] = v
 			}
+			delete(merged, "rawOutput")
 			next := cloneEvent(ev[i])
 			next["toolCall"] = merged
 			next["seq"] = e["seq"]
@@ -1630,13 +1755,17 @@ func (h *Host) pushSpaceLive(spaceID, sessionID string) {
 	h.pushSpaceMeta(sp)
 }
 
-func (h *Host) emitSpace(runKey string, events ...Event) []Event {
-	stamped := h.spaces.append(runKey, events...)
+func (h *Host) emitSpace(runKey string, events ...Event) ([]Event, error) {
+	stamped, err := h.spaces.append(runKey, events...)
+	if err != nil {
+		logf("保存协作空间事件失败: %v", err)
+		return nil, err
+	}
 	if len(stamped) > 0 {
 		spaceID, sessionID := splitSpaceRunKey(runKey)
 		h.opts.Push(Push{Kind: "space_events", SpaceID: spaceID, SessionID: sessionID, Events: stamped})
 	}
-	return stamped
+	return stamped, nil
 }
 
 func (h *Host) effectiveSpaceAutoAllow(sp Space, bot Bot) bool {
@@ -2359,7 +2488,10 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 	if len(mentions) > 0 {
 		userEv["mentions"] = mentions
 	}
-	stamped := h.emitSpace(runKey, userEv)
+	stamped, err := h.emitSpace(runKey, userEv)
+	if err != nil {
+		return err
+	}
 	var msgSeq int64
 	if len(stamped) > 0 {
 		msgSeq = eventSeq(stamped[len(stamped)-1])

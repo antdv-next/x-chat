@@ -14,6 +14,7 @@ export interface AgentInfo {
   env?: Record<string, string>;
   homepage?: string;
   probe: string;
+  loginCommand?: string;
   /** Available is whether the agent's CLI was found on the PATH. */
   available: boolean;
   /** Resolved is where it was found. */
@@ -388,6 +389,23 @@ export interface Space {
   sessions?: SpaceSession[];
 }
 
+/** SpaceArtifact is the desktop/API representation of a lazily loaded artifact. */
+export interface SpaceArtifact {
+  ref: SpaceArtifactRef;
+  data: string;
+}
+
+/** SpaceArtifactRef identifies a large payload stored outside the event stream. */
+export interface SpaceArtifactRef {
+  artifactId: string;
+  path: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+  compression?: string;
+  preview?: string;
+}
+
 /** SpaceDetail is a space with one session's transcript and live member states. */
 export interface SpaceDetail {
   space: Space;
@@ -639,6 +657,8 @@ export const Host = {
   editorTakePending: bind<[], EditorOpenRequest[]>("Host.EditorTakePending", () => []),
   /** GetBotFiles returns a bot's on-disk SOUL.md and MEMORY.md, creating defaults if missing. */
   getBotFiles: bind<[string], BotFiles>("Host.GetBotFiles", (botID: string) => [botID]),
+  /** GetSpaceArtifact loads one lazily stored payload from a space session. */
+  getSpaceArtifact: bind<[string, string, string], SpaceArtifact>("Host.GetSpaceArtifact", (id: string, sessionID: string, artifactID: string) => [id, sessionID, artifactID]),
   /** GetSpaceFiles returns a space's on-disk SOUL.md, MEMORY.md, and ROSTER.md. */
   getSpaceFiles: bind<[string], SpaceFiles>("Host.GetSpaceFiles", (id: string) => [id]),
   /** GitCheckout switches the git repository at path to branch and returns updated info. */

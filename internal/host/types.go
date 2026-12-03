@@ -128,6 +128,23 @@ type SpaceMemberLive struct {
 	ActiveRunID string `json:"activeRunId,omitempty"`
 }
 
+// SpaceArtifactRef identifies a large payload stored outside the event stream.
+type SpaceArtifactRef struct {
+	ArtifactID  string `json:"artifactId"`
+	Path        string `json:"path"`
+	MIMEType    string `json:"mimeType"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	Compression string `json:"compression,omitempty"`
+	Preview     string `json:"preview,omitempty"`
+}
+
+// SpaceArtifact is the desktop/API representation of a lazily loaded artifact.
+type SpaceArtifact struct {
+	Ref  SpaceArtifactRef `json:"ref"`
+	Data string           `json:"data"`
+}
+
 // SpaceDetail is a space with one session's transcript and live member states.
 type SpaceDetail struct {
 	Space    Space             `json:"space"`

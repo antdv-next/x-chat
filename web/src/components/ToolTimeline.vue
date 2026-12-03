@@ -37,6 +37,8 @@ const props = defineProps<{
    * `open`: compact clickable status row that emits `open` instead of expanding inline (Space main feed).
    */
   clickMode?: "expand" | "open";
+  spaceId?: string;
+  sessionId?: string;
 }>();
 
 const emit = defineEmits<{
@@ -102,8 +104,11 @@ function diffsOf(call: ToolCall) {
 function textOutputOf(call: ToolCall): string {
   const text: string[] = [];
   for (const c of call.content ?? []) {
-    if (c.type === "content" && c.content.type === "text" && c.content.text) {
-      text.push(c.content.text);
+    if (c.type === "content" && c.content.type === "text") {
+      const artifactId = c.content.artifactRef?.artifactId;
+      const fullText = artifactId ? artifactTexts.value[artifactKey(artifactId)] : undefined;
+      const value = fullText ?? c.content.text;
+      if (value) text.push(value);
     }
   }
   return text.join("\n").trim().slice(0, 6000);
@@ -111,11 +116,22 @@ function textOutputOf(call: ToolCall): string {
 
 function hasTextOutput(call: ToolCall): boolean {
   for (const c of call.content ?? []) {
-    if (c.type === "content" && c.content.type === "text" && c.content.text && c.content.text.trim()) {
+    if (c.type === "content" && c.content.type === "text" && c.content.text?.trim()) {
       return true;
     }
   }
   return false;
+}
+
+function artifactStateOf(call: ToolCall): "loading" | "error" | undefined {
+  for (const content of call.content ?? []) {
+    if (content.type !== "content" || content.content.type !== "text") continue;
+    const artifactId = content.content.artifactRef?.artifactId;
+    if (artifactId && artifactStates.value[artifactKey(artifactId)]) {
+      return artifactStates.value[artifactKey(artifactId)];
+    }
+  }
+  return undefined;
 }
 
 function hasDiff(call: ToolCall): boolean {
@@ -353,6 +369,47 @@ const headerTitle = computed(() => {
 const expandedKeys = ref<Set<string>>(new Set());
 const mountedKeys = ref<Set<string>>(new Set());
 const pendingExpand = new Set<string>();
+const artifactTexts = ref<Record<string, string>>({});
+const artifactStates = ref<Record<string, "loading" | "error">>({});
+const artifactPending = new Set<string>();
+
+function artifactKey(artifactId: string) {
+  return `${props.spaceId ?? ""}/${props.sessionId ?? ""}/${artifactId}`;
+}
+
+function loadToolArtifacts(call: ToolCall) {
+  if (!props.spaceId || !props.sessionId) return;
+  for (const content of call.content ?? []) {
+    if (content.type !== "content" || content.content.type !== "text") continue;
+    const artifactId = content.content.artifactRef?.artifactId;
+    if (!artifactId) continue;
+    const key = artifactKey(artifactId);
+    if (key in artifactTexts.value || key in artifactStates.value || artifactPending.has(key)) continue;
+    artifactPending.add(key);
+    artifactStates.value = { ...artifactStates.value, [key]: "loading" };
+    void api
+      .getSpaceArtifact(props.spaceId, props.sessionId, artifactId)
+      .then((artifact) => {
+        const bytes = Uint8Array.from(atob(artifact.data), (char) => char.charCodeAt(0));
+        artifactTexts.value = { ...artifactTexts.value, [key]: new TextDecoder().decode(bytes) };
+        const states = { ...artifactStates.value };
+        delete states[key];
+        artifactStates.value = states;
+      })
+      .catch(() => {
+        artifactStates.value = { ...artifactStates.value, [key]: "error" };
+      })
+      .finally(() => artifactPending.delete(key));
+  }
+}
+
+function loadExpandedArtifacts() {
+  for (const item of timelineItems.value) {
+    if (item.kind === "tool" && expandedKeys.value.has(item.id)) loadToolArtifacts(item.call);
+  }
+}
+
+watch([expandedKeys, allToolCalls, () => props.spaceId, () => props.sessionId], loadExpandedArtifacts);
 
 function toggleStep(id: string) {
   if (expandedKeys.value.has(id) || pendingExpand.has(id)) {
@@ -624,6 +681,12 @@ function toggleStep(id: string) {
                       :path="d.path"
                     />
 
+                    <div
+                      v-if="artifactStateOf(item.call)"
+                      class="text-[11px] text-ink-3 px-[10px]"
+                    >
+                      {{ artifactStateOf(item.call) === "loading" ? "正在加载完整输出…" : "完整输出加载失败，当前显示预览" }}
+                    </div>
                     <pre
                       v-if="textOutputOf(item.call)"
                       class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"

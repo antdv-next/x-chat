@@ -16,6 +16,7 @@ import type { MessageScrollerItem, MessageScrollerRef } from "@antdv-next/x-pro"
 import { Icon } from "@iconify/vue";
 import { Dropdown, Image, Modal, Tooltip, message } from "antdv-next";
 import { computed, h, nextTick, ref, watch } from "vue";
+import { api } from "../api";
 import {
   LEADER_BOT_ID,
   activeSpace,
@@ -67,6 +68,46 @@ const runningMembers = computed(() =>
 const anyRunning = computed(() => runningMembers.value.length > 0);
 const loadingHistory = computed(() => Boolean(store.spaceLoading[space.value.id]) && !transcript.value);
 const items = computed(() => transcript.value?.items ?? []);
+const artifactImageUrls = ref<Record<string, string>>({});
+const artifactImagePending = new Set<string>();
+
+function artifactImageKey(spaceId: string, sessionId: string, artifactId: string) {
+  return `${spaceId}/${sessionId}/${artifactId}`;
+}
+
+function imageSrc(img: Extract<Block, { type: "image" }>) {
+  if (img.data) return `data:${img.mimeType};base64,${img.data}`;
+  const artifactId = img.artifactRef?.artifactId;
+  if (!artifactId) return "";
+  return artifactImageUrls.value[artifactImageKey(space.value.id, sessionId.value, artifactId)] ?? "";
+}
+
+watch(
+  items,
+  (nextItems) => {
+    for (const item of nextItems) {
+      if (item.kind !== "user") continue;
+      for (const block of item.blocks) {
+        if (block.type !== "image" || block.data || !block.artifactRef) continue;
+        const artifactId = block.artifactRef.artifactId;
+        const key = artifactImageKey(space.value.id, sessionId.value, artifactId);
+        if (artifactImageUrls.value[key] || artifactImagePending.has(key)) continue;
+        artifactImagePending.add(key);
+        void api
+          .getSpaceArtifact(space.value.id, sessionId.value, artifactId)
+          .then((artifact) => {
+            artifactImageUrls.value = {
+              ...artifactImageUrls.value,
+              [key]: `data:${block.mimeType};base64,${artifact.data}`,
+            };
+          })
+          .catch(() => {})
+          .finally(() => artifactImagePending.delete(key));
+      }
+    }
+  },
+  { immediate: true },
+);
 
 const scroller = ref<MessageScrollerRef | null>(null);
 const following = ref(true);
@@ -1156,7 +1197,7 @@ async function confirmDelete() {
                         <Image
                           v-for="(img, imgIdx) in item.blocks.filter((b): b is Extract<Block, { type: 'image' }> => b.type === 'image')"
                           :key="imgIdx"
-                          :src="`data:${img.mimeType};base64,${img.data}`"
+                          :src="imageSrc(img)"
                           alt="附件图片"
                         />
                       </div>

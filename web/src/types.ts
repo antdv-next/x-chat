@@ -291,9 +291,24 @@ export interface SkillInfo {
   path?: string;
 }
 
+export interface SpaceArtifactRef {
+  artifactId: string;
+  path?: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+  compression?: string;
+  preview?: string;
+}
+
+export interface SpaceArtifact {
+  ref: SpaceArtifactRef;
+  data: string;
+}
+
 export type Block =
   | { type: "text"; text: string }
-  | { type: "image"; data: string; mimeType: string; uri?: string }
+  | { type: "image"; data?: string; mimeType: string; uri?: string; artifactRef?: SpaceArtifactRef }
   | { type: "resource_link"; uri: string; name: string; mimeType?: string; size?: number }
   | { type: "resource"; resource: { uri: string; text: string; mimeType?: string } };
 
@@ -309,7 +324,7 @@ export interface ToolCall {
 }
 
 export type ToolContent =
-  | { type: "content"; content: { type: string; text?: string; data?: string; mimeType?: string } }
+  | { type: "content"; content: { type: string; text?: string; data?: string; mimeType?: string; artifactRef?: SpaceArtifactRef; textTruncated?: boolean } }
   | { type: "diff"; path: string; oldText?: string | null; newText: string }
   | { type: "terminal"; terminalId: string };
 

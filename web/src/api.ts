@@ -22,6 +22,7 @@ import type {
   Settings,
   SkillInfo,
   Space,
+  SpaceArtifact,
   SpaceDetail,
   SpaceSession,
   SpaceFiles,
@@ -100,6 +101,8 @@ export const api = {
   updateSpace: (id: string, input: SpaceInput) => call<Space>("UpdateSpace", id, input),
   deleteSpace: (id: string) => call<void>("DeleteSpace", id),
   openSpace: (id: string, sessionId?: string) => call<SpaceDetail>("OpenSpace", id, sessionId ?? ""),
+  getSpaceArtifact: (id: string, sessionId: string, artifactId: string) =>
+    call<SpaceArtifact>("GetSpaceArtifact", id, sessionId, artifactId),
   sendSpace: (id: string, sessionId: string, blocks: Block[]) => call<void>("SendSpace", id, sessionId, blocks),
   cancelSpaceSession: (id: string, sessionId: string) => call<void>("CancelSpaceSession", id, sessionId),
   cancelSpaceBot: (id: string, sessionId: string, botId: string) => call<void>("CancelSpaceBot", id, sessionId, botId),

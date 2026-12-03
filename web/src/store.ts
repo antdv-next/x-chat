@@ -1340,7 +1340,9 @@ export async function newSpaceSession(spaceId: string, name?: string) {
 
 export async function renameSpaceSession(spaceId: string, sessionId: string, name: string) {
   await api.renameSpaceSession(spaceId, sessionId, name);
-  await loadSpace(spaceId, sessionId);
+  const sp = store.spaces[spaceId];
+  const target = sp?.sessions?.find((s) => s.id === sessionId);
+  if (target) target.name = name;
 }
 
 export async function archiveSpaceSession(spaceId: string, sessionId: string, archived: boolean) {
