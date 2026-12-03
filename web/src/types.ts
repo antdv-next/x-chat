@@ -210,7 +210,6 @@ export interface AgentInfo {
   env?: Record<string, string>;
   homepage?: string;
   probe: string;
-  loginCommand?: string;
   available: boolean;
   resolved?: string;
   custom?: boolean;

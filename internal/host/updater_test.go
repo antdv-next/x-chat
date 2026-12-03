@@ -45,6 +45,64 @@ func TestGrokAgentUpdateMetadata(t *testing.T) {
 	}
 }
 
+func TestGrokInstallChannelClassification(t *testing.T) {
+	spec, ok := auMatchAgent(auDefaultAgents(), "grok")
+	if !ok {
+		t.Fatal("grok 不在默认 agent 列表中")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nativeDir := filepath.Join(home, ".grok", "bin")
+	foundNativeDir := false
+	for _, dir := range spec.NativeDirs {
+		if dir == nativeDir {
+			foundNativeDir = true
+			break
+		}
+	}
+	if !foundNativeDir {
+		t.Fatalf("NativeDirs = %v, want %s", spec.NativeDirs, nativeDir)
+	}
+
+	t.Run("npm global", func(t *testing.T) {
+		root := t.TempDir()
+		npmRoot := filepath.Join(root, "node_modules")
+		bin := filepath.Join(npmRoot, ".bin", "grok")
+		got := auClassifyPath(bin, spec, auClassifyContext{
+			Facts:    auSystemFacts{NpmRoots: []string{npmRoot}},
+			Realpath: func(path string) (string, error) { return path, nil },
+		})
+		if got.Channel != auChannelNpm {
+			t.Fatalf("channel = %q, want npm", got.Channel)
+		}
+	})
+
+	t.Run("mise install", func(t *testing.T) {
+		install := filepath.Join(t.TempDir(), "npm-xai-official-grok", "1.0.100")
+		bin := filepath.Join(install, "node_modules", ".bin", "grok")
+		got := auClassifyPath(bin, spec, auClassifyContext{
+			Facts:    auSystemFacts{MiseInstallPaths: []string{install}},
+			Realpath: func(path string) (string, error) { return path, nil },
+		})
+		if got.Channel != auChannelMise {
+			t.Fatalf("channel = %q, want mise", got.Channel)
+		}
+	})
+
+	t.Run("native install", func(t *testing.T) {
+		bin := filepath.Join(nativeDir, "grok")
+		got := auClassifyPath(bin, spec, auClassifyContext{
+			Realpath:          func(path string) (string, error) { return path, nil },
+			NativeBinaryCheck: func(string) bool { return true },
+		})
+		if got.Channel != auChannelNative {
+			t.Fatalf("channel = %q, want native", got.Channel)
+		}
+	})
+}
+
 func TestAgentUpdateClassifyAndInspect(t *testing.T) {
 	agent := auAgentSpec{
 		ID:         "codex",

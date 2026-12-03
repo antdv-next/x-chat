@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -319,6 +320,13 @@ func (h *Host) agents() []AgentInfo {
 		if o, ok := s.Agents[p.ID]; ok {
 			a.Disabled = o.Disabled
 			if o.Command != "" {
+				if rest, ok := strings.CutPrefix(a.LoginCommand, p.Command+" "); ok {
+					command := o.Command
+					if strings.ContainsAny(command, " \t") {
+						command = `"` + command + `"`
+					}
+					a.LoginCommand = command + " " + rest
+				}
 				a.Command, a.Args, a.Probe = o.Command, o.Args, o.Command
 			}
 			a.Env = o.Env
@@ -695,11 +703,13 @@ func (h *Host) probeAgent(ctx context.Context, agentID, cwd string, refresh bool
 	return res.ConfigOptions, nil
 }
 
+var authErrorPattern = regexp.MustCompile(`(?i)\b(?:o?auth(?:entication|enticated|enticate|orization|orized)?|unauthenticated|login|log[ -]?in|unauthorized)\b`)
+
 func friendlyError(a AgentInfo, err error) error {
 	msg := err.Error()
 	low := strings.ToLower(msg)
 	switch {
-	case strings.Contains(low, "auth") || strings.Contains(low, "login") || strings.Contains(low, "unauthorized"):
+	case authErrorPattern.MatchString(strings.ReplaceAll(msg, "_", " ")):
 		login := a.LoginCommand
 		if login == "" {
 			login = a.Probe

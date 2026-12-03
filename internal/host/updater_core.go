@@ -217,7 +217,7 @@ func auDefaultAgents() []auAgentSpec {
 			MiseTools:    []string{"npm:@xai-official/grok"},
 			NpmPackage:   "@xai-official/grok",
 			NativeUpdate: []string{"grok", "update"},
-			NativeDirs:   []string{localBin},
+			NativeDirs:   []string{localBin, filepath.Join(home, ".grok", "bin")},
 		},
 		{
 			ID:         "dsh",
