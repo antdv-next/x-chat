@@ -178,14 +178,15 @@ type CustomAgent struct {
 
 // AgentInfo is an agent the user may start a conversation with.
 type AgentInfo struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	Description string            `json:"description"`
-	Command     string            `json:"command"`
-	Args        []string          `json:"args"`
-	Env         map[string]string `json:"env,omitempty"`
-	Homepage    string            `json:"homepage,omitempty"`
-	Probe       string            `json:"probe"`
+	ID           string            `json:"id"`
+	Name         string            `json:"name"`
+	Description  string            `json:"description"`
+	Command      string            `json:"command"`
+	Args         []string          `json:"args"`
+	Env          map[string]string `json:"env,omitempty"`
+	Homepage     string            `json:"homepage,omitempty"`
+	Probe        string            `json:"probe"`
+	LoginCommand string            `json:"loginCommand,omitempty"`
 	// Available is whether the agent's CLI was found on the PATH.
 	Available bool `json:"available"`
 	// Resolved is where it was found.
@@ -195,13 +196,14 @@ type AgentInfo struct {
 }
 
 type preset struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	Command     string   `json:"command"`
-	Args        []string `json:"args"`
-	Probe       string   `json:"probe"`
-	Homepage    string   `json:"homepage"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Command      string   `json:"command"`
+	Args         []string `json:"args"`
+	Probe        string   `json:"probe"`
+	Homepage     string   `json:"homepage"`
+	LoginCommand string   `json:"loginCommand,omitempty"`
 }
 
 // Meta describes a conversation in the sidebar.

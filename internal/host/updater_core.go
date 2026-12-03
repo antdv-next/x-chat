@@ -211,6 +211,15 @@ func auDefaultAgents() []auAgentSpec {
 			NativeDirs:   []string{localBin},
 		},
 		{
+			ID:           "grok",
+			Name:         "Grok Build",
+			Bin:          "grok",
+			MiseTools:    []string{"npm:@xai-official/grok"},
+			NpmPackage:   "@xai-official/grok",
+			NativeUpdate: []string{"grok", "update"},
+			NativeDirs:   []string{localBin, filepath.Join(home, ".grok", "bin")},
+		},
+		{
 			ID:         "dsh",
 			Name:       "DeepSeek Harness",
 			Bin:        "dsh",

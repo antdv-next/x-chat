@@ -9,7 +9,7 @@
   </p>
 </div>
 
-X-Chat 是一个本地优先的桌面与 Web 工作台。它通过 [Agent Client Protocol（ACP）](https://agentclientprotocol.com) 连接本机已安装的 Claude Code、Codex、Antigravity、OpenCode、Pi、Oh My Pi，也支持自定义编程 Agent。
+X-Chat 是一个本地优先的桌面与 Web 工作台。它通过 [Agent Client Protocol（ACP）](https://agentclientprotocol.com) 连接本机已安装的 Claude Code、Codex、Antigravity、OpenCode、Grok Build、Pi、Oh My Pi，也支持自定义编程 Agent。
 
 <p align="center">
   <img src="docs/screenshots/hero-light.png" alt="对话中的执行计划、工具调用和代码输出" width="88%" />

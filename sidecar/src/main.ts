@@ -54,6 +54,7 @@ export interface AgentPreset {
   args: string[];
   /** Executable whose presence on PATH means the agent can run. */
   probe: string;
+  loginCommand?: string;
   homepage: string;
 }
 
@@ -126,6 +127,16 @@ export function catalog(): AgentPreset[] {
       args: ["--acp"],
       probe: "qoder",
       homepage: "https://qoder.com",
+    },
+    {
+      id: "grok",
+      name: "Grok Build",
+      description: "xAI 官方 CLI，原生 ACP（grok agent stdio）",
+      command: "grok",
+      args: ["agent", "stdio"],
+      probe: "grok",
+      loginCommand: "grok login",
+      homepage: "https://x.ai/cli",
     },
     {
       id: "oh-my-pi",

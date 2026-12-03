@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -314,11 +315,18 @@ func (h *Host) agents() []AgentInfo {
 	for _, p := range presets {
 		a := AgentInfo{
 			ID: p.ID, Name: p.Name, Description: p.Description, Command: p.Command, Args: p.Args,
-			Homepage: p.Homepage, Probe: p.Probe,
+			Homepage: p.Homepage, Probe: p.Probe, LoginCommand: p.LoginCommand,
 		}
 		if o, ok := s.Agents[p.ID]; ok {
 			a.Disabled = o.Disabled
 			if o.Command != "" {
+				if rest, ok := strings.CutPrefix(a.LoginCommand, p.Command+" "); ok {
+					command := o.Command
+					if strings.ContainsAny(command, " \t") {
+						command = `"` + command + `"`
+					}
+					a.LoginCommand = command + " " + rest
+				}
 				a.Command, a.Args, a.Probe = o.Command, o.Args, o.Command
 			}
 			a.Env = o.Env
@@ -695,12 +703,18 @@ func (h *Host) probeAgent(ctx context.Context, agentID, cwd string, refresh bool
 	return res.ConfigOptions, nil
 }
 
+var authErrorPattern = regexp.MustCompile(`(?i)\b(?:o?auth(?:entication|enticated|enticate|orization|orized)?|unauthenticated|login|log[ -]?in|unauthorized)\b`)
+
 func friendlyError(a AgentInfo, err error) error {
 	msg := err.Error()
 	low := strings.ToLower(msg)
 	switch {
-	case strings.Contains(low, "auth") || strings.Contains(low, "login") || strings.Contains(low, "unauthorized"):
-		return fmt.Errorf("%s 需要先登录：在终端运行 %s 完成登录后重试（%s）", a.Name, a.Probe, msg)
+	case authErrorPattern.MatchString(strings.ReplaceAll(msg, "_", " ")):
+		login := a.LoginCommand
+		if login == "" {
+			login = a.Probe
+		}
+		return fmt.Errorf("%s 需要先登录：在终端运行 %s 完成登录后重试（%s）", a.Name, login, msg)
 	case strings.Contains(low, "agent_not_found") || strings.Contains(low, "enoent"):
 		return fmt.Errorf("启动 %s 失败：找不到命令 %s", a.Name, a.Command)
 	}

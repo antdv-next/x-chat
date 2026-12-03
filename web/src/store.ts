@@ -95,6 +95,8 @@ export const store = reactive({
   activeSpaceSessionId: null as string | null,
   spaceDialogOpen: false,
   spaceDialogEditId: null as string | null,
+  /** Bot ID whose execution detail modal is open in SpaceBotList (shared so SpaceView can trigger it). */
+  spaceInspectBotId: null as string | null,
   /** Working directory currently shown in the UI; "" means no workspace attached. */
   currentCwd: initialStoredCwd ?? "",
   /** Whether the user has an explicit working-directory preference (including ""). */
@@ -1261,6 +1263,14 @@ export function setNavMode(mode: NavMode) {
 export function openSpaceDialog(editId: string | null = null) {
   store.spaceDialogEditId = editId;
   store.spaceDialogOpen = true;
+}
+
+export function openSpaceBotInspect(botId: string) {
+  store.spaceInspectBotId = botId;
+}
+
+export function closeSpaceBotInspect() {
+  store.spaceInspectBotId = null;
 }
 
 // Loads are serialized per space: dropping a concurrent load used to swallow

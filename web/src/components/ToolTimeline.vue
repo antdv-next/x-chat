@@ -17,7 +17,7 @@ import { Think } from "@antdv-next/x";
 import { message } from "antdv-next";
 import { computed, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { api, inApp } from "../api";
-import { activeMeta, openWorkspaceFile } from "../store";
+import { activeMeta, activeSpace, openWorkspaceFile } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import type { Segment } from "../transcript";
 import type { ToolCall } from "../types";
@@ -32,6 +32,15 @@ import TextBlock from "./TextBlock.vue";
 const props = defineProps<{
   segments: Segment[];
   live: boolean;
+  /**
+   * `expand` (default): inline collapsible Think timeline (Chat & Bot detail dialog).
+   * `open`: compact clickable status row that emits `open` instead of expanding inline (Space main feed).
+   */
+  clickMode?: "expand" | "open";
+}>();
+
+const emit = defineEmits<{
+  open: [];
 }>();
 
 const KIND_META: Record<string, { label: string; activeText: string; icon: () => unknown }> = {
@@ -77,7 +86,7 @@ function fileBadgeOf(call: ToolCall): string {
 
 function openLocation(path?: string) {
   if (!path) return;
-  const cwd = activeMeta.value?.cwd ?? "";
+  const cwd = activeMeta.value?.cwd || activeSpace.value?.cwd || "";
   if (openWorkspaceFile(path, cwd)) return;
   if (inApp) {
     void api.openLink(path, cwd).catch((err) => message.error(err instanceof Error ? err.message : String(err)));
@@ -378,7 +387,29 @@ function toggleStep(id: string) {
 
 <template>
   <div v-if="timelineItems.length" class="xc-tool-timeline mb-2">
+    <button
+      v-if="props.clickMode === 'open'"
+      type="button"
+      class="inline-flex items-center gap-[6px] max-w-full py-[3px] pr-2 pl-[6px] -ml-[6px] rounded-[8px] border-0 bg-transparent text-[12.5px] font-medium leading-[20px] text-ink-2 cursor-pointer transition-colors duration-140 ease-xc hover:bg-hover hover:text-ink"
+      title="点击查看执行过程"
+      @click="emit('open')"
+    >
+      <span class="min-w-0 truncate" :class="{ 'shimmer-text': isProcessing }">{{ headerTitle }}</span>
+      <svg
+        viewBox="0 0 24 24"
+        fill="none"
+        stroke="currentColor"
+        stroke-width="2.2"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+        class="w-[11px] h-[11px] text-ink-3 flex-none"
+        aria-hidden="true"
+      >
+        <polyline points="9 18 15 12 9 6" />
+      </svg>
+    </button>
     <Think
+      v-else
       :title="headerTitle"
       :blink="isProcessing"
       :default-expanded="false"
