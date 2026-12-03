@@ -24,6 +24,27 @@ func TestAgentUpdateVersions(t *testing.T) {
 	}
 }
 
+func TestGrokAgentUpdateMetadata(t *testing.T) {
+	spec, ok := auMatchAgent(auDefaultAgents(), "grok")
+	if !ok {
+		t.Fatal("grok 不在默认 agent 列表中")
+	}
+	if spec.Bin != "grok" || spec.NpmPackage != "@xai-official/grok" {
+		t.Fatalf("Grok metadata = %+v", spec)
+	}
+	if !reflect.DeepEqual(spec.MiseTools, []string{"npm:@xai-official/grok"}) {
+		t.Fatalf("MiseTools = %v", spec.MiseTools)
+	}
+	want := []string{"grok", "update"}
+	if got := auBuildUpgradeCommand(spec, auChannelInstall{Channel: auChannelNative}, auCommandOptions{}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("native update = %v, want %v", got, want)
+	}
+	want = []string{"npm", "install", "-g", "@xai-official/grok@latest", "--no-fund", "--no-audit", "--loglevel=http"}
+	if got := auBuildUpgradeCommand(spec, auChannelInstall{Channel: auChannelNpm}, auCommandOptions{}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("npm update = %v, want %v", got, want)
+	}
+}
+
 func TestAgentUpdateClassifyAndInspect(t *testing.T) {
 	agent := auAgentSpec{
 		ID:         "codex",

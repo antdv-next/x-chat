@@ -9,7 +9,7 @@
   </p>
 </div>
 
-X-Chat is a local-first desktop and web workbench for Claude Code, Codex, Antigravity, OpenCode, Pi, Oh My Pi, and custom coding agents. It connects to the agents you already have installed through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com).
+X-Chat is a local-first desktop and web workbench for Claude Code, Codex, Antigravity, OpenCode, Grok Build, Pi, Oh My Pi, and custom coding agents. It connects to the agents you already have installed through the [Agent Client Protocol (ACP)](https://agentclientprotocol.com).
 
 <p align="center">
   <img src="docs/screenshots/hero-light.png" alt="Conversation showing an execution plan, tool calls, and code output" width="88%" />

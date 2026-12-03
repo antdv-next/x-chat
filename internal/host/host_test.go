@@ -1,6 +1,7 @@
 package host
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -74,18 +75,38 @@ func TestSidecarAgentCatalog(t *testing.T) {
 	}
 	var agentIDs []string
 	var openCode AgentInfo
+	var grok AgentInfo
 	for _, agent := range NewAPI(h).Agents() {
 		agentIDs = append(agentIDs, agent.ID)
 		if agent.ID == "opencode" {
 			openCode = agent
 		}
+		if agent.ID == "grok" {
+			grok = agent
+		}
 	}
-	want := []string{"claude-code", "codex", "antigravity", "opencode", "codebuddy", "qoder", "oh-my-pi", "pi", "dsh"}
+	want := []string{"claude-code", "codex", "antigravity", "opencode", "codebuddy", "qoder", "grok", "oh-my-pi", "pi", "dsh"}
 	if !slices.Equal(agentIDs, want) {
 		t.Fatalf("agent IDs = %v, want %v", agentIDs, want)
 	}
 	if openCode.Command != "opencode" || openCode.Probe != "opencode" || !slices.Equal(openCode.Args, []string{"acp"}) {
 		t.Fatalf("OpenCode launch = %q %q (probe %q), want opencode acp", openCode.Command, openCode.Args, openCode.Probe)
+	}
+	if grok.Command != "grok" || grok.Probe != "grok" || !slices.Equal(grok.Args, []string{"agent", "stdio"}) || grok.LoginCommand != "grok login" {
+		t.Fatalf("Grok launch = %q %q (probe %q, login %q), want grok agent stdio", grok.Command, grok.Args, grok.Probe, grok.LoginCommand)
+	}
+}
+
+func TestFriendlyErrorUsesAgentLoginCommand(t *testing.T) {
+	got := friendlyError(AgentInfo{Name: "Grok Build", Probe: "grok", LoginCommand: "grok login"}, errors.New("unauthorized"))
+	want := "Grok Build 需要先登录：在终端运行 grok login 完成登录后重试（unauthorized）"
+	if got.Error() != want {
+		t.Fatalf("friendlyError = %q, want %q", got, want)
+	}
+	got = friendlyError(AgentInfo{Name: "Example", Probe: "example"}, errors.New("auth required"))
+	want = "Example 需要先登录：在终端运行 example 完成登录后重试（auth required）"
+	if got.Error() != want {
+		t.Fatalf("fallback friendlyError = %q, want %q", got, want)
 	}
 }
 

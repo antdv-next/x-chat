@@ -96,6 +96,7 @@ const MANAGED_AGENT_SPECS = [
   { id: "oh-my-pi", agent: "Oh My Pi" },
   { id: "codebuddy", agent: "CodeBuddy" },
   { id: "qoder", agent: "Qoder" },
+  { id: "grok", agent: "Grok Build" },
   { id: "dsh", agent: "DeepSeek Harness" },
 ];
 
