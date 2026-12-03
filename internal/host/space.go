@@ -14,13 +14,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
-	spaceKeyPrefix   = "space:"
-	spaceLeaderBotID = "__leader__"
-	maxSpaceHops     = 6
-	maxSpaceQueue    = 8 // per-bot pending invokes before new ones are dropped
+	spaceKeyPrefix        = "space:"
+	spaceLeaderBotID      = "__leader__"
+	maxSpaceHops          = 6
+	maxSpaceQueue         = 8  // per-bot pending invokes before new ones are dropped
+	currentSpaceCancelGen = -1 // user-initiated invokes adopt the generation at claim time
 )
 
 func effectiveLeaderMode(sp Space) string {
@@ -806,6 +808,9 @@ type spaceInvoke struct {
 	batchID      string
 	dispatchedBy string
 	triggerSeq   int64
+	// expectedCancelGen prevents stale orchestration from running after a
+	// session-wide cancel, including when the request waited in the queue.
+	expectedCancelGen int
 }
 
 type spaceRun struct {
@@ -815,7 +820,7 @@ type spaceRun struct {
 	botID        string
 	botName      string
 	isLead       bool
-	source       string // mention | lead | dispatch | callback | summarize
+	source       string // mention | lead | dispatch | member_mention | callback | summarize
 	task         string
 	hop          int
 	batchID      string
@@ -1723,7 +1728,13 @@ type spaceMention struct {
 	BotName string `json:"botName"`
 }
 
-func parseSpaceMentions(text string, members []Bot) []spaceMention {
+type spaceMentionHit struct {
+	pos     int
+	end     int
+	mention spaceMention
+}
+
+func findSpaceMentions(text string, members []Bot) []spaceMentionHit {
 	if !strings.Contains(text, "@") || len(members) == 0 {
 		return nil
 	}
@@ -1736,11 +1747,7 @@ func parseSpaceMentions(text string, members []Bot) []spaceMention {
 	lowerText := strings.ToLower(text)
 	consumed := make([]bool, len(lowerText))
 	seen := map[string]bool{}
-	type hit struct {
-		pos int
-		m   spaceMention
-	}
-	var hits []hit
+	var hits []spaceMentionHit
 
 	for _, b := range sorted {
 		if seen[b.ID] {
@@ -1783,7 +1790,14 @@ func parseSpaceMentions(text string, members []Bot) []spaceMention {
 						consumed[k] = true
 					}
 					seen[b.ID] = true
-					hits = append(hits, hit{pos: abs, m: spaceMention{BotID: b.ID, BotName: b.Name}})
+					hits = append(hits, spaceMentionHit{
+						pos: abs,
+						end: end,
+						mention: spaceMention{
+							BotID:   b.ID,
+							BotName: b.Name,
+						},
+					})
 					break
 				}
 				idx = abs + len(needle)
@@ -1794,11 +1808,72 @@ func parseSpaceMentions(text string, members []Bot) []spaceMention {
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
+	return hits
+}
+
+func parseSpaceMentions(text string, members []Bot) []spaceMention {
+	hits := findSpaceMentions(text, members)
+	if len(hits) == 0 {
+		return nil
+	}
 	out := make([]spaceMention, 0, len(hits))
-	for _, h := range hits {
-		out = append(out, h.m)
+	for _, hit := range hits {
+		out = append(out, hit.mention)
 	}
 	return out
+}
+
+var spaceInlineCodeRe = regexp.MustCompile("`+[^`]*`+")
+
+// maskSpaceMentionNoise keeps code samples and quoted text from being treated
+// as real mentions when a Worker asks the Leader for help. It preserves byte
+// offsets so a mention found in the masked text can be located in the raw report.
+func maskSpaceMentionNoise(text string) string {
+	var out strings.Builder
+	out.Grow(len(text))
+	fence := ""
+	for _, line := range strings.SplitAfter(text, "\n") {
+		body := strings.TrimSuffix(line, "\n")
+		newline := ""
+		if len(body) != len(line) {
+			newline = "\n"
+		}
+		trimmed := strings.TrimSpace(body)
+		if fence != "" {
+			if strings.HasPrefix(trimmed, fence) {
+				fence = ""
+			}
+			out.WriteString(strings.Repeat(" ", len(body)))
+			out.WriteString(newline)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```") {
+			fence = "```"
+			out.WriteString(strings.Repeat(" ", len(body)))
+			out.WriteString(newline)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "~~~") {
+			fence = "~~~"
+			out.WriteString(strings.Repeat(" ", len(body)))
+			out.WriteString(newline)
+			continue
+		}
+		if strings.HasPrefix(trimmed, ">") {
+			out.WriteString(strings.Repeat(" ", len(body)))
+			out.WriteString(newline)
+			continue
+		}
+		out.WriteString(spaceInlineCodeRe.ReplaceAllStringFunc(body, func(s string) string {
+			return strings.Repeat(" ", len(s))
+		}))
+		out.WriteString(newline)
+	}
+	return out.String()
+}
+
+func stripSpaceMentionNoise(text string) string {
+	return maskSpaceMentionNoise(text)
 }
 
 func (h *Host) spaceMentionables(sp Space) []Bot {
@@ -1814,17 +1889,23 @@ func (h *Host) spaceMentionables(sp Space) []Bot {
 	return mentionables
 }
 
-func (h *Host) spaceMentionsLeader(sp Space, text string) bool {
+func (h *Host) spaceLeaderMentionRange(sp Space, text string) (int, int, bool) {
 	leadID := spaceLeaderTargetID(sp)
 	if leadID == "" {
-		return false
+		return 0, 0, false
 	}
-	for _, mention := range parseSpaceMentions(text, h.spaceMentionables(sp)) {
-		if mention.BotID == leadID {
-			return true
+	hits := findSpaceMentions(maskSpaceMentionNoise(text), h.spaceMentionables(sp))
+	for i := len(hits) - 1; i >= 0; i-- {
+		if hits[i].mention.BotID == leadID {
+			return hits[i].pos, hits[i].end, true
 		}
 	}
-	return false
+	return 0, 0, false
+}
+
+func (h *Host) spaceMentionsLeader(sp Space, text string) bool {
+	_, _, ok := h.spaceLeaderMentionRange(sp, text)
+	return ok
 }
 
 type spaceDispatchItem struct {
@@ -2016,6 +2097,47 @@ func truncateRunes(s string, max int) string {
 	return string(r[:max]) + "…"
 }
 
+// truncateSpaceMentionReport keeps a rune-safe prefix and the report tail that
+// contains the real Leader mention. The mention range comes from noise-masked
+// text, while text itself remains the original report.
+func truncateSpaceMentionReport(text string, mentionStart, mentionEnd, max int) string {
+	r := []rune(text)
+	if max <= 0 {
+		return ""
+	}
+	if len(r) <= max {
+		return text
+	}
+	if max <= 3 {
+		return string(r[:max])
+	}
+
+	const separator = "\n…\n"
+	separatorLen := utf8.RuneCountInString(separator)
+	budget := max - separatorLen
+	prefixBudget := budget / 3
+	tailBudget := budget - prefixBudget
+	start := utf8.RuneCountInString(text[:mentionStart])
+	end := utf8.RuneCountInString(text[:mentionEnd])
+	suffix := r[start:]
+
+	if len(suffix) <= tailBudget {
+		prefixLen := budget - len(suffix)
+		return string(r[:prefixLen]) + separator + string(suffix)
+	}
+
+	token := r[start:end]
+	if len(token) > tailBudget {
+		return separator + string(token[:tailBudget])
+	}
+	keepTail := tailBudget - len(token)
+	tail := string(token)
+	if keepTail > 1 {
+		tail += "…" + string(r[len(r)-(keepTail-1):])
+	}
+	return string(r[:prefixBudget]) + separator + tail
+}
+
 // spaceRulesText renders the "协作与记忆规则" block for a space member. It is
 // hashed into spacePromptHashes so resumed sessions re-receive the rules via
 // lazy sync whenever they change (e.g. a rules adjustment should reach existing
@@ -2046,6 +2168,7 @@ func spaceRulesText(sp Space, sf SpaceFiles, bf BotFiles, isLead, isDedicatedLea
 		b.WriteString("- 不要替用户做超出指派范围的重大假设；如发现关键歧义或需要用户拍板，请在回复中显式 `@你` 说明。\n")
 		b.WriteString("- **长产物优先落盘**：超过 500 字的正式交付物（剧本、方案、大纲、长文档等）优先写入空间目录（如 `outputs/` 下的 `.md` 文件），群聊回复里给出精简摘要与相对文件链接即可。\n")
 		b.WriteString("- 不要输出 `<dispatch>` 派发块（任务调度由超管负责）。\n")
+		b.WriteString("- 需要超管接手时，请按花名册中的 Leader 名称显式 `@<Leader名称>`，系统会唤醒超管；只是提到超管时不要加 @。\n")
 		b.WriteString(fmt.Sprintf("- 群共享记忆（只读参考）：`%s`，请不要直接修改群共享记忆，关键结论在回复中汇报给超管即可。\n", sf.MemoryPath))
 		b.WriteString(fmt.Sprintf("- 如需记录个人偏好/经验，可更新你自己的个人记忆：`%s`。\n", bf.MemoryPath))
 	}
@@ -2173,6 +2296,8 @@ func buildSpaceMemberPrompt(
 		b.WriteString("【用户向协作空间发来了新消息，你是超管。严禁替用户做决定或脑补默认设定：如果需求有未明确的关键选项/风格/方向，先用 @你 给出简明选项让用户拍板（不要输出 <dispatch>）；只有在需求已明确时，才在群聊里说明分工并在末尾用 <dispatch> 派发给成员】\n")
 	case "dispatch":
 		b.WriteString("【Lead Agent 向你派发了协作任务】\n")
+	case "member_mention":
+		b.WriteString("【成员在回复用户时 @ 了你；该任务是用户直接指派给成员的，非必要不要重新派发，需要用户拍板时 @你】\n")
 	case "callback":
 		b.WriteString("【成员协作结果已回报，请你汇总并决定直接回复用户或继续下一步】\n")
 	case "summarize":
@@ -2410,7 +2535,7 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 		for _, m := range mentions {
 			targetID := m.BotID
 			h.goSpaceBot(func() {
-				h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, targetID, "run-"+newID(), "mention", text, extraBlocks, 0, "", "", msgSeq)
+				h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, targetID, "run-"+newID(), "mention", text, extraBlocks, 0, "", "", msgSeq, currentSpaceCancelGen)
 			})
 		}
 		return nil
@@ -2421,7 +2546,7 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 		return errors.New("协作空间没有可用的 Leader Agent")
 	}
 	h.goSpaceBot(func() {
-		h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, leadID, "run-"+newID(), "lead", text, extraBlocks, 0, "", "", msgSeq)
+		h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, leadID, "run-"+newID(), "lead", text, extraBlocks, 0, "", "", msgSeq, currentSpaceCancelGen)
 	})
 	return nil
 }
@@ -2458,6 +2583,7 @@ func (h *Host) invokeSpaceBot(
 	hop int,
 	batchID, dispatchedBy string,
 	triggerSeq int64,
+	expectedCancelGen int,
 ) {
 	sp, ok := h.spaces.get(spaceID)
 	if !ok {
@@ -2499,6 +2625,10 @@ func (h *Host) invokeSpaceBot(
 	// survive an ongoing turn.
 	h.spaceMu.Lock()
 	rt := h.spaceRuntimeLocked(runKey)
+	if expectedCancelGen != currentSpaceCancelGen && rt.cancelGen != expectedCancelGen {
+		h.spaceMu.Unlock()
+		return
+	}
 	cancelGen := rt.cancelGen
 	sess := rt.sessions[botID]
 	if sess != nil && (sess.activeRun != nil || sess.connecting != nil || sess.status == "running") {
@@ -2514,17 +2644,18 @@ func (h *Host) invokeSpaceBot(
 			return
 		}
 		sess.queue = append(sess.queue, &spaceInvoke{
-			spaceID:      spaceID,
-			sessionID:    sessionID,
-			botID:        botID,
-			runID:        runID,
-			source:       source,
-			instruction:  instruction,
-			extraBlocks:  extraBlocks,
-			hop:          hop,
-			batchID:      batchID,
-			dispatchedBy: dispatchedBy,
-			triggerSeq:   triggerSeq,
+			spaceID:           spaceID,
+			sessionID:         sessionID,
+			botID:             botID,
+			runID:             runID,
+			source:            source,
+			instruction:       instruction,
+			extraBlocks:       extraBlocks,
+			hop:               hop,
+			batchID:           batchID,
+			dispatchedBy:      dispatchedBy,
+			triggerSeq:        triggerSeq,
+			expectedCancelGen: expectedCancelGen,
 		})
 		h.spaceMu.Unlock()
 		h.emitSpace(runKey, Event{
@@ -2963,12 +3094,25 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	// so only standalone runs need this route; otherwise one batch could wake
 	// the Leader once per member.
 	if !run.isLead && stopReason == "end_turn" && errMsg == "" {
-		if sp, ok := h.spaces.get(spaceID); ok && h.spaceMentionsLeader(sp, cleanOutput) {
-			instruction := fmt.Sprintf("成员 @%s 在群聊中明确 @ 了你，请处理它的汇报并决定下一步：\n\n%s", run.botName, cleanOutput)
-			seq := h.spaces.latestSeq(runKey)
-			h.goSpaceBot(func() {
-				h.invokeSpaceBot(context.Background(), spaceID, sessionID, spaceLeaderTargetID(sp), "run-"+newID(), "callback", instruction, nil, run.hop, "", "", seq)
-			})
+		if sp, ok := h.spaces.get(spaceID); ok {
+			report := strings.TrimSpace(cleanOutput)
+			mentionStart, mentionEnd, mentionsLeader := h.spaceLeaderMentionRange(sp, report)
+			if mentionsLeader {
+				if run.hop >= maxSpaceHops {
+					h.emitSpace(runKey, Event{
+						"type":  "notice",
+						"level": "warn",
+						"text":  fmt.Sprintf("已达到单轮协作调度上限（%d 跳），成员提及未唤醒 Leader，请人工指示下一步", maxSpaceHops),
+						"t":     now(),
+					})
+				} else {
+					instruction := fmt.Sprintf("成员 @%s 在群聊中明确 @ 了你，请处理它的汇报并决定下一步：\n\n%s", run.botName, truncateSpaceMentionReport(report, mentionStart, mentionEnd, 2000))
+					seq := h.spaces.latestSeq(runKey)
+					h.goSpaceBot(func() {
+						h.invokeSpaceBot(context.Background(), spaceID, sessionID, spaceLeaderTargetID(sp), "run-"+newID(), "member_mention", instruction, nil, run.hop, "", "", seq, run.cancelGen)
+					})
+				}
+			}
 		}
 	}
 
@@ -3082,6 +3226,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 					batchID,
 					run.botName,
 					seq,
+					curCancelGen,
 				)
 			})
 		}
@@ -3125,7 +3270,7 @@ func (h *Host) scheduleSpaceEmptyRetry(run *spaceRun, endAt int64) {
 		h.pushSpaceLive(run.spaceID, run.sessionID)
 		h.goSpaceBot(func() {
 			h.invokeSpaceBot(context.Background(), run.spaceID, run.sessionID, run.botID, "run-"+newID(),
-				run.source, run.task, run.extraBlocks, run.hop, run.batchID, run.dispatchedBy, run.triggerSeq)
+				run.source, run.task, run.extraBlocks, run.hop, run.batchID, run.dispatchedBy, run.triggerSeq, run.cancelGen)
 		})
 	})
 }
@@ -3155,7 +3300,7 @@ func (h *Host) pumpSpaceQueue(spaceID, sessionID, botID string) {
 		return
 	}
 	h.goSpaceBot(func() {
-		h.invokeSpaceBot(context.Background(), next.spaceID, next.sessionID, next.botID, next.runID, next.source, next.instruction, next.extraBlocks, next.hop, next.batchID, next.dispatchedBy, next.triggerSeq)
+		h.invokeSpaceBot(context.Background(), next.spaceID, next.sessionID, next.botID, next.runID, next.source, next.instruction, next.extraBlocks, next.hop, next.batchID, next.dispatchedBy, next.triggerSeq, next.expectedCancelGen)
 	})
 }
 
@@ -3228,6 +3373,7 @@ func (h *Host) completeBatchWorker(spaceID, sessionID, batchID, runID, output, e
 		}
 	}
 	hop := b.hop
+	cancelGen := b.cancelGen
 	h.spaceMu.Unlock()
 
 	sp, ok := h.spaces.get(spaceID)
@@ -3254,7 +3400,7 @@ func (h *Host) completeBatchWorker(spaceID, sessionID, batchID, runID, output, e
 
 	seq := h.spaces.latestSeq(runKey)
 	h.goSpaceBot(func() {
-		h.invokeSpaceBot(context.Background(), spaceID, sessionID, leadID, "run-"+newID(), "callback", sb.String(), nil, hop, "", "", seq)
+		h.invokeSpaceBot(context.Background(), spaceID, sessionID, leadID, "run-"+newID(), "callback", sb.String(), nil, hop, "", "", seq, cancelGen)
 	})
 }
 

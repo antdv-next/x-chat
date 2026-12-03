@@ -106,6 +106,17 @@ const inspectTurns = computed<InspectTurn[]>(() => {
       continue;
     }
 
+    if (it.source === "member_mention") {
+      out.push({
+        run: it,
+        promptText: "成员在回复用户时 @ 了你，请处理汇报并决定下一步",
+        promptFrom: "system",
+        promptSenderName: "成员提及",
+        promptTime: it.startedAt,
+      });
+      continue;
+    }
+
     if (it.source === "callback") {
       out.push({
         run: it,

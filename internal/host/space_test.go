@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func newTestSpaceHost(t *testing.T) (*Host, *API) {
@@ -47,6 +48,47 @@ func newTestSpaceHost(t *testing.T) (*Host, *API) {
 		h.Close()
 	})
 	return h, NewAPI(h)
+}
+
+func captureSpacePrompts(t *testing.T, h *Host) chan map[string]any {
+	t.Helper()
+	reader, writer := io.Pipe()
+	sc := &sidecarProc{
+		stdin:   writer,
+		pending: map[int64]chan rpcResponse{},
+		dead:    make(chan struct{}),
+	}
+	prompts := make(chan map[string]any, 16)
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		for scanner.Scan() {
+			var f frame
+			if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
+				continue
+			}
+			var params map[string]any
+			_ = json.Unmarshal(f.Params, &params)
+			prompts <- params
+			sc.mu.Lock()
+			ch := sc.pending[f.ID]
+			delete(sc.pending, f.ID)
+			sc.mu.Unlock()
+			if ch != nil {
+				ch <- rpcResponse{Result: json.RawMessage(`{}`)}
+			}
+		}
+	}()
+	h.scMu.Lock()
+	h.sc = sc
+	h.scMu.Unlock()
+	t.Cleanup(func() {
+		h.scMu.Lock()
+		h.sc = nil
+		h.scMu.Unlock()
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	return prompts
 }
 
 func TestSpaceFilesInitAndRosterAutoSync(t *testing.T) {
@@ -187,7 +229,16 @@ func TestSpaceMentionsLeader(t *testing.T) {
 	}{
 		{"@超管 请看一下", true},
 		{"@__leader__ 请看一下", true},
+		{"```\n@超管\n```", false},
+		{"~~~\n@超管\n~~~", false},
+		{"```\n@超管", false},
+		{"`@超管`", false},
+		{"> @超管 请看一下", false},
+		{"```\n@超管\n```\n@超管 请看一下", true},
 		{"联系 dev@超管.com", false},
+		{"x@超管", false},
+		{"@超管x", false},
+		{"@超管-name", false},
 		{"@前端 请看一下", false},
 	} {
 		if got := h.spaceMentionsLeader(dedicated, tc.text); got != tc.want {
@@ -212,6 +263,63 @@ func TestSpaceMentionsLeader(t *testing.T) {
 		if got := h.spaceMentionsLeader(botLed, tc.text); got != tc.want {
 			t.Fatalf("spaceMentionsLeader(%q) = %v, want %v", tc.text, got, tc.want)
 		}
+	}
+}
+
+func TestTruncateSpaceMentionReportUnicode(t *testing.T) {
+	h, _ := newTestSpaceHost(t)
+	sp := Space{ID: "sp-1", LeaderMode: "agent", LeaderName: "超管", LeaderAgentID: "claude-code", MemberBotIDs: []string{"bot-fe"}}
+
+	for _, tc := range []struct {
+		name string
+		text string
+	}{
+		{
+			name: "mention at end keeps raw quoted noise",
+			text: "> @超管 这是引用\n" + strings.Repeat("前🙂", 1200) + "\n@超管 请处理",
+		},
+		{
+			name: "mention before long tail",
+			text: strings.Repeat("前🙂", 1200) + "@超管 请处理" + strings.Repeat("后🙂", 1600),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			start, end, ok := h.spaceLeaderMentionRange(sp, tc.text)
+			if !ok {
+				t.Fatal("expected a real Leader mention outside noise")
+			}
+			got := truncateSpaceMentionReport(tc.text, start, end, 2000)
+			if !utf8.ValidString(got) {
+				t.Fatal("truncated report is not valid UTF-8")
+			}
+			if n := utf8.RuneCountInString(got); n > 2000 {
+				t.Fatalf("truncated report has %d runes, want <= 2000", n)
+			}
+			if !strings.Contains(got, "@超管") {
+				t.Fatalf("truncated report lost the Leader mention: %q", got)
+			}
+			if tc.name == "mention at end keeps raw quoted noise" && !strings.Contains(got, "> @超管 这是引用") {
+				t.Fatal("report should retain raw quoted text even though it is ignored for mention detection")
+			}
+		})
+	}
+}
+
+func TestSpaceMemberMentionGuidance(t *testing.T) {
+	sp := Space{ID: "sp-1", Name: "研发群", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead", "bot-fe"}}
+	bot := Bot{ID: "bot-fe", Name: "前端"}
+	sf := SpaceFiles{MemoryPath: "/tmp/spaces/sp-1/MEMORY.md"}
+	bf := BotFiles{MemoryPath: "/tmp/bots/bot-fe/MEMORY.md"}
+
+	rules := spaceRulesText(sp, sf, bf, false, false)
+	if !strings.Contains(rules, "@<Leader名称>") || !strings.Contains(rules, "只是提到超管时不要加 @") {
+		t.Fatalf("member rules missing explicit mention guidance:\n%s", rules)
+	}
+
+	hashes := computeSpacePromptHashes(sp, sf, bf, false, false)
+	prompt := buildSpaceMemberPrompt(sp, bot, sf, bf, SpaceMemberState{}, hashes, true, "", "member_mention", "请处理汇报")
+	if !strings.Contains(prompt, "非必要不要重新派发") {
+		t.Fatalf("member-mention prompt missing direct-task guidance:\n%s", prompt)
 	}
 }
 
@@ -477,7 +585,15 @@ func TestSpaceWorkerMentionWakesLeader(t *testing.T) {
 
 	sessionID := sp.ActiveSessionID
 	runKey := spaceRunKey(sp.ID, sessionID)
-	output := "组件已抽离。@超管 请更新共享记忆中的旧结论。"
+	output := "> @超管 这是引用\n" + strings.Repeat("组件细节🙂", 500) + "@超管 请更新共享记忆中的旧结论。"
+	mentionStart, mentionEnd, ok := h.spaceLeaderMentionRange(sp, output)
+	if !ok {
+		t.Fatal("expected a real Leader mention outside quoted noise")
+	}
+	wantSnippet := truncateSpaceMentionReport(output, mentionStart, mentionEnd, 2000)
+	if !utf8.ValidString(wantSnippet) || utf8.RuneCountInString(wantSnippet) > 2000 {
+		t.Fatalf("invalid truncated worker report: valid=%v runes=%d", utf8.ValidString(wantSnippet), utf8.RuneCountInString(wantSnippet))
+	}
 	workerRun := &spaceRun{
 		runID:     "run-worker",
 		spaceID:   sp.ID,
@@ -506,42 +622,7 @@ func TestSpaceWorkerMentionWakesLeader(t *testing.T) {
 	}
 	h.spaceMu.Unlock()
 
-	reader, writer := io.Pipe()
-	sc := &sidecarProc{
-		stdin:   writer,
-		pending: map[int64]chan rpcResponse{},
-		dead:    make(chan struct{}),
-	}
-	prompts := make(chan map[string]any, 1)
-	go func() {
-		scanner := bufio.NewScanner(reader)
-		for scanner.Scan() {
-			var f frame
-			if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
-				continue
-			}
-			var params map[string]any
-			_ = json.Unmarshal(f.Params, &params)
-			prompts <- params
-			sc.mu.Lock()
-			ch := sc.pending[f.ID]
-			delete(sc.pending, f.ID)
-			sc.mu.Unlock()
-			if ch != nil {
-				ch <- rpcResponse{Result: json.RawMessage(`{}`)}
-			}
-		}
-	}()
-	h.scMu.Lock()
-	h.sc = sc
-	h.scMu.Unlock()
-	t.Cleanup(func() {
-		h.scMu.Lock()
-		h.sc = nil
-		h.scMu.Unlock()
-		_ = writer.Close()
-		_ = reader.Close()
-	})
+	prompts := captureSpacePrompts(t, h)
 
 	h.finishSpaceRun(sp.ID, sessionID, "bot-fe", Event{"type": "turn_end", "stopReason": "end_turn"})
 
@@ -556,11 +637,182 @@ func TestSpaceWorkerMentionWakesLeader(t *testing.T) {
 		}
 		first, _ := blocks[0].(map[string]any)
 		prompt, _ := first["text"].(string)
-		if !strings.Contains(prompt, output) {
-			t.Fatalf("Leader prompt missing worker report:\n%s", prompt)
+		if !strings.Contains(prompt, "成员在回复用户时 @ 了你") {
+			t.Fatalf("Leader prompt missing member-mention guidance:\n%s", prompt)
+		}
+		if !strings.Contains(prompt, wantSnippet) {
+			t.Fatalf("Leader prompt missing truncated worker report:\n%s", prompt)
+		}
+		if !strings.Contains(prompt, "> @超管 这是引用") || !strings.Contains(prompt, "@超管 请更新共享记忆中的旧结论。") {
+			t.Fatalf("Leader prompt should retain raw report and trailing real mention:\n%s", prompt)
+		}
+		if strings.Contains(prompt, output) {
+			t.Fatalf("Leader prompt should not contain the full worker report")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("worker @Leader did not wake the Leader")
+	}
+}
+
+func TestSpaceWorkerMentionGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		stopReason       string
+		errMsg           string
+		isLead           bool
+		batchID          string
+		hop              int
+		runCancelGen     int
+		runtimeCancelGen int
+		wantHopWarning   bool
+	}{
+		{name: "cancelled", stopReason: "cancelled"},
+		{name: "stale cancel generation", runCancelGen: 0, runtimeCancelGen: 1},
+		{name: "error", errMsg: "agent failed"},
+		{name: "leader", isLead: true},
+		{name: "batch worker", batchID: "batch-1"},
+		{name: "hop limit", hop: maxSpaceHops, wantHopWarning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, api := newTestSpaceHost(t)
+			sp, err := api.CreateSpace(SpaceInput{
+				Name:          "成员提及守卫",
+				LeaderMode:    "agent",
+				LeaderName:    "超管",
+				LeaderAgentID: "claude-code",
+				MemberBotIDs:  []string{"bot-fe"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prompts := captureSpacePrompts(t, h)
+			sessionID := sp.ActiveSessionID
+			runKey := spaceRunKey(sp.ID, sessionID)
+			botID, botName := "bot-fe", "前端"
+			if tc.isLead {
+				botID, botName = spaceLeaderBotID, "超管"
+			}
+			run := &spaceRun{
+				runID:     "run-worker",
+				spaceID:   sp.ID,
+				sessionID: sessionID,
+				botID:     botID,
+				botName:   botName,
+				isLead:    tc.isLead,
+				source:    "mention",
+				hop:       tc.hop,
+				batchID:   tc.batchID,
+				cancelGen: tc.runCancelGen,
+				startedAt: now(),
+			}
+			run.textBuf.WriteString("@超管 请处理")
+			h.spaceMu.Lock()
+			rt := h.spaceRuntimeLocked(runKey)
+			rt.cancelGen = tc.runtimeCancelGen
+			rt.sessions[botID] = &spaceMemberSession{
+				botID: botID, status: "running", pending: map[string]bool{}, activeRun: run,
+			}
+			if !tc.isLead {
+				rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+					botID: spaceLeaderBotID, status: "ready", acpSessionID: "acp-leader", pending: map[string]bool{},
+				}
+			}
+			h.spaceMu.Unlock()
+
+			stopReason := tc.stopReason
+			if stopReason == "" {
+				stopReason = "end_turn"
+			}
+			h.finishSpaceRun(sp.ID, sessionID, botID, Event{"type": "turn_end", "stopReason": stopReason, "error": tc.errMsg})
+			h.spaceRunWG.Wait()
+			select {
+			case params := <-prompts:
+				t.Fatalf("guard unexpectedly invoked a bot: %+v", params)
+			default:
+			}
+
+			if tc.wantHopWarning {
+				found := false
+				for _, ev := range h.spaces.transcript(runKey) {
+					if ev["type"] == "notice" && ev["level"] == "warn" && strings.Contains(ev["text"].(string), "上限") {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatal("hop limit should emit a warning without invoking the Leader")
+				}
+			}
+		})
+	}
+}
+
+func TestInvokeSpaceBotRejectsStaleCancelGeneration(t *testing.T) {
+	for _, queued := range []bool{false, true} {
+		name := "direct"
+		if queued {
+			name = "queued"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, api := newTestSpaceHost(t)
+			sp, err := api.CreateSpace(SpaceInput{
+				Name:          "取消竞态",
+				LeaderMode:    "agent",
+				LeaderName:    "超管",
+				LeaderAgentID: "claude-code",
+				MemberBotIDs:  []string{"bot-fe"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			prompts := captureSpacePrompts(t, h)
+			sessionID := sp.ActiveSessionID
+			runKey := spaceRunKey(sp.ID, sessionID)
+			h.spaceMu.Lock()
+			rt := h.spaceRuntimeLocked(runKey)
+			if !queued {
+				rt.cancelGen = 1
+			}
+			if queued {
+				blockingRun := &spaceRun{runID: "run-blocking", botID: spaceLeaderBotID, cancelGen: 0}
+				rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+					botID: spaceLeaderBotID, status: "running", pending: map[string]bool{}, activeRun: blockingRun,
+				}
+			} else {
+				rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+					botID: spaceLeaderBotID, status: "ready", acpSessionID: "acp-leader", pending: map[string]bool{},
+				}
+			}
+			h.spaceMu.Unlock()
+
+			h.invokeSpaceBot(context.Background(), sp.ID, sessionID, spaceLeaderBotID, "run-stale", "member_mention", "@超管 请处理", nil, 1, "", "", 0, 0)
+			if queued {
+				h.spaceMu.Lock()
+				rt.cancelGen = 1
+				sess := rt.sessions[spaceLeaderBotID]
+				sess.activeRun = nil
+				sess.status = "ready"
+				h.spaceMu.Unlock()
+				h.pumpSpaceQueue(sp.ID, sessionID, spaceLeaderBotID)
+				h.spaceRunWG.Wait()
+			}
+			select {
+			case params := <-prompts:
+				t.Fatalf("stale cancel generation invoked a bot: %+v", params)
+			default:
+			}
+			h.spaceMu.Lock()
+			sess := rt.sessions[spaceLeaderBotID]
+			staleClaimed := sess != nil && sess.activeRun != nil && sess.activeRun.runID == "run-stale"
+			queueLen := 0
+			if sess != nil {
+				queueLen = len(sess.queue)
+			}
+			h.spaceMu.Unlock()
+			if staleClaimed || queueLen != 0 {
+				t.Fatalf("stale request was retained: claimed=%v queue=%d", staleClaimed, queueLen)
+			}
+		})
 	}
 }
 

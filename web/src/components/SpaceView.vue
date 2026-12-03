@@ -611,6 +611,8 @@ function sourceLabel(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
       return "回复 @你";
     case "dispatch":
       return run.dispatchedBy ? `回复 @${run.dispatchedBy}` : "回复 @超管";
+    case "member_mention":
+      return "处理成员汇报";
     case "callback":
       return "汇总汇报";
     case "summarize":
