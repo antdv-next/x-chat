@@ -197,6 +197,72 @@ func TestParseAndStripSpaceDispatches(t *testing.T) {
 	}
 }
 
+func TestParseSpaceDispatchesWithoutClosingTag(t *testing.T) {
+	sp := Space{
+		ID:           "sp-1",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	}
+	bots := []Bot{
+		{ID: "bot-lead", Name: "架构师"},
+		{ID: "bot-fe", Name: "前端"},
+	}
+
+	tests := []struct {
+		name  string
+		reply string
+	}{
+		{
+			name:  "array payload",
+			reply: "派发任务\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"修改样式\"}]",
+		},
+		{
+			name:  "single object payload",
+			reply: "派发任务\n<dispatch>\n{\"to\": \"bot-fe\", \"task\": \"修改样式\"}",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dispatches, diag := parseSpaceDispatches(tt.reply, sp, bots)
+			if len(dispatches) != 1 || dispatches[0].To != "bot-fe" || dispatches[0].Task != "修改样式" {
+				t.Fatalf("expected recovered dispatch, got %+v", dispatches)
+			}
+			if diag.blocks != 1 || diag.unclosedBlocks != 1 || diag.malformedBlocks != 0 {
+				t.Fatalf("unexpected dispatch diag: %+v", diag)
+			}
+			cleaned := stripSpaceDispatchBlocks(tt.reply)
+			if strings.Contains(cleaned, "<dispatch>") || !strings.Contains(cleaned, "派发任务") {
+				t.Fatalf("stripSpaceDispatchBlocks unexpected result: %q", cleaned)
+			}
+		})
+	}
+}
+
+func TestParseSpaceDispatchesMalformedWithoutClosingTag(t *testing.T) {
+	sp := Space{
+		ID:           "sp-1",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	}
+	bots := []Bot{
+		{ID: "bot-lead", Name: "架构师"},
+		{ID: "bot-fe", Name: "前端"},
+	}
+	reply := "派发任务\n<dispatch>\n[{\"to\": \"前端\", \"task\":"
+
+	dispatches, diag := parseSpaceDispatches(reply, sp, bots)
+	if len(dispatches) != 0 {
+		t.Fatalf("expected no dispatches from malformed payload, got %+v", dispatches)
+	}
+	if diag.blocks != 1 || diag.unclosedBlocks != 1 || diag.malformedBlocks != 1 {
+		t.Fatalf("unexpected dispatch diag: %+v", diag)
+	}
+	if cleaned := stripSpaceDispatchBlocks(reply); strings.Contains(cleaned, "<dispatch>") {
+		t.Fatalf("stripSpaceDispatchBlocks left malformed block: %q", cleaned)
+	}
+}
+
 func TestLazyHashContextSyncInSpacePrompt(t *testing.T) {
 	sp := Space{ID: "sp-1", Name: "研发群", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead", "bot-fe"}}
 	lead := Bot{ID: "bot-lead", Name: "架构师"}

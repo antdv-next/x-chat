@@ -1806,20 +1806,74 @@ type spaceDispatchItem struct {
 	Task string `json:"task"`
 }
 
-var dispatchBlockRe = regexp.MustCompile(`(?is)<dispatch>\s*(?:` + "```" + `(?:json)?\s*)?([\s\S]*?)(?:\s*` + "```" + `)?\s*</dispatch>`)
+var (
+	dispatchOpenRe  = regexp.MustCompile(`(?i)<dispatch>`)
+	dispatchCloseRe = regexp.MustCompile(`(?i)</dispatch>`)
+)
+
+type spaceDispatchBlock struct {
+	start      int
+	contentEnd int
+	end        int
+	closed     bool
+}
+
+// spaceDispatchBlocks finds both complete blocks and a trailing unclosed block.
+// Some agents occasionally emit a complete JSON payload but omit </dispatch>;
+// treating that as a block lets us recover the task and surface a warning
+// instead of silently dropping the dispatch.
+func spaceDispatchBlocks(text string) []spaceDispatchBlock {
+	opens := dispatchOpenRe.FindAllStringIndex(text, -1)
+	blocks := make([]spaceDispatchBlock, 0, len(opens))
+	for _, open := range opens {
+		contentStart := open[1]
+		closeMatch := dispatchCloseRe.FindStringIndex(text[contentStart:])
+		if closeMatch == nil {
+			blocks = append(blocks, spaceDispatchBlock{
+				start:      open[0],
+				contentEnd: len(text),
+				end:        len(text),
+			})
+			continue
+		}
+		blocks = append(blocks, spaceDispatchBlock{
+			start:      open[0],
+			contentEnd: contentStart + closeMatch[0],
+			end:        contentStart + closeMatch[1],
+			closed:     true,
+		})
+	}
+	return blocks
+}
+
+func normalizeDispatchBlock(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "```") {
+		raw = strings.TrimSpace(raw[3:])
+		if len(raw) >= 4 && strings.EqualFold(raw[:4], "json") {
+			raw = strings.TrimSpace(raw[4:])
+		}
+	}
+	if strings.HasSuffix(raw, "```") {
+		raw = strings.TrimSpace(raw[:len(raw)-3])
+	}
+	return raw
+}
 
 // spaceDispatchDiag explains why a Lead's dispatch blocks produced no (or
 // fewer) runnable tasks, so the host can surface failures instead of dropping
 // them silently.
 type spaceDispatchDiag struct {
-	blocks         int      // number of <dispatch> blocks found in the output
-	invalidTargets []string // targets that did not resolve to a space member
+	blocks          int      // number of <dispatch> opening tags found in the output
+	unclosedBlocks  int      // blocks missing </dispatch>
+	malformedBlocks int      // blocks whose payload is not valid JSON
+	invalidTargets  []string // targets that did not resolve to a space member
 }
 
 func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchItem, spaceDispatchDiag) {
-	matches := dispatchBlockRe.FindAllStringSubmatch(text, -1)
-	diag := spaceDispatchDiag{blocks: len(matches)}
-	if len(matches) == 0 {
+	blocks := spaceDispatchBlocks(text)
+	diag := spaceDispatchDiag{blocks: len(blocks)}
+	if len(blocks) == 0 {
 		return nil, diag
 	}
 	memberSet := map[string]bool{}
@@ -1834,12 +1888,13 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 	}
 
 	var out []spaceDispatchItem
-	for _, m := range matches {
-		if len(m) < 2 {
-			continue
+	for _, block := range blocks {
+		if !block.closed {
+			diag.unclosedBlocks++
 		}
-		raw := strings.TrimSpace(m[1])
+		raw := normalizeDispatchBlock(text[block.start+len("<dispatch>") : block.contentEnd])
 		if raw == "" {
+			diag.malformedBlocks++
 			continue
 		}
 		var items []spaceDispatchItem
@@ -1848,6 +1903,7 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 			if err2 := json.Unmarshal([]byte(raw), &single); err2 == nil && single.To != "" {
 				items = []spaceDispatchItem{single}
 			} else {
+				diag.malformedBlocks++
 				continue
 			}
 		}
@@ -1877,7 +1933,21 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 }
 
 func stripSpaceDispatchBlocks(text string) string {
-	return strings.TrimSpace(dispatchBlockRe.ReplaceAllString(text, ""))
+	blocks := spaceDispatchBlocks(text)
+	if len(blocks) == 0 {
+		return strings.TrimSpace(text)
+	}
+	var cleaned strings.Builder
+	last := 0
+	for _, block := range blocks {
+		if block.start < last {
+			continue
+		}
+		cleaned.WriteString(text[last:block.start])
+		last = block.end
+	}
+	cleaned.WriteString(text[last:])
+	return strings.TrimSpace(cleaned.String())
 }
 
 // ------------------------------------------------------------ prompt & lazy hash sync
@@ -2956,12 +3026,28 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 				"t":     now(),
 			})
 		}
+		if diag.unclosedBlocks > 0 {
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("检测到 %d 个未闭合的 <dispatch> 派发块，已尝试容错解析；请 Leader 后续补全 </dispatch>", diag.unclosedBlocks),
+				"t":     now(),
+			})
+		}
+		if diag.malformedBlocks > 0 {
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("检测到 %d 个无法解析的 <dispatch> 派发块（JSON 不完整或格式错误），已忽略", diag.malformedBlocks),
+				"t":     now(),
+			})
+		}
 		if len(dispatches) == 0 {
-			if diag.blocks > 0 {
+			if diag.blocks > 0 && diag.unclosedBlocks == 0 && diag.malformedBlocks == 0 {
 				h.emitSpace(runKey, Event{
 					"type":  "notice",
 					"level": "warn",
-					"text":  fmt.Sprintf("检测到 %d 个 <dispatch> 派发块，但未解析出有效任务：to 必须是成员名称或 botId、task 不能为空、JSON 需合法", diag.blocks),
+					"text":  fmt.Sprintf("检测到 %d 个 <dispatch> 派发块，但未解析出有效任务：to 必须是成员名称或 botId、task 不能为空", diag.blocks),
 					"t":     now(),
 				})
 			}
