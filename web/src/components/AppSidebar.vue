@@ -328,6 +328,8 @@ const filtered = computed(() => {
       const pa = projectKeyOf(a);
       const pb = projectKeyOf(b);
       if (pa !== pb) {
+        if (pa === NO_PROJECT_KEY) return 1;
+        if (pb === NO_PROJECT_KEY) return -1;
         const diff = (latestByProject.get(pb) ?? 0) - (latestByProject.get(pa) ?? 0);
         if (diff !== 0) return diff;
         return pa.localeCompare(pb);
