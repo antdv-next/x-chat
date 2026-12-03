@@ -28,6 +28,7 @@ import {
   cancelSpaceSession,
   deleteSpace,
   isMac,
+  openSpaceBotInspect,
   openSpaceDialog,
   pinSpace,
   respondSpace,
@@ -35,6 +36,7 @@ import {
   sendSpace,
   store,
 } from "../store";
+import { useThinkingPhrase } from "../thinkingPhrases";
 import {
   spaceBotAnswerText,
   stripSpaceDispatchBlocks,
@@ -46,6 +48,7 @@ import type { Block, PermissionOption, SpaceMention } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
 import TextBlock from "./TextBlock.vue";
+import ToolTimeline from "./ToolTimeline.vue";
 import WindowControls from "./WindowControls.vue";
 
 const space = computed(() => activeSpace.value!);
@@ -176,17 +179,51 @@ watch(filteredMentionTargets, (list) => {
   if (mentionIndex.value >= list.length) mentionIndex.value = 0;
 });
 
+function getTextBeforeCaretInSender(): string | null {
+  const root = senderRef.value?.nativeElement;
+  if (!root) return null;
+  const editable = root.querySelector<HTMLElement>(".ProseMirror") ?? root;
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!range.collapsed || !editable.contains(range.startContainer)) return null;
+
+  const startEl =
+    range.startContainer.nodeType === Node.ELEMENT_NODE
+      ? (range.startContainer as HTMLElement)
+      : range.startContainer.parentElement;
+  if (startEl?.closest("[data-slot-key]")) return "";
+
+  if (range.startContainer.nodeType === Node.TEXT_NODE) {
+    return (range.startContainer.textContent ?? "").slice(0, range.startOffset);
+  }
+  let acc = "";
+  const children = range.startContainer.childNodes;
+  for (let i = Math.min(range.startOffset, children.length) - 1; i >= 0; i--) {
+    const node = children[i];
+    if (node.nodeType === Node.TEXT_NODE) {
+      acc = (node.textContent ?? "") + acc;
+    } else {
+      break;
+    }
+  }
+  return acc;
+}
+
 function updateMentionTrigger(val: string) {
-  const match = /(?:^|[\s\u3000])@([^\s@]*)$/.exec(val);
+  const textBefore = getTextBeforeCaretInSender() ?? val;
+  // Match backend parseSpaceMentions: allow '@' at start or after any non-[A-Za-z0-9_] char
+  // (spaces, CJK, punctuation), so typing '@' anywhere in the input works without triggering on emails.
+  const match = /(?:^|[^A-Za-z0-9_])@([^\s@]*)$/.exec(textBefore);
   if (!match) {
     mentionOpen.value = false;
     mentionRange.value = null;
     return;
   }
   const query = match[1] ?? "";
-  const atPos = val.lastIndexOf("@");
+  const atPos = textBefore.lastIndexOf("@");
   mentionQuery.value = query;
-  mentionRange.value = { start: atPos, end: val.length };
+  mentionRange.value = { start: atPos, end: textBefore.length };
   mentionOpen.value = filteredMentionTargets.value.length > 0;
   mentionIndex.value = 0;
 }
@@ -198,6 +235,14 @@ function onDraftChange(val: string, _event?: Event, slotConfig?: SlotConfigType[
   if (!composing.value) {
     updateMentionTrigger(val);
   }
+}
+
+function onComposerSelectionChange(e?: KeyboardEvent) {
+  if (composing.value) return;
+  if (e && (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Enter" || e.key === "Tab" || e.key === "Escape")) {
+    return;
+  }
+  updateMentionTrigger(draft.value);
 }
 
 // @ 提及在 Sender 里以 tag 标识渲染：slot 模式（ProseMirror 受控）。
@@ -214,7 +259,7 @@ function tokenizeDraft(val: string): SlotConfigType[] {
     (a, b) => b.length - a.length,
   );
   if (!names.length) return [{ type: "text", value: val }];
-  const re = new RegExp(`(^|[\\s\\u3000])@(${names.map(escapeRegExp).join("|")})(?=$|[\\s\\u3000])`, "g");
+  const re = new RegExp(`(^|[^A-Za-z0-9_])@(${names.map(escapeRegExp).join("|")})(?=$|[\\s\\u3000])`, "g");
   const segs: SlotConfigType[] = [];
   let last = 0;
   let idx = 0;
@@ -265,24 +310,44 @@ watch([() => space.value.id, sessionId], () => {
 });
 
 function insertMentionName(targetName: string) {
+  const replaceText = mentionOpen.value ? `@${mentionQuery.value}` : undefined;
+  const prevRange = mentionRange.value;
+  mentionOpen.value = false;
+  mentionRange.value = null;
+
+  if (senderRef.value?.insert) {
+    const tagSlot: SlotConfigType = {
+      type: "tag",
+      key: `mention-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      props: { label: `@${targetName}`, value: `@${targetName}` },
+      formatResult: () => `@${targetName} `,
+    };
+    senderRef.value.insert([tagSlot], "cursor", replaceText);
+    return;
+  }
+
   const cur = draft.value;
-  const range = mentionRange.value;
-  if (range && mentionOpen.value) {
-    const before = cur.slice(0, range.start);
-    const after = cur.slice(range.end);
-    draft.value = `${before}@${targetName}${after}`;
+  if (prevRange) {
+    const before = cur.slice(0, prevRange.start);
+    const after = cur.slice(prevRange.end);
+    const sepAfter = after && !/^[\s\u3000]/.test(after) ? " " : "";
+    draft.value = `${before}@${targetName}${sepAfter}${after}`;
   } else {
     const sep = cur && !/\s$/.test(cur) ? " " : "";
     draft.value = `${cur}${sep}@${targetName}`;
   }
-  mentionOpen.value = false;
-  mentionRange.value = null;
   void nextTick(() => {
     senderRef.value?.focus({ cursor: "end" });
   });
 }
 
 function openMentionPicker() {
+  if (senderRef.value?.insert) {
+    senderRef.value.focus();
+    senderRef.value.insert("@", "cursor");
+    void nextTick(() => updateMentionTrigger(draft.value));
+    return;
+  }
   const cur = draft.value;
   const sep = cur && !/\s$/.test(cur) ? " " : "";
   const next = `${cur}${sep}@`;
@@ -574,30 +639,67 @@ function isRunStreaming(run: Extract<SpaceItem, { kind: "bot_run" }>): boolean {
   return !run.end;
 }
 
-function liveActivityHint(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
-  if (!isRunStreaming(run)) return "";
-  for (let i = run.segments.length - 1; i >= 0; i--) {
-    const seg = run.segments[i];
-    if (seg.kind === "tools") {
-      for (let j = seg.calls.length - 1; j >= 0; j--) {
-        const c = seg.calls[j];
-        if (c.status === "pending" || c.status === "in_progress") {
-          const title = (c.title || c.kind || "").trim();
-          if (title) return `正在执行：${title.length > 32 ? `${title.slice(0, 32)}…` : title}`;
-          return "正在调用工具执行…";
-        }
+type SpaceRenderBlock =
+  | { kind: "process"; id: string; segments: Segment[]; isLast: boolean }
+  | { kind: "text"; id: string; text: string; isLast: boolean }
+  | { kind: "plan"; id: string; entries: Extract<Segment, { kind: "plan" }>["entries"] }
+  | { kind: "permission"; id: string; seg: Extract<Segment, { kind: "permission" }> }
+  | { kind: "dispatch"; id: string; dispatches: Extract<Segment, { kind: "dispatch" }>["dispatches"] }
+  | { kind: "notice"; id: string; level: Extract<Segment, { kind: "notice" }>["level"]; text: string };
+
+function renderBlocksOf(run: Extract<SpaceItem, { kind: "bot_run" }>): SpaceRenderBlock[] {
+  const segs = run.segments;
+  const blocks: SpaceRenderBlock[] = [];
+  let buf: Segment[] = [];
+
+  const flushBuf = (isLast: boolean) => {
+    if (!buf.length) return;
+    blocks.push({ kind: "process", id: `proc-${buf[0].id}`, segments: buf, isLast });
+    buf = [];
+  };
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.kind === "thought" || seg.kind === "tools") {
+      buf.push(seg);
+    } else if (seg.kind === "text") {
+      const cleaned = cleanSegmentText(seg);
+      if (cleaned) {
+        flushBuf(false);
+        blocks.push({ kind: "text", id: seg.id, text: cleaned, isLast: i === segs.length - 1 });
       }
+    } else if (seg.kind === "plan") {
+      if (seg.entries.length > 0) {
+        flushBuf(false);
+        blocks.push({ kind: "plan", id: seg.id, entries: seg.entries });
+      }
+    } else if (seg.kind === "permission") {
+      if (!seg.resolved) {
+        flushBuf(false);
+        blocks.push({ kind: "permission", id: seg.id, seg });
+      }
+    } else if (seg.kind === "dispatch") {
+      if (seg.dispatches.length > 0) {
+        flushBuf(false);
+        blocks.push({ kind: "dispatch", id: seg.id, dispatches: seg.dispatches });
+      }
+    } else if (seg.kind === "notice") {
+      flushBuf(false);
+      blocks.push({ kind: "notice", id: seg.id, level: seg.level, text: seg.text });
     }
   }
-  if (run.segments.some((s) => s.kind === "thought" && !s.endedAt)) {
-    return "正在思考中…";
-  }
-  const hasVisibleText = run.segments.some((s) => s.kind === "text" && cleanSegmentText(s));
-  if (!hasVisibleText) {
-    return "正在思考并准备执行…";
-  }
-  return "";
+  flushBuf(true);
+  return blocks;
 }
+
+function hasRunVisibleOutput(run: Extract<SpaceItem, { kind: "bot_run" }>): boolean {
+  return renderBlocksOf(run).length > 0;
+}
+
+const anyRunWaiting = computed(() =>
+  items.value.some((it) => it.kind === "bot_run" && !it.end && !hasRunVisibleOutput(it)),
+);
+const waitingPhrase = useThinkingPhrase(computed(() => anyRunWaiting.value || runningMembers.value.length > 0));
 
 function runDurationText(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
   const d = run.end?.durationMs;
@@ -1179,33 +1281,41 @@ async function confirmDelete() {
                         <span class="text-ink-3 fw-540">指派任务：</span>{{ item.task }}
                       </div>
 
-                      <!-- Segments: Markdown Text, Plans, Dispatches, Permissions -->
-                      <template v-for="(seg, si) in item.segments" :key="seg.id">
-                        <div v-if="seg.kind === 'text' && cleanSegmentText(seg)" class="mb-[6px]">
+                      <!-- Segments: Process (click -> Bot detail dialog), Markdown Text, Plans, Dispatches, Permissions -->
+                      <template v-for="block in renderBlocksOf(item)" :key="block.id">
+                        <ToolTimeline
+                          v-if="block.kind === 'process'"
+                          :segments="block.segments"
+                          :live="isRunStreaming(item) && block.isLast"
+                          click-mode="open"
+                          @open="openSpaceBotInspect(item.botId)"
+                        />
+
+                        <div v-else-if="block.kind === 'text'" class="mb-[6px]">
                           <TextBlock
-                            :content="cleanSegmentText(seg)"
-                            :streaming="isRunStreaming(item) && si === item.segments.length - 1"
+                            :content="block.text"
+                            :streaming="isRunStreaming(item) && block.isLast"
                           />
                         </div>
 
-                        <PlanCard v-else-if="seg.kind === 'plan'" :entries="seg.entries" class="my-1.5" />
+                        <PlanCard v-else-if="block.kind === 'plan'" :entries="block.entries" class="my-1.5" />
 
                         <div
-                          v-else-if="seg.kind === 'permission' && !seg.resolved"
+                          v-else-if="block.kind === 'permission'"
                           class="my-1.5 inline-flex items-center gap-1.5 max-w-full px-2.5 py-1 rounded-[7px] border border-solid border-warn/35 bg-warn-soft/35 text-[11.5px] text-ink"
                         >
                           <Icon icon="lucide:key-round" :width="12" :height="12" class="text-warn flex-none" />
-                          <span class="truncate">{{ seg.toolCall?.title || "权限请求" }}</span>
+                          <span class="truncate">{{ block.seg.toolCall?.title || "权限请求" }}</span>
                           <span class="flex-none text-[10.5px] fw-600 text-warn">等待下方确认</span>
                         </div>
 
                         <!-- Compact Inline @Mention Relay Pills -->
                         <div
-                          v-else-if="seg.kind === 'dispatch' && seg.dispatches.length"
+                          v-else-if="block.kind === 'dispatch'"
                           class="mt-2 mb-1 flex items-center gap-1.5 flex-wrap"
                         >
                           <Tooltip
-                            v-for="(d, di) in seg.dispatches"
+                            v-for="(d, di) in block.dispatches"
                             :key="d.runId || di"
                             :mouse-enter-delay="0.25"
                             :styles="{ container: { maxWidth: '440px' } }"
@@ -1257,30 +1367,44 @@ async function confirmDelete() {
                         </div>
 
                         <div
-                          v-else-if="seg.kind === 'notice'"
+                          v-else-if="block.kind === 'notice'"
                           class="notice flex items-center gap-[7px] text-[12.5px] mt-[6px] mb-[8px]"
                           :class="
-                            seg.level === 'error'
+                            block.level === 'error'
                               ? 'text-err bg-err-soft rounded-[8px] px-[10px] py-[7px]'
-                              : seg.level === 'warn'
+                              : block.level === 'warn'
                                 ? 'text-warn'
                                 : 'text-ink-2'
                           "
                         >
-                          {{ seg.text }}
+                          {{ block.text }}
                         </div>
                       </template>
 
                       <div
-                        v-if="liveActivityHint(item)"
-                        class="flex items-center gap-2 text-[13px] text-ink-3 py-1"
+                        v-if="isRunStreaming(item) && !hasRunVisibleOutput(item)"
+                        class="mb-1"
                       >
-                        <span class="inline-flex gap-[3px]">
-                          <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite]" />
-                          <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite] [animation-delay:0.15s]" />
-                          <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite] [animation-delay:0.3s]" />
-                        </span>
-                        <span class="shimmer-text">{{ liveActivityHint(item) }}</span>
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-[6px] max-w-full py-[3px] pr-2 pl-[6px] -ml-[6px] rounded-[8px] border-0 bg-transparent text-[12.5px] font-medium leading-[20px] text-ink-2 cursor-pointer transition-colors duration-140 ease-xc hover:bg-hover hover:text-ink"
+                          title="点击查看执行过程"
+                          @click="openSpaceBotInspect(item.botId)"
+                        >
+                          <span class="shimmer-text">{{ waitingPhrase }}</span>
+                          <svg
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2.2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            class="w-[11px] h-[11px] text-ink-3 flex-none"
+                            aria-hidden="true"
+                          >
+                            <polyline points="9 18 15 12 9 6" />
+                          </svg>
+                        </button>
                       </div>
 
                       <div
@@ -1394,7 +1518,7 @@ async function confirmDelete() {
                 +{{ runningMembers.length - 5 }}
               </span>
             </div>
-            <span class="shimmer-text">正在执行中…</span>
+            <span class="shimmer-text">{{ waitingPhrase }}</span>
           </div>
 
           <!-- @ Mention Autocomplete Popup (solid opaque surface) -->
@@ -1439,31 +1563,73 @@ async function confirmDelete() {
             </button>
           </div>
 
-          <!-- Attached Images Preview -->
-          <div v-if="attachedImages.length > 0" class="mb-2 flex items-center gap-2 flex-wrap">
-            <div
-              v-for="(img, idx) in attachedImages"
-              :key="idx"
-              class="relative w-14 h-14 rounded-[9px] overflow-hidden border border-solid border-line-strong bg-surface"
-            >
-              <img :src="`data:${img.mimeType};base64,${img.data}`" class="w-full h-full object-cover block" />
-              <button
-                type="button"
-                class="absolute top-0.5 right-0.5 w-4 h-4 rounded-full border-0 bg-modal/85 text-ink text-[10px] grid place-items-center cursor-pointer"
-                @click="attachedImages.splice(idx, 1)"
-              >
-                ×
-              </button>
-            </div>
-          </div>
-
-          <!-- Composer Box (matching Chat Composer.vue) -->
+          <!-- Two-Layer Deck Wrapper (matching Chat Composer.vue) -->
           <div
-            class="relative z-2 border border-solid border-line-strong bg-surface glass rounded-[18px] shadow-composer transition-all duration-180 ease-xc overflow-hidden focus-within:bg-surface-strong focus-within:border-[color-mix(in_srgb,var(--ink)_28%,var(--border-strong))] focus-within:shadow-[var(--shadow-composer),0_0_0_3px_var(--accent-soft)]"
-            @keydown.capture="onComposerKeydownCapture"
-            @compositionstart.capture="onCompositionStart"
-            @compositionend.capture="onCompositionEnd"
+            class="relative z-2 rounded-[20px]"
+            :class="attachedImages.length > 0 ? 'border border-solid border-line-strong bg-surface-2 glass shadow-composer' : ''"
           >
+            <!-- Layer 1: Attached Images Tray -->
+            <div v-if="attachedImages.length > 0" class="flex items-center gap-[14px] px-4 py-3 bg-transparent">
+              <div
+                class="xc-mini-cards-group flex items-center gap-[10px]"
+                :class="{ 'is-stacked': attachedImages.length > 1 }"
+                :style="attachedImages.length > 1 ? { '--fan-count': Math.min(attachedImages.length, 4) } : undefined"
+              >
+                <div
+                  v-for="(img, idx) in attachedImages.slice(0, 4)"
+                  :key="idx"
+                  class="xc-mini-card group/card w-[68px] h-[68px] p-0 rounded-[12px] border border-solid border-line-strong bg-surface-strong shadow-card flex flex-col items-center justify-center relative cursor-pointer select-none flex-none"
+                >
+                  <button
+                    type="button"
+                    class="absolute -top-[6px] -right-[6px] z-6 w-[18px] h-[18px] rounded-full bg-ink-solid text-ink-inv text-[12px] leading-none flex items-center justify-center border-0 cursor-pointer opacity-0 scale-85 transition-all duration-140 group-hover/card:opacity-100 group-hover/card:scale-100"
+                    aria-label="移除"
+                    @click.stop="attachedImages.splice(idx, 1)"
+                  >
+                    ×
+                  </button>
+                  <img
+                    :src="`data:${img.mimeType};base64,${img.data}`"
+                    alt="附件图片"
+                    class="w-full h-full object-cover rounded-[11px] block"
+                  />
+                  <span
+                    v-if="idx === 0 && attachedImages.length > 4"
+                    class="absolute bottom-1 right-1 text-[10px] leading-[15px] px-[5px] rounded-full bg-ink-solid text-ink-inv font-semibold font-mono"
+                  >
+                    +{{ attachedImages.length - 4 }}
+                  </span>
+                </div>
+              </div>
+
+              <Tooltip title="继续添加图片" :mouse-enter-delay="0.3">
+                <button
+                  type="button"
+                  class="w-[68px] h-[68px] rounded-[12px] border-[1.5px] border-dashed border-line-strong bg-transparent flex items-center justify-center text-ink-3 cursor-pointer flex-none transition-all duration-160 ease-xc hover:border-ink-solid hover:bg-surface hover:text-ink active:scale-[0.96]"
+                  aria-label="添加图片"
+                  @click="imageInput?.click()"
+                >
+                  <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M16 5h6" />
+                    <path d="M19 2v6" />
+                    <path d="M21 11.5V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h7.5" />
+                    <path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" />
+                    <circle cx="9" cy="9" r="2" />
+                  </svg>
+                </button>
+              </Tooltip>
+            </div>
+
+            <!-- Layer 2: Main Sender Card -->
+            <div
+              class="relative z-2 border border-solid border-line-strong glass rounded-[18px] transition-all duration-180 ease-xc overflow-hidden focus-within:bg-surface-strong focus-within:border-[color-mix(in_srgb,var(--ink)_28%,var(--border-strong))] focus-within:shadow-[var(--shadow-composer),0_0_0_3px_var(--accent-soft)]"
+              :class="attachedImages.length > 0 ? 'mx-[-1px] mb-[-1px] bg-surface-strong shadow-[0_-2px_12px_rgba(0,0,0,0.1),var(--glass-rim)]' : 'bg-surface shadow-composer'"
+              @keydown.capture="onComposerKeydownCapture"
+              @keyup="onComposerSelectionChange"
+              @mouseup="onComposerSelectionChange()"
+              @compositionstart.capture="onCompositionStart"
+              @compositionend.capture="onCompositionEnd"
+            >
             <Sender
               ref="senderRef"
               class="xc-sender xc-space-sender"
@@ -1542,6 +1708,7 @@ async function confirmDelete() {
                 </div>
               </template>
             </Sender>
+            </div>
           </div>
 
         </div>
