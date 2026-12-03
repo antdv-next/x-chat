@@ -27,3 +27,7 @@ go test ./...                     # 含 Node.js sidecar 的 Agent 目录集成�
 pnpm typecheck                    # vue-tsc
 pnpm build:web && go build ./...  # 产物能编译
 ```
+
+## Pull requests
+
+提交 GitHub PR 时必须默认使用仓库模板：英文 PR 从 `.github/PULL_REQUEST_TEMPLATE.md` 开始，中文 PR 从 `.github/PULL_REQUEST_TEMPLATE_CN.md` 开始。保留模板中的变更类型、相关 Issue、背景与方案、验证以及中英文变更日志区块，并逐项填写；不要用临时摘要替换模板。
