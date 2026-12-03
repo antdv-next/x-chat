@@ -20,14 +20,14 @@ import {
   probeModels,
   store,
 } from "../store";
+import { useThinkingPhrase } from "../thinkingPhrases";
 import { spaceBotAnswerText, stripSpaceDispatchBlocks, userText, type Segment, type SpaceItem } from "../transcript";
 import type { ConfigSelectOption, SpaceMemberLive } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
-import ReasoningBlock from "./ReasoningBlock.vue";
 import TextBlock from "./TextBlock.vue";
-import ToolChain from "./ToolChain.vue";
+import ToolTimeline from "./ToolTimeline.vue";
 
 const space = computed(() => activeSpace.value);
 const sessionId = computed(() => store.activeSpaceSessionId);
@@ -39,7 +39,12 @@ const runningCount = computed(
 );
 
 // Floating chat-style execution detail modal (shows ALL runs of a Bot in this session)
-const inspectBotId = ref<string | null>(null);
+const inspectBotId = computed<string | null>({
+  get: () => store.spaceInspectBotId,
+  set: (v) => {
+    store.spaceInspectBotId = v;
+  },
+});
 const inspectScroller = ref<MessageScrollerRef | null>(null);
 const inspectFollowing = ref(true);
 const inspectCanScroll = ref(false);
@@ -55,10 +60,14 @@ const inspectMember = computed<SpaceMemberLive | null>(() =>
 // rebuild that list several times per second while a bot runs) can neither
 // close the modal nor blank its body mid-stream.
 const inspectMemberStable = ref<SpaceMemberLive | null>(null);
-watch(inspectMember, (m) => {
-  if (m) inspectMemberStable.value = m;
-  else if (!inspectBotId.value) inspectMemberStable.value = null;
-});
+watch(
+  inspectMember,
+  (m) => {
+    if (m) inspectMemberStable.value = m;
+    else if (!inspectBotId.value) inspectMemberStable.value = null;
+  },
+  { immediate: true },
+);
 const inspectDisplay = computed<SpaceMemberLive | null>(() => inspectMember.value ?? inspectMemberStable.value);
 
 type BotRunItem = Extract<SpaceItem, { kind: "bot_run" }>;
@@ -164,16 +173,76 @@ watch(
 );
 
 watch(
-  () => [space.value?.id, sessionId.value],
-  () => {
-    inspectBotId.value = null;
+  inspectBotId,
+  (id, prev) => {
+    if (!id || id === prev) return;
+    inspectFollowing.value = true;
+    void nextTick(() => {
+      inspectScroller.value?.scrollToEnd({ behavior: "auto" });
+      updateInspectScrollable();
+    });
   },
 );
 
-function thoughtDurationSec(seg: Extract<Segment, { kind: "thought" }>): number | undefined {
-  if (!seg.endedAt) return undefined;
-  return Math.max(1, Math.round((seg.endedAt - seg.startedAt) / 1000));
+// Watch the primitive IDs via separate getters so `space_meta` pushes replacing
+// `store.spaces[id]` (same space id, new object ref) never close the dialog.
+watch(
+  [() => store.activeSpaceId, () => store.activeSpaceSessionId],
+  ([nextSpace, nextSess], [prevSpace, prevSess]) => {
+    if (nextSpace !== prevSpace || nextSess !== prevSess) {
+      inspectBotId.value = null;
+    }
+  },
+);
+
+type InspectRenderBlock =
+  | { kind: "process"; id: string; segments: Segment[]; isLast: boolean }
+  | { kind: "plan"; id: string; entries: Extract<Segment, { kind: "plan" }>["entries"] }
+  | { kind: "text"; id: string; text: string; isLast: boolean }
+  | { kind: "notice"; id: string; level: Extract<Segment, { kind: "notice" }>["level"]; text: string };
+
+function renderInspectBlocks(run: BotRunItem): InspectRenderBlock[] {
+  const segs = run.segments;
+  const blocks: InspectRenderBlock[] = [];
+  let buf: Segment[] = [];
+
+  const flushBuf = (isLast: boolean) => {
+    if (!buf.length) return;
+    blocks.push({ kind: "process", id: `proc-${buf[0].id}`, segments: buf, isLast });
+    buf = [];
+  };
+
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    if (seg.kind === "thought" || seg.kind === "tools") {
+      buf.push(seg);
+    } else if (seg.kind === "plan") {
+      if (seg.entries.length > 0) {
+        flushBuf(false);
+        blocks.push({ kind: "plan", id: seg.id, entries: seg.entries });
+      }
+    } else if (seg.kind === "text") {
+      const cleaned = cleanText(seg);
+      if (cleaned) {
+        flushBuf(false);
+        blocks.push({ kind: "text", id: seg.id, text: cleaned, isLast: i === segs.length - 1 });
+      }
+    } else if (seg.kind === "notice") {
+      flushBuf(false);
+      blocks.push({ kind: "notice", id: seg.id, level: seg.level, text: seg.text });
+    }
+  }
+  flushBuf(true);
+  return blocks;
 }
+
+function hasInspectRunOutput(run: BotRunItem): boolean {
+  return renderInspectBlocks(run).length > 0;
+}
+
+const inspectWaitingPhrase = useThinkingPhrase(
+  computed(() => Boolean(inspectBotId.value) && inspectTurns.value.some((t) => !t.run.end && !hasInspectRunOutput(t.run))),
+);
 
 function cleanText(seg: Extract<Segment, { kind: "text" }>): string {
   return stripSpaceDispatchBlocks(seg.text);
@@ -713,50 +782,39 @@ async function onStopAll() {
 
                     <template #content>
                       <div class="min-w-0">
-                        <template v-for="(seg, si) in turn.run.segments" :key="seg.id">
-                          <ReasoningBlock
-                            v-if="seg.kind === 'thought'"
-                            :text="seg.text"
-                            :live="!turn.run.end && !seg.endedAt"
-                            :duration-sec="thoughtDurationSec(seg)"
+                        <template v-for="block in renderInspectBlocks(turn.run)" :key="block.id">
+                          <ToolTimeline
+                            v-if="block.kind === 'process'"
+                            :segments="block.segments"
+                            :live="!turn.run.end && block.isLast"
                           />
-                          <ToolChain
-                            v-else-if="seg.kind === 'tools'"
-                            :calls="seg.calls"
-                            :live="!turn.run.end"
-                          />
-                          <PlanCard v-else-if="seg.kind === 'plan'" :entries="seg.entries" />
-                          <div v-else-if="seg.kind === 'text' && cleanText(seg)" class="mb-[6px]">
+                          <PlanCard v-else-if="block.kind === 'plan'" :entries="block.entries" class="my-1.5" />
+                          <div v-else-if="block.kind === 'text'" class="mb-[6px]">
                             <TextBlock
-                              :content="cleanText(seg)"
-                              :streaming="!turn.run.end && si === turn.run.segments.length - 1"
+                              :content="block.text"
+                              :streaming="!turn.run.end && block.isLast"
                             />
                           </div>
                           <div
-                            v-else-if="seg.kind === 'notice'"
+                            v-else-if="block.kind === 'notice'"
                             class="flex items-center gap-[7px] text-[12px] my-1"
                             :class="
-                              seg.level === 'error'
+                              block.level === 'error'
                                 ? 'text-err bg-err-soft rounded-[8px] px-[10px] py-[7px]'
-                                : seg.level === 'warn'
+                                : block.level === 'warn'
                                   ? 'text-warn'
                                   : 'text-ink-2'
                             "
                           >
-                            {{ seg.text }}
+                            {{ block.text }}
                           </div>
                         </template>
 
                         <div
-                          v-if="!turn.run.end && turn.run.segments.length === 0"
-                          class="flex items-center gap-2 text-[13px] text-ink-3 py-1"
+                          v-if="!turn.run.end && !hasInspectRunOutput(turn.run)"
+                          class="flex items-center text-[13px] text-ink-3 pt-[2px] pb-[6px]"
                         >
-                          <span class="inline-flex gap-[3px]">
-                            <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite]" />
-                            <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite] [animation-delay:0.15s]" />
-                            <i class="w-[4.5px] h-[4.5px] rounded-full bg-ink-3 animate-[xc-pulse_1.2s_ease-in-out_infinite] [animation-delay:0.3s]" />
-                          </span>
-                          <span class="shimmer-text">正在思考并准备执行…</span>
+                          <span class="shimmer-text">{{ inspectWaitingPhrase }}</span>
                         </div>
 
                         <div
