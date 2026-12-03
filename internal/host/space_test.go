@@ -1,11 +1,14 @@
 package host
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newTestSpaceHost(t *testing.T) (*Host, *API) {
@@ -165,6 +168,50 @@ func TestParseSpaceMentions(t *testing.T) {
 	// No mentions -> nil
 	if got3 := parseSpaceMentions("大家觉得这个方案怎么样？", bots); len(got3) != 0 {
 		t.Fatalf("expected no mentions, got %+v", got3)
+	}
+}
+
+func TestSpaceMentionsLeader(t *testing.T) {
+	h, _ := newTestSpaceHost(t)
+
+	dedicated := Space{
+		ID:            "sp-dedicated",
+		LeaderMode:    "agent",
+		LeaderName:    "超管",
+		LeaderAgentID: "claude-code",
+		MemberBotIDs:  []string{"bot-fe"},
+	}
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"@超管 请看一下", true},
+		{"@__leader__ 请看一下", true},
+		{"联系 dev@超管.com", false},
+		{"@前端 请看一下", false},
+	} {
+		if got := h.spaceMentionsLeader(dedicated, tc.text); got != tc.want {
+			t.Fatalf("spaceMentionsLeader(%q) = %v, want %v", tc.text, got, tc.want)
+		}
+	}
+
+	botLed := Space{
+		ID:           "sp-bot-led",
+		LeaderMode:   "bot",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	}
+	for _, tc := range []struct {
+		text string
+		want bool
+	}{
+		{"@架构师 请汇总", true},
+		{"@bot-lead 请汇总", true},
+		{"@前端 请继续", false},
+	} {
+		if got := h.spaceMentionsLeader(botLed, tc.text); got != tc.want {
+			t.Fatalf("spaceMentionsLeader(%q) = %v, want %v", tc.text, got, tc.want)
+		}
 	}
 }
 
@@ -412,6 +459,108 @@ func TestSpaceSessionMigrationAndIsolation(t *testing.T) {
 	}
 	if err := api.DeleteSpaceSession(sp.ID, sess2.ID); err == nil {
 		t.Fatal("deleting the last remaining session should be rejected")
+	}
+}
+
+func TestSpaceWorkerMentionWakesLeader(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:          "成员提及测试",
+		LeaderMode:    "agent",
+		LeaderName:    "超管",
+		LeaderAgentID: "claude-code",
+		MemberBotIDs:  []string{"bot-fe"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+
+	sessionID := sp.ActiveSessionID
+	runKey := spaceRunKey(sp.ID, sessionID)
+	output := "组件已抽离。@超管 请更新共享记忆中的旧结论。"
+	workerRun := &spaceRun{
+		runID:     "run-worker",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     "bot-fe",
+		botName:   "前端",
+		source:    "mention",
+		task:      "完成组件抽离",
+		startedAt: now(),
+	}
+	workerRun.textBuf.WriteString(output)
+
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions["bot-fe"] = &spaceMemberSession{
+		botID:     "bot-fe",
+		status:    "running",
+		pending:   map[string]bool{},
+		activeRun: workerRun,
+	}
+	rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+		botID:        spaceLeaderBotID,
+		status:       "ready",
+		acpSessionID: "acp-leader",
+		pending:      map[string]bool{},
+	}
+	h.spaceMu.Unlock()
+
+	reader, writer := io.Pipe()
+	sc := &sidecarProc{
+		stdin:   writer,
+		pending: map[int64]chan rpcResponse{},
+		dead:    make(chan struct{}),
+	}
+	prompts := make(chan map[string]any, 1)
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		for scanner.Scan() {
+			var f frame
+			if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
+				continue
+			}
+			var params map[string]any
+			_ = json.Unmarshal(f.Params, &params)
+			prompts <- params
+			sc.mu.Lock()
+			ch := sc.pending[f.ID]
+			delete(sc.pending, f.ID)
+			sc.mu.Unlock()
+			if ch != nil {
+				ch <- rpcResponse{Result: json.RawMessage(`{}`)}
+			}
+		}
+	}()
+	h.scMu.Lock()
+	h.sc = sc
+	h.scMu.Unlock()
+	t.Cleanup(func() {
+		h.scMu.Lock()
+		h.sc = nil
+		h.scMu.Unlock()
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+
+	h.finishSpaceRun(sp.ID, sessionID, "bot-fe", Event{"type": "turn_end", "stopReason": "end_turn"})
+
+	select {
+	case params := <-prompts:
+		if got, _ := params["key"].(string); got != spaceSessionKey(sp.ID, sessionID, spaceLeaderBotID) {
+			t.Fatalf("prompt target = %q, want Leader session", got)
+		}
+		blocks, _ := params["blocks"].([]any)
+		if len(blocks) == 0 {
+			t.Fatal("Leader prompt has no blocks")
+		}
+		first, _ := blocks[0].(map[string]any)
+		prompt, _ := first["text"].(string)
+		if !strings.Contains(prompt, output) {
+			t.Fatalf("Leader prompt missing worker report:\n%s", prompt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker @Leader did not wake the Leader")
 	}
 }
 

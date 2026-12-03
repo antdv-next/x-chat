@@ -1801,6 +1801,32 @@ func parseSpaceMentions(text string, members []Bot) []spaceMention {
 	return out
 }
 
+func (h *Host) spaceMentionables(sp Space) []Bot {
+	mentionables := make([]Bot, 0, len(sp.MemberBotIDs)+1)
+	if leaderBot, _, _, ok := h.resolveSpaceActor(sp, spaceLeaderBotID); ok {
+		mentionables = append(mentionables, leaderBot)
+	}
+	for _, id := range sp.MemberBotIDs {
+		if b, ok := h.botByID(id); ok {
+			mentionables = append(mentionables, b)
+		}
+	}
+	return mentionables
+}
+
+func (h *Host) spaceMentionsLeader(sp Space, text string) bool {
+	leadID := spaceLeaderTargetID(sp)
+	if leadID == "" {
+		return false
+	}
+	for _, mention := range parseSpaceMentions(text, h.spaceMentionables(sp)) {
+		if mention.BotID == leadID {
+			return true
+		}
+	}
+	return false
+}
+
 type spaceDispatchItem struct {
 	To   string `json:"to"`
 	Task string `json:"task"`
@@ -2339,16 +2365,7 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 	}
 	text := strings.TrimSpace(strings.Join(textParts, "\n"))
 
-	mentionables := make([]Bot, 0, len(sp.MemberBotIDs)+1)
-	if leaderBot, _, _, lok := h.resolveSpaceActor(sp, spaceLeaderBotID); lok {
-		mentionables = append(mentionables, leaderBot)
-	}
-	for _, id := range sp.MemberBotIDs {
-		if b, ok := h.botByID(id); ok {
-			mentionables = append(mentionables, b)
-		}
-	}
-	mentions := parseSpaceMentions(text, mentionables)
+	mentions := parseSpaceMentions(text, h.spaceMentionables(sp))
 
 	userEv := Event{
 		"type":   "user_message",
@@ -2939,6 +2956,20 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 		h.completeBatchWorker(spaceID, sessionID, run.batchID, run.runID, cleanOutput, errMsg)
 		h.pumpSpaceQueue(spaceID, sessionID, botID)
 		return
+	}
+
+	// A directly addressed Worker can pull the Leader into the conversation by
+	// @mentioning it. Batch workers already report through completeBatchWorker,
+	// so only standalone runs need this route; otherwise one batch could wake
+	// the Leader once per member.
+	if !run.isLead && stopReason == "end_turn" && errMsg == "" {
+		if sp, ok := h.spaces.get(spaceID); ok && h.spaceMentionsLeader(sp, cleanOutput) {
+			instruction := fmt.Sprintf("成员 @%s 在群聊中明确 @ 了你，请处理它的汇报并决定下一步：\n\n%s", run.botName, cleanOutput)
+			seq := h.spaces.latestSeq(runKey)
+			h.goSpaceBot(func() {
+				h.invokeSpaceBot(context.Background(), spaceID, sessionID, spaceLeaderTargetID(sp), "run-"+newID(), "callback", instruction, nil, run.hop, "", "", seq)
+			})
+		}
 	}
 
 	// 2) If this was Lead finishing cleanly, inspect for structured <dispatch> directives.
