@@ -108,6 +108,40 @@ func TestFriendlyErrorUsesAgentLoginCommand(t *testing.T) {
 	if got.Error() != want {
 		t.Fatalf("fallback friendlyError = %q, want %q", got, want)
 	}
+	got = friendlyError(AgentInfo{Name: "Example", Probe: "example"}, errors.New("author metadata missing"))
+	want = "连接 Example 失败：author metadata missing"
+	if got.Error() != want {
+		t.Fatalf("non-auth friendlyError = %q, want %q", got, want)
+	}
+}
+
+func TestAgentLoginCommandFollowsCommandOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command string
+		want    string
+	}{
+		{name: "path", command: "/opt/grok/bin/grok", want: "/opt/grok/bin/grok login"},
+		{name: "path with spaces", command: "/Applications/Grok Tools/grok", want: `"/Applications/Grok Tools/grok" login`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Host{
+				presets: []preset{{ID: "grok", Name: "Grok Build", Command: "grok", Probe: "grok", LoginCommand: "grok login"}},
+				settings: Settings{Agents: map[string]AgentOverride{
+					"grok": {Command: tc.command},
+				}},
+				envLoaded: true,
+				env:       os.Environ(),
+			}
+			agents := h.agents()
+			if len(agents) != 1 {
+				t.Fatalf("agents = %+v", agents)
+			}
+			if agents[0].LoginCommand != tc.want {
+				t.Fatalf("LoginCommand = %q, want %q", agents[0].LoginCommand, tc.want)
+			}
+		})
+	}
 }
 
 func TestArchivePersistsAcrossRestart(t *testing.T) {
