@@ -703,13 +703,13 @@ func (h *Host) probeAgent(ctx context.Context, agentID, cwd string, refresh bool
 	return res.ConfigOptions, nil
 }
 
-var authErrorPattern = regexp.MustCompile(`(?i)\b(?:auth(?:entication|enticated|enticate|orization|orized)?|unauthenticated|login|log[ -]?in|unauthorized)\b`)
+var authErrorPattern = regexp.MustCompile(`(?i)\b(?:o?auth(?:entication|enticated|enticate|orization|orized)?|unauthenticated|login|log[ -]?in|unauthorized)\b`)
 
 func friendlyError(a AgentInfo, err error) error {
 	msg := err.Error()
 	low := strings.ToLower(msg)
 	switch {
-	case authErrorPattern.MatchString(msg):
+	case authErrorPattern.MatchString(strings.ReplaceAll(msg, "_", " ")):
 		login := a.LoginCommand
 		if login == "" {
 			login = a.Probe

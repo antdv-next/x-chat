@@ -113,6 +113,17 @@ func TestFriendlyErrorUsesAgentLoginCommand(t *testing.T) {
 	if got.Error() != want {
 		t.Fatalf("non-auth friendlyError = %q, want %q", got, want)
 	}
+	for _, msg := range []string{
+		`{"type":"authentication_error"}`,
+		"OAuth token has expired",
+		"auth_required",
+	} {
+		got = friendlyError(AgentInfo{Name: "Example", Probe: "example"}, errors.New(msg))
+		want = "Example 需要先登录：在终端运行 example 完成登录后重试（" + msg + "）"
+		if got.Error() != want {
+			t.Fatalf("friendlyError(%q) = %q, want %q", msg, got, want)
+		}
+	}
 }
 
 func TestAgentLoginCommandFollowsCommandOverride(t *testing.T) {
