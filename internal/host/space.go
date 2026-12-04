@@ -1812,35 +1812,47 @@ var (
 )
 
 type spaceDispatchBlock struct {
-	start      int
-	contentEnd int
-	end        int
-	closed     bool
+	start        int
+	contentStart int
+	contentEnd   int
+	end          int
+	closed       bool
 }
 
-// spaceDispatchBlocks finds both complete blocks and a trailing unclosed block.
-// Some agents occasionally emit a complete JSON payload but omit </dispatch>;
-// treating that as a block lets us recover the task and surface a warning
-// instead of silently dropping the dispatch.
+// spaceDispatchBlocks finds complete blocks plus a recoverable trailing unclosed
+// block. Some agents occasionally emit a complete JSON payload but omit
+// </dispatch>; treating that as a block lets us recover the task and surface a
+// warning instead of silently dropping the dispatch.
 func spaceDispatchBlocks(text string) []spaceDispatchBlock {
 	opens := dispatchOpenRe.FindAllStringIndex(text, -1)
 	blocks := make([]spaceDispatchBlock, 0, len(opens))
-	for _, open := range opens {
+	for i, open := range opens {
 		contentStart := open[1]
-		closeMatch := dispatchCloseRe.FindStringIndex(text[contentStart:])
-		if closeMatch == nil {
+		limit := len(text)
+		if i+1 < len(opens) {
+			limit = opens[i+1][0]
+		}
+		if closeMatch := dispatchCloseRe.FindStringIndex(text[contentStart:limit]); closeMatch != nil {
 			blocks = append(blocks, spaceDispatchBlock{
-				start:      open[0],
-				contentEnd: len(text),
-				end:        len(text),
+				start:        open[0],
+				contentStart: contentStart,
+				contentEnd:   contentStart + closeMatch[0],
+				end:          contentStart + closeMatch[1],
+				closed:       true,
 			})
 			continue
 		}
+		// An opening tag without its own closing tag is only recoverable when it
+		// is the last one and its payload looks like JSON; otherwise it is a prose
+		// mention such as "先不输出 `<dispatch>`" and must be left alone.
+		if i+1 < len(opens) || !looksLikeDispatchPayload(text[contentStart:]) {
+			continue
+		}
 		blocks = append(blocks, spaceDispatchBlock{
-			start:      open[0],
-			contentEnd: contentStart + closeMatch[0],
-			end:        contentStart + closeMatch[1],
-			closed:     true,
+			start:        open[0],
+			contentStart: contentStart,
+			contentEnd:   len(text),
+			end:          len(text),
 		})
 	}
 	return blocks
@@ -1858,6 +1870,11 @@ func normalizeDispatchBlock(raw string) string {
 		raw = strings.TrimSpace(raw[:len(raw)-3])
 	}
 	return raw
+}
+
+func looksLikeDispatchPayload(raw string) bool {
+	raw = normalizeDispatchBlock(raw)
+	return strings.HasPrefix(raw, "[") || strings.HasPrefix(raw, "{")
 }
 
 // spaceDispatchDiag explains why a Lead's dispatch blocks produced no (or
@@ -1892,7 +1909,7 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 		if !block.closed {
 			diag.unclosedBlocks++
 		}
-		raw := normalizeDispatchBlock(text[block.start+len("<dispatch>") : block.contentEnd])
+		raw := normalizeDispatchBlock(text[block.contentStart:block.contentEnd])
 		if raw == "" {
 			diag.malformedBlocks++
 			continue

@@ -486,10 +486,50 @@ function applySpaceOne(tr: SpaceTranscript, e: SpaceEvent): void {
   }
 }
 
-const DISPATCH_TAG_RE = /<dispatch>\s*(?:```(?:json)?\s*)?[\s\S]*?(?:\s*```)?\s*<\/dispatch>/gi;
+const DISPATCH_OPEN_TAG = "<dispatch>";
+const DISPATCH_CLOSE_TAG = "</dispatch>";
+
+function dispatchTagIndexes(lower: string, tag: string): number[] {
+  const out: number[] = [];
+  for (let i = lower.indexOf(tag); i !== -1; i = lower.indexOf(tag, i + tag.length)) out.push(i);
+  return out;
+}
+
+function looksLikeDispatchPayload(raw: string): boolean {
+  let s = raw.trim();
+  if (s.startsWith("```")) {
+    s = s.slice(3).trim();
+    if (s.slice(0, 4).toLowerCase() === "json") s = s.slice(4).trim();
+  }
+  if (s.endsWith("```")) s = s.slice(0, -3).trim();
+  return s.startsWith("[") || s.startsWith("{");
+}
 
 export function stripSpaceDispatchBlocks(text: string): string {
-  return text.replace(DISPATCH_TAG_RE, "").trim();
+  const lower = text.toLowerCase();
+  const opens = dispatchTagIndexes(lower, DISPATCH_OPEN_TAG);
+  if (opens.length === 0) return text.trim();
+
+  let out = "";
+  let last = 0;
+  for (let i = 0; i < opens.length; i++) {
+    const start = opens[i];
+    if (start < last) continue;
+    const contentStart = start + DISPATCH_OPEN_TAG.length;
+    const limit = i + 1 < opens.length ? opens[i + 1] : text.length;
+    const close = lower.indexOf(DISPATCH_CLOSE_TAG, contentStart);
+    if (close !== -1 && close < limit) {
+      out += text.slice(last, start);
+      last = close + DISPATCH_CLOSE_TAG.length;
+      continue;
+    }
+    // An opening tag without its own closing tag is only a block when it is the
+    // last one and its payload looks like JSON; a prose mention stays visible.
+    if (i + 1 < opens.length || !looksLikeDispatchPayload(text.slice(contentStart))) continue;
+    out += text.slice(last, start);
+    last = text.length;
+  }
+  return (out + text.slice(last)).trim();
 }
 
 export function spaceBotAnswerText(run: Extract<SpaceItem, { kind: "bot_run" }>): string {

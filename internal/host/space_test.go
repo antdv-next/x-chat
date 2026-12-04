@@ -263,6 +263,50 @@ func TestParseSpaceDispatchesMalformedWithoutClosingTag(t *testing.T) {
 	}
 }
 
+func TestParseSpaceDispatchesIgnoresProseMention(t *testing.T) {
+	sp := Space{
+		ID:           "sp-1",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	}
+	bots := []Bot{
+		{ID: "bot-lead", Name: "架构师"},
+		{ID: "bot-fe", Name: "前端"},
+	}
+
+	t.Run("mention without payload", func(t *testing.T) {
+		reply := "需求还不明确，先不输出 `<dispatch>`。\n@你 请确认：1. 风格 A  2. 风格 B"
+		dispatches, diag := parseSpaceDispatches(reply, sp, bots)
+		if len(dispatches) != 0 {
+			t.Fatalf("expected no dispatches, got %+v", dispatches)
+		}
+		if diag.blocks != 0 || diag.unclosedBlocks != 0 || diag.malformedBlocks != 0 {
+			t.Fatalf("unexpected dispatch diag: %+v", diag)
+		}
+		if cleaned := stripSpaceDispatchBlocks(reply); cleaned != reply {
+			t.Fatalf("stripSpaceDispatchBlocks dropped prose: %q", cleaned)
+		}
+	})
+
+	t.Run("mention before a real block", func(t *testing.T) {
+		reply := "先不输出 `<dispatch>`，等确认后再派发。\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"修改样式\"}]\n</dispatch>"
+		dispatches, diag := parseSpaceDispatches(reply, sp, bots)
+		if len(dispatches) != 1 || dispatches[0].To != "bot-fe" {
+			t.Fatalf("expected one dispatch, got %+v", dispatches)
+		}
+		if diag.blocks != 1 || diag.unclosedBlocks != 0 || diag.malformedBlocks != 0 {
+			t.Fatalf("unexpected dispatch diag: %+v", diag)
+		}
+		cleaned := stripSpaceDispatchBlocks(reply)
+		if !strings.Contains(cleaned, "先不输出 `<dispatch>`，等确认后再派发。") {
+			t.Fatalf("stripSpaceDispatchBlocks dropped prose: %q", cleaned)
+		}
+		if strings.Contains(cleaned, "修改样式") {
+			t.Fatalf("stripSpaceDispatchBlocks left the real block: %q", cleaned)
+		}
+	})
+}
+
 func TestLazyHashContextSyncInSpacePrompt(t *testing.T) {
 	sp := Space{ID: "sp-1", Name: "研发群", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead", "bot-fe"}}
 	lead := Bot{ID: "bot-lead", Name: "架构师"}
