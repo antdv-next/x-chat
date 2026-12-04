@@ -106,12 +106,12 @@ const inspectTurns = computed<InspectTurn[]>(() => {
       continue;
     }
 
-    if (it.source === "member_mention") {
+    if (it.source === "handoff") {
       out.push({
         run: it,
-        promptText: "成员在回复用户时 @ 了你，请处理汇报并决定下一步",
+        promptText: it.task || "成员通过 space_wake 请求你接手",
         promptFrom: "system",
-        promptSenderName: "成员提及",
+        promptSenderName: it.dispatchedBy || "空间成员",
         promptTime: it.startedAt,
       });
       continue;

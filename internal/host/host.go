@@ -227,7 +227,7 @@ func (h *Host) sidecar() (*sidecarProc, error) {
 		h.nodeErr = err.Error()
 		return nil, err
 	}
-	sc, err := startSidecar(node, script, h.environ(), h.onNotify)
+	sc, err := startSidecar(node, script, h.environ(), h.onNotify, h.onSidecarCall)
 	if err != nil {
 		h.nodeErr = err.Error()
 		return nil, err

@@ -1,0 +1,268 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// space_wake is the only way a member can hand work to another actor. It is
+// exposed to agents as an MCP tool through the sidecar; the host owns every
+// routing decision (membership, self-wake, chain budget, queueing).
+const spaceWakeTool = "space_wake"
+
+type spaceWakeRequest struct {
+	Key    string `json:"key"`
+	To     string `json:"to"`
+	Reason string `json:"reason"`
+}
+
+type spaceWakeResult struct {
+	OK      bool   `json:"ok"`
+	Queued  bool   `json:"queued,omitempty"`
+	Message string `json:"message,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// onSidecarCall answers requests the sidecar makes back to the host. Only
+// space_wake is expected today; unknown methods fail loudly so a protocol
+// mismatch is visible instead of silently dropping the wake.
+func (h *Host) onSidecarCall(method string, params json.RawMessage) (any, error) {
+	switch method {
+	case spaceWakeTool:
+		var req spaceWakeRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			return nil, fmt.Errorf("space_wake 参数无效：%w", err)
+		}
+		return h.requestSpaceWake(req), nil
+	default:
+		return nil, fmt.Errorf("未知的 sidecar 调用：%s", method)
+	}
+}
+
+func (r spaceWakeResult) fail(format string, args ...any) spaceWakeResult {
+	return spaceWakeResult{OK: false, Error: fmt.Sprintf(format, args...)}
+}
+
+// resolveSpaceWakeTarget resolves a tool's `to` argument against the space
+// roster. botId is exact; a display name must be unique. The Leader is a valid
+// target in both dedicated-agent and member-bot modes.
+func (h *Host) resolveSpaceWakeTarget(sp Space, to string) (Bot, bool) {
+	to = strings.TrimSpace(to)
+	if to == "" {
+		return Bot{}, false
+	}
+	leaderID := spaceLeaderTargetID(sp)
+	candidates := make([]Bot, 0, len(sp.MemberBotIDs)+1)
+	seen := map[string]bool{}
+	add := func(b Bot) {
+		if b.ID == "" || seen[b.ID] {
+			return
+		}
+		seen[b.ID] = true
+		candidates = append(candidates, b)
+	}
+	if leaderID != "" {
+		if lead, _, _, ok := h.resolveSpaceActor(sp, leaderID); ok {
+			add(lead)
+		}
+	}
+	for _, id := range sp.MemberBotIDs {
+		if b, ok := h.botByID(id); ok {
+			add(b)
+		}
+	}
+	// botId is unambiguous and always wins; a display name must be unique.
+	for _, b := range candidates {
+		if to == b.ID {
+			return b, true
+		}
+	}
+	var matches []Bot
+	for _, b := range candidates {
+		if strings.EqualFold(to, strings.TrimSpace(b.Name)) {
+			matches = append(matches, b)
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], true
+	}
+	return Bot{}, false
+}
+
+func (h *Host) spaceWakeTargetNames(sp Space) string {
+	names := make([]string, 0, len(sp.MemberBotIDs)+1)
+	seen := map[string]bool{}
+	add := func(b Bot) {
+		if b.ID == "" || seen[b.ID] {
+			return
+		}
+		seen[b.ID] = true
+		names = append(names, fmt.Sprintf("%s(%s)", b.Name, b.ID))
+	}
+	if lead, _, _, ok := h.resolveSpaceActor(sp, spaceLeaderTargetID(sp)); ok {
+		add(lead)
+	}
+	for _, id := range sp.MemberBotIDs {
+		if b, ok := h.botByID(id); ok {
+			add(b)
+		}
+	}
+	return strings.Join(names, "、")
+}
+
+// requestSpaceWake validates one tool call and either records it on the active
+// run (consumed at turn_end) or launches it immediately when the run already
+// finished while the MCP round trip was in flight.
+func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
+	spaceID, sessionID, botID, ok := parseSpaceSessionKey(strings.TrimSpace(req.Key))
+	if !ok {
+		return spaceWakeResult{}.fail("space_wake 只能在协作空间会话内调用")
+	}
+	sp, ok := h.spaces.get(spaceID)
+	if !ok {
+		return spaceWakeResult{}.fail("协作空间不存在")
+	}
+	to := strings.TrimSpace(req.To)
+	target, ok := h.resolveSpaceWakeTarget(sp, to)
+	if !ok {
+		return spaceWakeResult{}.fail("目标「%s」不是本空间唯一的成员。可用：%s", to, h.spaceWakeTargetNames(sp))
+	}
+	if target.ID == botID {
+		return spaceWakeResult{}.fail("不能唤醒自己；如需继续工作请直接输出结果")
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "（未说明原因）"
+	}
+	reason = truncateRunes(reason, 2000)
+
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	var run *spaceRun
+	immediate := false
+	if rt != nil {
+		if sess := rt.sessions[botID]; sess != nil {
+			if sess.activeRun != nil {
+				run = sess.activeRun
+			} else {
+				run = sess.lastRun
+				immediate = run != nil
+			}
+		}
+	}
+	if run == nil {
+		h.spaceMu.Unlock()
+		return spaceWakeResult{}.fail("当前没有可移交的回合；请在回复过程中调用 space_wake")
+	}
+	if run.batchID != "" {
+		h.spaceMu.Unlock()
+		return spaceWakeResult{}.fail("你在批量派发中执行；请把结论写进回复，超管会收到汇总")
+	}
+	if run.cancelGen != rt.cancelGen {
+		h.spaceMu.Unlock()
+		return spaceWakeResult{}.fail("本轮协作已被取消，移交未生效")
+	}
+	if immediate && run.endedAt > 0 && now()-run.endedAt > 30_000 {
+		h.spaceMu.Unlock()
+		return spaceWakeResult{}.fail("该回合已经结束，不能再移交")
+	}
+	if targetSess := rt.sessions[target.ID]; targetSess != nil {
+		busy := targetSess.activeRun != nil || targetSess.connecting != nil || targetSess.status == "running"
+		if busy && len(targetSess.queue) >= maxSpaceQueue {
+			h.spaceMu.Unlock()
+			return spaceWakeResult{}.fail("@%s 的任务队列已满，请稍后再试或直接回复用户", target.Name)
+		}
+	}
+	if ho := run.handoffs[target.ID]; ho != nil {
+		h.spaceMu.Unlock()
+		if ho.sent {
+			return spaceWakeResult{OK: true, Queued: true, Message: "已移交 @" + target.Name}
+		}
+		return spaceWakeResult{OK: true, Queued: true, Message: "已受理，本回合结束后唤醒 @" + target.Name}
+	}
+	if run.hop+1 > maxSpaceHops {
+		h.spaceMu.Unlock()
+		return spaceWakeResult{}.fail("已达到单轮协作调度上限（%d 跳），请直接回复用户或超管", maxSpaceHops)
+	}
+	chainID := run.chainID
+	if chainID == "" {
+		chainID = run.runID
+		run.chainID = chainID
+	}
+	if rt.chainWakes == nil {
+		rt.chainWakes = map[string]int{}
+	}
+	if rt.chainWakes[chainID] >= maxSpaceChainWakes {
+		h.spaceMu.Unlock()
+		return spaceWakeResult{}.fail("本轮协作移交次数已达上限（%d 次），请直接回复用户", maxSpaceChainWakes)
+	}
+	ho := &spaceHandoff{targetID: target.ID, targetName: target.Name, reason: reason}
+	if run.handoffs == nil {
+		run.handoffs = map[string]*spaceHandoff{}
+	}
+	run.handoffs[target.ID] = ho
+	rt.chainWakes[chainID]++
+	if immediate {
+		ho.sent = true
+	}
+	h.spaceMu.Unlock()
+
+	if immediate {
+		output := stripSpaceDispatchBlocks(run.textBuf.String())
+		h.launchSpaceHandoff(run, ho, target, output, "")
+		return spaceWakeResult{OK: true, Queued: true, Message: "已移交 @" + target.Name}
+	}
+	return spaceWakeResult{OK: true, Queued: true, Message: "已受理，本回合结束后唤醒 @" + target.Name}
+}
+
+// launchSpaceHandoff wakes one target with the source member's report. It runs
+// at the end of the source turn (or immediately for a late tool call), so the
+// target always sees a completed turn rather than a partial stream.
+func (h *Host) launchSpaceHandoff(run *spaceRun, ho *spaceHandoff, target Bot, output, errMsg string) {
+	if run == nil || ho == nil || target.ID == "" {
+		return
+	}
+	sp, ok := h.spaces.get(run.spaceID)
+	if !ok {
+		return
+	}
+	report := strings.TrimSpace(output)
+	if report == "" {
+		report = "（无正文输出）"
+	} else {
+		report = truncateRunes(report, 2000)
+	}
+	if errMsg != "" {
+		report += fmt.Sprintf("\n\n（本回合异常结束：%s）", truncateRunes(errMsg, 300))
+	}
+	_, targetIsLead, _, _ := h.resolveSpaceActor(sp, target.ID)
+	var header string
+	if targetIsLead {
+		header = fmt.Sprintf("成员 @%s 通过 space_wake 请你接手。\n原因：%s\n\n它本回合的输出：", run.botName, ho.reason)
+	} else {
+		header = fmt.Sprintf("成员 @%s 通过 space_wake 把任务移交给你。\n原因：%s\n\n它本回合的输出：", run.botName, ho.reason)
+	}
+	instruction := header + "\n" + report
+	seq := h.spaces.latestSeq(spaceRunKey(run.spaceID, run.sessionID))
+	h.goSpaceBot(func() {
+		h.invokeSpaceBot(
+			context.Background(),
+			run.spaceID,
+			run.sessionID,
+			target.ID,
+			"run-"+newID(),
+			"handoff",
+			instruction,
+			nil,
+			run.hop+1,
+			"",
+			run.botName,
+			seq,
+			run.cancelGen,
+			run.chainID,
+		)
+	})
+}
