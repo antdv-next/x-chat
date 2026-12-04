@@ -1819,43 +1819,199 @@ type spaceDispatchBlock struct {
 	closed       bool
 }
 
-// spaceDispatchBlocks finds complete blocks plus a recoverable trailing unclosed
-// block. Some agents occasionally emit a complete JSON payload but omit
-// </dispatch>; treating that as a block lets us recover the task and surface a
-// warning instead of silently dropping the dispatch.
+// spaceDispatchBlocks finds complete blocks plus recoverable ones whose closing
+// tag is missing. A block is recognized by a leading JSON object/array payload
+// (optionally inside a ```json fence); prose such as "先不输出 `<dispatch>`"
+// stays untouched. Scanning is positional, so a literal "<dispatch>" inside a
+// JSON task string cannot split the surrounding block.
 func spaceDispatchBlocks(text string) []spaceDispatchBlock {
 	opens := dispatchOpenRe.FindAllStringIndex(text, -1)
 	blocks := make([]spaceDispatchBlock, 0, len(opens))
+	consumed := 0
 	for i, open := range opens {
-		contentStart := open[1]
-		limit := len(text)
-		if i+1 < len(opens) {
-			limit = opens[i+1][0]
+		if open[0] < consumed {
+			continue
 		}
-		if closeMatch := dispatchCloseRe.FindStringIndex(text[contentStart:limit]); closeMatch != nil {
+		contentStart, jsonEnd := dispatchPayloadSpan(text, open[1])
+		if jsonEnd > 0 {
+			after := skipDispatchSuffix(text, jsonEnd)
+			limit, trailingOpen := nextDispatchOpen(opens, i+1, after, len(text))
+			if closeMatch := dispatchCloseRe.FindStringIndex(text[after:limit]); closeMatch != nil {
+				contentEnd := jsonEnd
+				if closeMatch[0] != 0 {
+					// Extra content between the payload and the closing tag would
+					// be silently dropped; keep it in the payload so it reports
+					// as malformed instead.
+					contentEnd = after + closeMatch[0]
+				}
+				blocks = append(blocks, spaceDispatchBlock{
+					start:        open[0],
+					contentStart: contentStart,
+					contentEnd:   contentEnd,
+					end:          after + closeMatch[1],
+					closed:       true,
+				})
+				consumed = after + closeMatch[1]
+				continue
+			}
+			// No closing tag. Back-to-back blocks are recovered when only
+			// whitespace separates them from the next opening tag. A trailing
+			// block is always recovered, except that prose after it only counts
+			// when the tag starts its line; an inline JSON example such as
+			// "不要输出 <dispatch>{"to":...} 而是直接回复" stays prose.
+			rest := skipDispatchSpace(text, after)
+			if trailingOpen {
+				if rest != limit {
+					continue
+				}
+			} else if rest != len(text) && !dispatchAtLineStart(text, open[0]) {
+				continue
+			}
 			blocks = append(blocks, spaceDispatchBlock{
 				start:        open[0],
 				contentStart: contentStart,
-				contentEnd:   contentStart + closeMatch[0],
-				end:          contentStart + closeMatch[1],
+				contentEnd:   jsonEnd,
+				end:          after,
+			})
+			consumed = after
+			continue
+		}
+		// Payload is not a balanced JSON value: keep closed-block detection for
+		// malformed payloads, and recover a trailing JSON-looking block so the
+		// host can warn instead of silently dropping it.
+		limit, _ := nextDispatchOpen(opens, i+1, open[1], len(text))
+		if closeMatch := dispatchCloseRe.FindStringIndex(text[open[1]:limit]); closeMatch != nil {
+			blocks = append(blocks, spaceDispatchBlock{
+				start:        open[0],
+				contentStart: open[1],
+				contentEnd:   open[1] + closeMatch[0],
+				end:          open[1] + closeMatch[1],
 				closed:       true,
 			})
+			consumed = open[1] + closeMatch[1]
 			continue
 		}
-		// An opening tag without its own closing tag is only recoverable when it
-		// is the last one and its payload looks like JSON; otherwise it is a prose
-		// mention such as "先不输出 `<dispatch>`" and must be left alone.
-		if i+1 < len(opens) || !looksLikeDispatchPayload(text[contentStart:]) {
-			continue
+		// Recover only a line-leading truncated payload; an inline mention such
+		// as "不要输出 <dispatch>{示例 而是直接回复" is prose and must keep its
+		// trailing text.
+		if i == len(opens)-1 && dispatchAtLineStart(text, open[0]) && looksLikeDispatchPayload(text[open[1]:]) {
+			blocks = append(blocks, spaceDispatchBlock{
+				start:        open[0],
+				contentStart: open[1],
+				contentEnd:   len(text),
+				end:          len(text),
+			})
+			consumed = len(text)
 		}
-		blocks = append(blocks, spaceDispatchBlock{
-			start:        open[0],
-			contentStart: contentStart,
-			contentEnd:   len(text),
-			end:          len(text),
-		})
 	}
 	return blocks
+}
+
+// dispatchPayloadSpan skips an optional ```json fence and returns the payload
+// start plus the end (exclusive) of the balanced JSON value at that position.
+// jsonEnd is 0 when no balanced JSON value starts there.
+func dispatchPayloadSpan(text string, from int) (contentStart, jsonEnd int) {
+	i := skipDispatchSpace(text, from)
+	if strings.HasPrefix(text[i:], "```") {
+		i = skipDispatchSpace(text, i+3)
+		if len(text)-i >= 4 && strings.EqualFold(text[i:i+4], "json") {
+			i = skipDispatchSpace(text, i+4)
+		}
+	}
+	if i >= len(text) || (text[i] != '[' && text[i] != '{') {
+		return i, 0
+	}
+	end := jsonValueEnd(text, i)
+	if end < 0 {
+		return i, 0
+	}
+	return i, end
+}
+
+// skipDispatchSuffix skips whitespace and an optional closing code fence after
+// a payload so the closing tag can be matched directly.
+func skipDispatchSuffix(text string, i int) int {
+	i = skipDispatchSpace(text, i)
+	if strings.HasPrefix(text[i:], "```") {
+		i = skipDispatchSpace(text, i+3)
+	}
+	return i
+}
+
+// dispatchAtLineStart reports whether only indentation precedes i on its line.
+func dispatchAtLineStart(text string, i int) bool {
+	for i > 0 {
+		switch text[i-1] {
+		case ' ', '\t':
+			i--
+		case '\n', '\r':
+			return true
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func skipDispatchSpace(text string, i int) int {
+	for i < len(text) {
+		switch text[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// jsonValueEnd returns the index just past the balanced JSON object/array that
+// starts at i, or -1 when the brackets never balance. Only string escapes and
+// bracket depth are tracked; json.Unmarshal still validates the payload.
+func jsonValueEnd(text string, i int) int {
+	depth := 0
+	inString := false
+	escaped := false
+	for ; i < len(text); i++ {
+		c := text[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+			if depth < 0 {
+				return -1
+			}
+		}
+	}
+	return -1
+}
+
+// nextDispatchOpen returns the first opening tag at or after at. When there is
+// none, limit is end and trailingOpen is false.
+func nextDispatchOpen(opens [][]int, from, at, end int) (limit int, trailingOpen bool) {
+	for _, open := range opens[from:] {
+		if open[0] >= at {
+			return open[0], true
+		}
+	}
+	return end, false
 }
 
 func normalizeDispatchBlock(raw string) string {
@@ -1881,7 +2037,7 @@ func looksLikeDispatchPayload(raw string) bool {
 // fewer) runnable tasks, so the host can surface failures instead of dropping
 // them silently.
 type spaceDispatchDiag struct {
-	blocks          int      // number of <dispatch> opening tags found in the output
+	blocks          int      // number of parsed <dispatch> blocks (prose mentions excluded)
 	unclosedBlocks  int      // blocks missing </dispatch>
 	malformedBlocks int      // blocks whose payload is not valid JSON
 	invalidTargets  []string // targets that did not resolve to a space member
