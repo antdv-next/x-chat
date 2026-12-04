@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -1729,9 +1730,30 @@ type spaceMention struct {
 }
 
 type spaceMentionHit struct {
+	// pos and end are byte offsets into the original text, not the lower-cased copy.
 	pos     int
 	end     int
 	mention spaceMention
+}
+
+// lowerSpaceText lower-cases text rune by rune and returns, for every byte
+// offset in the lower-cased string, the byte offset of its source rune in text.
+// strings.ToLower can change byte lengths ("Ⱥ" → "ⱥ"), so hits matched in the
+// lower-cased string must be mapped back before they slice the original text.
+func lowerSpaceText(text string) (string, []int) {
+	var b strings.Builder
+	b.Grow(len(text))
+	offsets := make([]int, 0, len(text)+1)
+	for i := 0; i < len(text); {
+		r, w := utf8.DecodeRuneInString(text[i:])
+		from := b.Len()
+		b.WriteRune(unicode.ToLower(r))
+		for at := from; at < b.Len(); at++ {
+			offsets = append(offsets, i)
+		}
+		i += w
+	}
+	return b.String(), append(offsets, len(text))
 }
 
 func findSpaceMentions(text string, members []Bot) []spaceMentionHit {
@@ -1744,7 +1766,7 @@ func findSpaceMentions(text string, members []Bot) []spaceMentionHit {
 		return len([]rune(sorted[i].Name)) > len([]rune(sorted[j].Name))
 	})
 
-	lowerText := strings.ToLower(text)
+	lowerText, offsets := lowerSpaceText(text)
 	consumed := make([]bool, len(lowerText))
 	seen := map[string]bool{}
 	var hits []spaceMentionHit
@@ -1806,6 +1828,10 @@ func findSpaceMentions(text string, members []Bot) []spaceMentionHit {
 				break
 			}
 		}
+	}
+	for i := range hits {
+		hits[i].pos = offsets[hits[i].pos]
+		hits[i].end = offsets[hits[i].end]
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
 	return hits
@@ -1870,10 +1896,6 @@ func maskSpaceMentionNoise(text string) string {
 		out.WriteString(newline)
 	}
 	return out.String()
-}
-
-func stripSpaceMentionNoise(text string) string {
-	return maskSpaceMentionNoise(text)
 }
 
 func (h *Host) spaceMentionables(sp Space) []Bot {

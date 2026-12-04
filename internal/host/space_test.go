@@ -213,6 +213,27 @@ func TestParseSpaceMentions(t *testing.T) {
 	}
 }
 
+func TestLowerSpaceTextOffsets(t *testing.T) {
+	for _, text := range []string{
+		"@超管 请看",
+		"Ⱥİ mixed CASE @超管",
+		"坏字节 \xff @超管",
+	} {
+		lower, offsets := lowerSpaceText(text)
+		if want := strings.ToLower(text); lower != want {
+			t.Fatalf("lowerSpaceText(%q) = %q, want %q", text, lower, want)
+		}
+		if len(offsets) != len(lower)+1 {
+			t.Fatalf("lowerSpaceText(%q) returned %d offsets for %d lower bytes", text, len(offsets), len(lower))
+		}
+		for i, off := range offsets {
+			if off < 0 || off > len(text) || (off < len(text) && !utf8.RuneStart(text[off])) {
+				t.Fatalf("lowerSpaceText(%q) offset %d = %d is not a rune start in the original text", text, i, off)
+			}
+		}
+	}
+}
+
 func TestSpaceMentionsLeader(t *testing.T) {
 	h, _ := newTestSpaceHost(t)
 
@@ -282,11 +303,22 @@ func TestTruncateSpaceMentionReportUnicode(t *testing.T) {
 			name: "mention before long tail",
 			text: strings.Repeat("前🙂", 1200) + "@超管 请处理" + strings.Repeat("后🙂", 1600),
 		},
+		{
+			name: "runes that grow when lower-cased",
+			text: strings.Repeat("Ⱥ", 2100) + " @超管 请看",
+		},
+		{
+			name: "runes that shrink when lower-cased",
+			text: strings.Repeat("İ", 2100) + " @超管 请看",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			start, end, ok := h.spaceLeaderMentionRange(sp, tc.text)
 			if !ok {
 				t.Fatal("expected a real Leader mention outside noise")
+			}
+			if got := tc.text[start:end]; got != "@超管" {
+				t.Fatalf("mention range [%d:%d] points at %q, want %q", start, end, got, "@超管")
 			}
 			got := truncateSpaceMentionReport(tc.text, start, end, 2000)
 			if !utf8.ValidString(got) {
