@@ -486,10 +486,160 @@ function applySpaceOne(tr: SpaceTranscript, e: SpaceEvent): void {
   }
 }
 
-const DISPATCH_TAG_RE = /<dispatch>\s*(?:```(?:json)?\s*)?[\s\S]*?(?:\s*```)?\s*<\/dispatch>/gi;
+const DISPATCH_OPEN_TAG = "<dispatch>";
+const DISPATCH_CLOSE_TAG = "</dispatch>";
+const DISPATCH_OPEN_TAG_RE = /<dispatch>/gi;
+const DISPATCH_CLOSE_TAG_RE = /<\/dispatch>/i;
+const DISPATCH_FENCE = "```";
+
+// Explicit set to mirror Go's isDispatchSpace: full-width and no-break spaces
+// are common in Chinese agent output.
+const DISPATCH_SPACE_RE = /[ \t\r\n\u00a0\u3000]/;
+
+function dispatchAtLineStart(text: string, i: number): boolean {
+  for (; i > 0; i--) {
+    const c = text[i - 1];
+    if (c === "\n" || c === "\r") return true;
+    if (!DISPATCH_SPACE_RE.test(c)) return false;
+  }
+  return true;
+}
+
+function skipDispatchSpace(text: string, i: number): number {
+  while (i < text.length && DISPATCH_SPACE_RE.test(text[i])) i++;
+  return i;
+}
+
+// Mirrors internal/host/space.go: locate a leading JSON object/array (optionally
+// inside a ```json fence) and return the end of the JSON value, or 0.
+function dispatchPayloadEnd(text: string, from: number): number {
+  let i = skipDispatchSpace(text, from);
+  if (text.startsWith(DISPATCH_FENCE, i)) {
+    i = skipDispatchSpace(text, i + DISPATCH_FENCE.length);
+    if (text.slice(i, i + 4).toLowerCase() === "json") i = skipDispatchSpace(text, i + 4);
+  }
+  if (i >= text.length || (text[i] !== "[" && text[i] !== "{")) return 0;
+  const end = jsonValueEnd(text, i);
+  return end < 0 ? 0 : end;
+}
+
+function jsonValueEnd(text: string, from: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === "\\") escaped = true;
+      else if (c === '"') inString = false;
+      continue;
+    }
+    if (c === '"') inString = true;
+    else if (c === "{" || c === "[") depth++;
+    else if (c === "}" || c === "]") {
+      depth--;
+      if (depth === 0) return i + 1;
+      if (depth < 0) return -1;
+    }
+  }
+  return -1;
+}
+
+function skipDispatchSuffix(text: string, i: number): number {
+  i = skipDispatchSpace(text, i);
+  if (text.startsWith(DISPATCH_FENCE, i)) i = skipDispatchSpace(text, i + DISPATCH_FENCE.length);
+  return i;
+}
+
+function nextDispatchOpen(
+  opens: number[],
+  from: number,
+  at: number,
+  end: number,
+): { limit: number; trailingOpen: boolean } {
+  for (let i = from; i < opens.length; i++) {
+    if (opens[i] >= at) return { limit: opens[i], trailingOpen: true };
+  }
+  return { limit: end, trailingOpen: false };
+}
+
+interface SpaceDispatchBlock {
+  start: number;
+  end: number;
+}
+
+// Mirrors internal/host/space.go spaceDispatchBlocks. A block needs a leading
+// JSON payload; literal "<dispatch>" text inside that payload cannot split it.
+function spaceDispatchBlocks(text: string): SpaceDispatchBlock[] {
+  const opens = Array.from(text.matchAll(DISPATCH_OPEN_TAG_RE), (m) => m.index ?? 0);
+  const blocks: SpaceDispatchBlock[] = [];
+  let consumed = 0;
+  for (let i = 0; i < opens.length; i++) {
+    const start = opens[i];
+    if (start < consumed) continue;
+    const tagEnd = start + DISPATCH_OPEN_TAG.length;
+    const payloadEnd = dispatchPayloadEnd(text, tagEnd);
+    if (payloadEnd > 0) {
+      const after = skipDispatchSuffix(text, payloadEnd);
+      const { limit, trailingOpen } = nextDispatchOpen(opens, i + 1, after, text.length);
+      const close = text.slice(after, limit).search(DISPATCH_CLOSE_TAG_RE);
+      if (close !== -1) {
+        const end = after + close + DISPATCH_CLOSE_TAG.length;
+        blocks.push({ start, end });
+        consumed = end;
+        continue;
+      }
+      const rest = skipDispatchSpace(text, after);
+      if (trailingOpen) {
+        if (rest !== limit) continue;
+      } else if (rest !== text.length && !dispatchAtLineStart(text, start)) {
+        continue;
+      }
+      blocks.push({ start, end: after });
+      consumed = after;
+      continue;
+    }
+    // Not balanced JSON: legacy closed-block detection, plus a malformed
+    // trailing block so the UI strips it and the host can warn.
+    const { limit } = nextDispatchOpen(opens, i + 1, tagEnd, text.length);
+    const close = text.slice(tagEnd, limit).search(DISPATCH_CLOSE_TAG_RE);
+    if (close !== -1) {
+      const end = tagEnd + close + DISPATCH_CLOSE_TAG.length;
+      blocks.push({ start, end });
+      consumed = end;
+      continue;
+    }
+    if (i === opens.length - 1 && dispatchAtLineStart(text, start) && looksLikeDispatchPayload(text.slice(tagEnd))) {
+      blocks.push({ start, end: text.length });
+      consumed = text.length;
+    }
+  }
+  return blocks;
+}
+
+function looksLikeDispatchPayload(raw: string): boolean {
+  let s = raw.trim();
+  if (s.startsWith(DISPATCH_FENCE)) {
+    s = s.slice(DISPATCH_FENCE.length).trim();
+    if (s.slice(0, 4).toLowerCase() === "json") s = s.slice(4).trim();
+  }
+  if (s.endsWith(DISPATCH_FENCE)) s = s.slice(0, -DISPATCH_FENCE.length).trim();
+  return s.startsWith("[") || s.startsWith("{");
+}
 
 export function stripSpaceDispatchBlocks(text: string): string {
-  return text.replace(DISPATCH_TAG_RE, "").trim();
+  const blocks = spaceDispatchBlocks(text);
+  if (blocks.length === 0) return text.trim();
+
+  let out = "";
+  let last = 0;
+  for (const block of blocks) {
+    if (block.start < last) continue;
+    out += text.slice(last, block.start);
+    last = block.end;
+  }
+  return (out + text.slice(last)).trim();
 }
 
 export function spaceBotAnswerText(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
