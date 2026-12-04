@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -1941,11 +1942,12 @@ func skipDispatchSuffix(text string, i int) int {
 // dispatchAtLineStart reports whether only indentation precedes i on its line.
 func dispatchAtLineStart(text string, i int) bool {
 	for i > 0 {
-		switch text[i-1] {
-		case ' ', '\t':
-			i--
-		case '\n', '\r':
+		r, size := utf8.DecodeLastRuneInString(text[:i])
+		switch {
+		case r == '\n' || r == '\r':
 			return true
+		case isDispatchSpace(r):
+			i -= size
 		default:
 			return false
 		}
@@ -1953,14 +1955,23 @@ func dispatchAtLineStart(text string, i int) bool {
 	return true
 }
 
+// isDispatchSpace is kept explicit so the Go and TypeScript scanners agree.
+// Full-width and no-break spaces are common in Chinese agent output.
+func isDispatchSpace(r rune) bool {
+	switch r {
+	case ' ', '\t', '\r', '\n', '\u00a0', '\u3000':
+		return true
+	}
+	return false
+}
+
 func skipDispatchSpace(text string, i int) int {
 	for i < len(text) {
-		switch text[i] {
-		case ' ', '\t', '\r', '\n':
-			i++
-		default:
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !isDispatchSpace(r) {
 			return i
 		}
+		i += size
 	}
 	return i
 }

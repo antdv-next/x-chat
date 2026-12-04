@@ -492,20 +492,21 @@ const DISPATCH_OPEN_TAG_RE = /<dispatch>/gi;
 const DISPATCH_CLOSE_TAG_RE = /<\/dispatch>/i;
 const DISPATCH_FENCE = "```";
 
+// Explicit set to mirror Go's isDispatchSpace: full-width and no-break spaces
+// are common in Chinese agent output.
+const DISPATCH_SPACE_RE = /[ \t\r\n\u00a0\u3000]/;
+
 function dispatchAtLineStart(text: string, i: number): boolean {
   for (; i > 0; i--) {
     const c = text[i - 1];
-    if (c === " " || c === "\t") continue;
-    return c === "\n" || c === "\r";
+    if (c === "\n" || c === "\r") return true;
+    if (!DISPATCH_SPACE_RE.test(c)) return false;
   }
   return true;
 }
 
 function skipDispatchSpace(text: string, i: number): number {
-  for (; i < text.length; i++) {
-    const c = text[i];
-    if (c !== " " && c !== "\t" && c !== "\r" && c !== "\n") return i;
-  }
+  while (i < text.length && DISPATCH_SPACE_RE.test(text[i])) i++;
   return i;
 }
 
