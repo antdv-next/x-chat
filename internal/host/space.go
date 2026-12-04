@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -1806,20 +1807,257 @@ type spaceDispatchItem struct {
 	Task string `json:"task"`
 }
 
-var dispatchBlockRe = regexp.MustCompile(`(?is)<dispatch>\s*(?:` + "```" + `(?:json)?\s*)?([\s\S]*?)(?:\s*` + "```" + `)?\s*</dispatch>`)
+var (
+	dispatchOpenRe  = regexp.MustCompile(`(?i)<dispatch>`)
+	dispatchCloseRe = regexp.MustCompile(`(?i)</dispatch>`)
+)
+
+type spaceDispatchBlock struct {
+	start        int
+	contentStart int
+	contentEnd   int
+	end          int
+	closed       bool
+}
+
+// spaceDispatchBlocks finds complete blocks plus recoverable ones whose closing
+// tag is missing. A block is recognized by a leading JSON object/array payload
+// (optionally inside a ```json fence); prose such as "先不输出 `<dispatch>`"
+// stays untouched. Scanning is positional, so a literal "<dispatch>" inside a
+// JSON task string cannot split the surrounding block.
+func spaceDispatchBlocks(text string) []spaceDispatchBlock {
+	opens := dispatchOpenRe.FindAllStringIndex(text, -1)
+	blocks := make([]spaceDispatchBlock, 0, len(opens))
+	consumed := 0
+	for i, open := range opens {
+		if open[0] < consumed {
+			continue
+		}
+		contentStart, jsonEnd := dispatchPayloadSpan(text, open[1])
+		if jsonEnd > 0 {
+			after := skipDispatchSuffix(text, jsonEnd)
+			limit, trailingOpen := nextDispatchOpen(opens, i+1, after, len(text))
+			if closeMatch := dispatchCloseRe.FindStringIndex(text[after:limit]); closeMatch != nil {
+				contentEnd := jsonEnd
+				if closeMatch[0] != 0 {
+					// Extra content between the payload and the closing tag would
+					// be silently dropped; keep it in the payload so it reports
+					// as malformed instead.
+					contentEnd = after + closeMatch[0]
+				}
+				blocks = append(blocks, spaceDispatchBlock{
+					start:        open[0],
+					contentStart: contentStart,
+					contentEnd:   contentEnd,
+					end:          after + closeMatch[1],
+					closed:       true,
+				})
+				consumed = after + closeMatch[1]
+				continue
+			}
+			// No closing tag. Back-to-back blocks are recovered when only
+			// whitespace separates them from the next opening tag. A trailing
+			// block is always recovered, except that prose after it only counts
+			// when the tag starts its line; an inline JSON example such as
+			// "不要输出 <dispatch>{"to":...} 而是直接回复" stays prose.
+			rest := skipDispatchSpace(text, after)
+			if trailingOpen {
+				if rest != limit {
+					continue
+				}
+			} else if rest != len(text) && !dispatchAtLineStart(text, open[0]) {
+				continue
+			}
+			blocks = append(blocks, spaceDispatchBlock{
+				start:        open[0],
+				contentStart: contentStart,
+				contentEnd:   jsonEnd,
+				end:          after,
+			})
+			consumed = after
+			continue
+		}
+		// Payload is not a balanced JSON value: keep closed-block detection for
+		// malformed payloads, and recover a trailing JSON-looking block so the
+		// host can warn instead of silently dropping it.
+		limit, _ := nextDispatchOpen(opens, i+1, open[1], len(text))
+		if closeMatch := dispatchCloseRe.FindStringIndex(text[open[1]:limit]); closeMatch != nil {
+			blocks = append(blocks, spaceDispatchBlock{
+				start:        open[0],
+				contentStart: open[1],
+				contentEnd:   open[1] + closeMatch[0],
+				end:          open[1] + closeMatch[1],
+				closed:       true,
+			})
+			consumed = open[1] + closeMatch[1]
+			continue
+		}
+		// Recover only a line-leading truncated payload; an inline mention such
+		// as "不要输出 <dispatch>{示例 而是直接回复" is prose and must keep its
+		// trailing text.
+		if i == len(opens)-1 && dispatchAtLineStart(text, open[0]) && looksLikeDispatchPayload(text[open[1]:]) {
+			blocks = append(blocks, spaceDispatchBlock{
+				start:        open[0],
+				contentStart: open[1],
+				contentEnd:   len(text),
+				end:          len(text),
+			})
+			consumed = len(text)
+		}
+	}
+	return blocks
+}
+
+// dispatchPayloadSpan skips an optional ```json fence and returns the payload
+// start plus the end (exclusive) of the balanced JSON value at that position.
+// jsonEnd is 0 when no balanced JSON value starts there.
+func dispatchPayloadSpan(text string, from int) (contentStart, jsonEnd int) {
+	i := skipDispatchSpace(text, from)
+	if strings.HasPrefix(text[i:], "```") {
+		i = skipDispatchSpace(text, i+3)
+		if len(text)-i >= 4 && strings.EqualFold(text[i:i+4], "json") {
+			i = skipDispatchSpace(text, i+4)
+		}
+	}
+	if i >= len(text) || (text[i] != '[' && text[i] != '{') {
+		return i, 0
+	}
+	end := jsonValueEnd(text, i)
+	if end < 0 {
+		return i, 0
+	}
+	return i, end
+}
+
+// skipDispatchSuffix skips whitespace and an optional closing code fence after
+// a payload so the closing tag can be matched directly.
+func skipDispatchSuffix(text string, i int) int {
+	i = skipDispatchSpace(text, i)
+	if strings.HasPrefix(text[i:], "```") {
+		i = skipDispatchSpace(text, i+3)
+	}
+	return i
+}
+
+// dispatchAtLineStart reports whether only indentation precedes i on its line.
+func dispatchAtLineStart(text string, i int) bool {
+	for i > 0 {
+		r, size := utf8.DecodeLastRuneInString(text[:i])
+		switch {
+		case r == '\n' || r == '\r':
+			return true
+		case isDispatchSpace(r):
+			i -= size
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isDispatchSpace is kept explicit so the Go and TypeScript scanners agree.
+// Full-width and no-break spaces are common in Chinese agent output.
+func isDispatchSpace(r rune) bool {
+	switch r {
+	case ' ', '\t', '\r', '\n', '\u00a0', '\u3000':
+		return true
+	}
+	return false
+}
+
+func skipDispatchSpace(text string, i int) int {
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !isDispatchSpace(r) {
+			return i
+		}
+		i += size
+	}
+	return i
+}
+
+// jsonValueEnd returns the index just past the balanced JSON object/array that
+// starts at i, or -1 when the brackets never balance. Only string escapes and
+// bracket depth are tracked; json.Unmarshal still validates the payload.
+func jsonValueEnd(text string, i int) int {
+	depth := 0
+	inString := false
+	escaped := false
+	for ; i < len(text); i++ {
+		c := text[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1
+			}
+			if depth < 0 {
+				return -1
+			}
+		}
+	}
+	return -1
+}
+
+// nextDispatchOpen returns the first opening tag at or after at. When there is
+// none, limit is end and trailingOpen is false.
+func nextDispatchOpen(opens [][]int, from, at, end int) (limit int, trailingOpen bool) {
+	for _, open := range opens[from:] {
+		if open[0] >= at {
+			return open[0], true
+		}
+	}
+	return end, false
+}
+
+func normalizeDispatchBlock(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "```") {
+		raw = strings.TrimSpace(raw[3:])
+		if len(raw) >= 4 && strings.EqualFold(raw[:4], "json") {
+			raw = strings.TrimSpace(raw[4:])
+		}
+	}
+	if strings.HasSuffix(raw, "```") {
+		raw = strings.TrimSpace(raw[:len(raw)-3])
+	}
+	return raw
+}
+
+func looksLikeDispatchPayload(raw string) bool {
+	raw = normalizeDispatchBlock(raw)
+	return strings.HasPrefix(raw, "[") || strings.HasPrefix(raw, "{")
+}
 
 // spaceDispatchDiag explains why a Lead's dispatch blocks produced no (or
 // fewer) runnable tasks, so the host can surface failures instead of dropping
 // them silently.
 type spaceDispatchDiag struct {
-	blocks         int      // number of <dispatch> blocks found in the output
-	invalidTargets []string // targets that did not resolve to a space member
+	blocks          int      // number of parsed <dispatch> blocks (prose mentions excluded)
+	unclosedBlocks  int      // blocks missing </dispatch>
+	malformedBlocks int      // blocks whose payload is not valid JSON
+	invalidTargets  []string // targets that did not resolve to a space member
 }
 
 func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchItem, spaceDispatchDiag) {
-	matches := dispatchBlockRe.FindAllStringSubmatch(text, -1)
-	diag := spaceDispatchDiag{blocks: len(matches)}
-	if len(matches) == 0 {
+	blocks := spaceDispatchBlocks(text)
+	diag := spaceDispatchDiag{blocks: len(blocks)}
+	if len(blocks) == 0 {
 		return nil, diag
 	}
 	memberSet := map[string]bool{}
@@ -1834,12 +2072,13 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 	}
 
 	var out []spaceDispatchItem
-	for _, m := range matches {
-		if len(m) < 2 {
-			continue
+	for _, block := range blocks {
+		if !block.closed {
+			diag.unclosedBlocks++
 		}
-		raw := strings.TrimSpace(m[1])
+		raw := normalizeDispatchBlock(text[block.contentStart:block.contentEnd])
 		if raw == "" {
+			diag.malformedBlocks++
 			continue
 		}
 		var items []spaceDispatchItem
@@ -1848,6 +2087,7 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 			if err2 := json.Unmarshal([]byte(raw), &single); err2 == nil && single.To != "" {
 				items = []spaceDispatchItem{single}
 			} else {
+				diag.malformedBlocks++
 				continue
 			}
 		}
@@ -1877,7 +2117,21 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 }
 
 func stripSpaceDispatchBlocks(text string) string {
-	return strings.TrimSpace(dispatchBlockRe.ReplaceAllString(text, ""))
+	blocks := spaceDispatchBlocks(text)
+	if len(blocks) == 0 {
+		return strings.TrimSpace(text)
+	}
+	var cleaned strings.Builder
+	last := 0
+	for _, block := range blocks {
+		if block.start < last {
+			continue
+		}
+		cleaned.WriteString(text[last:block.start])
+		last = block.end
+	}
+	cleaned.WriteString(text[last:])
+	return strings.TrimSpace(cleaned.String())
 }
 
 // ------------------------------------------------------------ prompt & lazy hash sync
@@ -2956,12 +3210,28 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 				"t":     now(),
 			})
 		}
+		if diag.unclosedBlocks > 0 {
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("检测到 %d 个未闭合的 <dispatch> 派发块，已尝试容错解析；请 Leader 后续补全 </dispatch>", diag.unclosedBlocks),
+				"t":     now(),
+			})
+		}
+		if diag.malformedBlocks > 0 {
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("检测到 %d 个无法解析的 <dispatch> 派发块（JSON 不完整或格式错误），已忽略", diag.malformedBlocks),
+				"t":     now(),
+			})
+		}
 		if len(dispatches) == 0 {
-			if diag.blocks > 0 {
+			if diag.blocks > 0 && diag.unclosedBlocks == 0 && diag.malformedBlocks == 0 {
 				h.emitSpace(runKey, Event{
 					"type":  "notice",
 					"level": "warn",
-					"text":  fmt.Sprintf("检测到 %d 个 <dispatch> 派发块，但未解析出有效任务：to 必须是成员名称或 botId、task 不能为空、JSON 需合法", diag.blocks),
+					"text":  fmt.Sprintf("检测到 %d 个 <dispatch> 派发块，但未解析出有效任务：to 必须是成员名称或 botId、task 不能为空", diag.blocks),
 					"t":     now(),
 				})
 			}
