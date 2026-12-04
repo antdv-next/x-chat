@@ -129,20 +129,34 @@ function rejectHostCalls(reason: string): void {
 
 interface SpaceMcpBridge {
   url: string;
-  token: string;
 }
 
 let spaceMcpBridge: SpaceMcpBridge | null = null;
+
+// Each space session gets its own bearer token bound to its session key, so a
+// compromised agent cannot post another member's key and spoof a handoff.
+const spaceBridgeTokens = new Map<string, string>(); // token -> key
+const spaceBridgeKeyTokens = new Map<string, string>(); // key -> token
+
+function spaceBridgeToken(key: string): string {
+  let token = spaceBridgeKeyTokens.get(key);
+  if (!token) {
+    token = randomBytes(24).toString("hex");
+    spaceBridgeKeyTokens.set(key, token);
+    spaceBridgeTokens.set(token, key);
+  }
+  return token;
+}
 
 /**
  * Loopback endpoint the `--space-mcp` child posts tool calls to. It forwards
  * them to the host, which owns membership, chain budgets and queueing.
  */
 function startSpaceMcpBridge(): Promise<void> {
-  const token = randomBytes(24).toString("hex");
-  const { promise, resolve: resolvePromise } = Promise.withResolvers<void>();
+  const { promise, resolve: resolvePromise, reject } = Promise.withResolvers<void>();
   const server = createServer((req, res) => {
     const reply = (status: number, body: unknown) => {
+      if (res.writableEnded) return;
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
     };
@@ -150,20 +164,27 @@ function startSpaceMcpBridge(): Promise<void> {
       reply(404, { ok: false, error: "not found" });
       return;
     }
-    if (req.headers.authorization !== `Bearer ${token}`) {
+    const authorization = req.headers.authorization;
+    const token = authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : "";
+    const boundKey = spaceBridgeTokens.get(token);
+    if (!boundKey) {
       reply(401, { ok: false, error: "unauthorized" });
       return;
     }
     let body = "";
+    let tooLarge = false;
     req.setEncoding("utf8");
     req.on("data", (chunk: string) => {
+      if (tooLarge) return;
       body += chunk;
       if (body.length > 64 * 1024) {
-        req.destroy();
+        tooLarge = true;
+        body = "";
         reply(413, { ok: false, error: "payload too large" });
       }
     });
     req.on("end", () => {
+      if (tooLarge) return;
       let raw: unknown;
       try {
         raw = JSON.parse(body);
@@ -178,21 +199,22 @@ function startSpaceMcpBridge(): Promise<void> {
       const key = "key" in raw && typeof raw.key === "string" ? raw.key : "";
       const to = "to" in raw && typeof raw.to === "string" ? raw.to : "";
       const reason = "reason" in raw && typeof raw.reason === "string" ? raw.reason : "";
-      if (!key.startsWith("space:")) {
-        reply(200, { ok: false, error: "space_wake 只能在协作空间会话内调用" });
+      if (key && key !== boundKey) {
+        reply(403, { ok: false, error: "token 与空间会话不匹配" });
         return;
       }
-      callHost(spaceWakeTool, { key, to, reason }).then(
+      callHost(spaceWakeTool, { key: boundKey, to, reason }).then(
         (result) => reply(200, result ?? { ok: false, error: "empty host result" }),
         (error: unknown) =>
           reply(200, { ok: false, error: error instanceof Error ? error.message : String(error) }),
       );
     });
   });
+  server.on("error", reject);
   server.listen(0, "127.0.0.1", () => {
     const address = server.address();
     if (address && typeof address === "object") {
-      spaceMcpBridge = { url: `http://127.0.0.1:${address.port}/space-wake`, token };
+      spaceMcpBridge = { url: `http://127.0.0.1:${address.port}/space-wake` };
     }
     resolvePromise();
   });
@@ -211,7 +233,7 @@ function spaceMcpServers(key: string): McpServer[] {
       args: [script, "--space-mcp"],
       env: [
         { name: "XCHAT_MCP_URL", value: spaceMcpBridge.url },
-        { name: "XCHAT_MCP_TOKEN", value: spaceMcpBridge.token },
+        { name: "XCHAT_MCP_TOKEN", value: spaceBridgeToken(key) },
         { name: "XCHAT_SPACE_KEY", value: key },
       ],
     },

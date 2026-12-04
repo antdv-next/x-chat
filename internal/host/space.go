@@ -840,6 +840,7 @@ type spaceRun struct {
 	dispatchedBy string
 	startedAt    int64
 	endedAt      int64
+	endErr       string // turn_end error, replayed for late space_wake calls
 	textBuf      strings.Builder
 	toolCalls    int
 	// handoffs are space_wake requests made while this run was active.
@@ -876,8 +877,9 @@ type spaceRuntime struct {
 	sessions  map[string]*spaceMemberSession // botID -> session (within one space session)
 	batches   map[string]*spaceDispatchBatch // batchID -> batch
 	cancelGen int
-	// chainWakes counts space_wake handoffs per user turn so a ping-pong
-	// between agents cannot run forever.
+	// chainWakes counts space_wake handoffs per user turn so one turn cannot
+	// fan out into an unbounded number of handoffs (linear chains are already
+	// capped by maxSpaceHops).
 	chainWakes map[string]int
 }
 
@@ -1751,9 +1753,8 @@ type spaceMention struct {
 }
 
 type spaceMentionHit struct {
-	// pos and end are byte offsets into the original text, not the lower-cased copy.
+	// pos is a byte offset into the original text, not the lower-cased copy.
 	pos     int
-	end     int
 	mention spaceMention
 }
 
@@ -1835,7 +1836,6 @@ func findSpaceMentions(text string, members []Bot) []spaceMentionHit {
 					seen[b.ID] = true
 					hits = append(hits, spaceMentionHit{
 						pos: abs,
-						end: end,
 						mention: spaceMention{
 							BotID:   b.ID,
 							BotName: b.Name,
@@ -1852,7 +1852,6 @@ func findSpaceMentions(text string, members []Bot) []spaceMentionHit {
 	}
 	for i := range hits {
 		hits[i].pos = offsets[hits[i].pos]
-		hits[i].end = offsets[hits[i].end]
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
 	return hits
@@ -2488,7 +2487,7 @@ func buildSpaceMemberPrompt(
 		if isLead {
 			b.WriteString("【成员通过 space_wake 把任务移交给你；请处理它的汇报并决定下一步，需要用户拍板时 @你，非必要不要重新派发】\n")
 		} else {
-			b.WriteString("【另一位成员通过 space_wake 把任务移交给你；请按它的说明接手，完成后视需要继续移交或汇报给超管】\n")
+			b.WriteString("【有人（超管或其他成员）通过 space_wake 把任务移交给你；请按它的说明接手，完成后视需要继续移交或汇报给超管】\n")
 		}
 	case "callback":
 		b.WriteString("【成员协作结果已回报，请你汇总并决定直接回复用户或继续下一步】\n")
@@ -3178,6 +3177,7 @@ func (h *Host) spaceAgentEvents(spaceID, sessionID, botID string, events []Event
 func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	runKey := spaceRunKey(spaceID, sessionID)
 	stopReason, _ := turnEnd["stopReason"].(string)
+	errMsg, _ := turnEnd["error"].(string)
 	h.spaceMu.Lock()
 	rt := h.spaceRuntimes[runKey]
 	var run *spaceRun
@@ -3190,6 +3190,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 			sess.activeRun = nil
 			if run != nil {
 				run.endedAt = now()
+				run.endErr = errMsg
 				if stopReason == "cancelled" || run.cancelGen != curCancelGen {
 					run.cancelled = true
 				}
@@ -3221,7 +3222,6 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 		return
 	}
 
-	errMsg, _ := turnEnd["error"].(string)
 	durationMs := int64(0)
 	if run.startedAt > 0 {
 		durationMs = now() - run.startedAt
@@ -3289,7 +3289,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	// reply never shows up.
 	if stopReason == "end_turn" && errMsg == "" && run.textBuf.Len() == 0 && run.toolCalls == 0 &&
 		durationMs > 0 && durationMs < 5_000 && run.batchID == "" &&
-		(run.source == "mention" || run.source == "lead") {
+		(run.source == "mention" || run.source == "lead" || run.source == "handoff") {
 		endAt := now()
 		h.emitSpace(runKey, Event{
 			"type":  "notice",
@@ -3308,36 +3308,54 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 		return
 	}
 
+	// Parse Lead dispatches before launching handoffs: a target that is woken
+	// through space_wake may also appear in <dispatch>, and its structured task
+	// must be merged into the handoff instead of being silently dropped.
+	sp, spOK := h.spaces.get(spaceID)
+	var dispatches []spaceDispatchItem
+	var diag spaceDispatchDiag
+	wantDispatch := run.isLead && stopReason == "end_turn"
+	if wantDispatch && spOK {
+		dispatches, diag = parseSpaceDispatches(rawOutput, sp, h.getSettings().Bots)
+	}
+
 	// space_wake is an explicit tool call, so hand off regardless of how the
 	// turn ended (max_tokens included). Cancelled/stale runs returned above and
 	// never reach this point. Batch workers report through completeBatchWorker.
 	wokenTargets := map[string]bool{}
-	if len(handoffs) > 0 {
-		if sp, ok := h.spaces.get(spaceID); ok {
-			for _, ho := range handoffs {
-				target, ok := h.resolveSpaceWakeTarget(sp, ho.targetID)
-				if !ok {
-					h.emitSpace(runKey, Event{
-						"type":  "notice",
-						"level": "warn",
-						"text":  fmt.Sprintf("space_wake 目标「%s」已不是本空间成员，移交已忽略", ho.targetName),
-						"t":     now(),
-					})
-					continue
-				}
-				wokenTargets[target.ID] = true
-				h.launchSpaceHandoff(run, ho, target, cleanOutput, errMsg)
+	if len(handoffs) > 0 && spOK {
+		mergedTasks := map[string][]string{}
+		for _, d := range dispatches {
+			mergedTasks[d.To] = append(mergedTasks[d.To], d.Task)
+		}
+		for _, ho := range handoffs {
+			target, ok := h.resolveSpaceWakeTarget(sp, ho.targetID)
+			if !ok {
+				h.emitSpace(runKey, Event{
+					"type":  "notice",
+					"level": "warn",
+					"text":  fmt.Sprintf("space_wake 目标「%s」已不是本空间成员，移交已忽略", ho.targetName),
+					"t":     now(),
+				})
+				continue
 			}
+			wokenTargets[target.ID] = true
+			var extra strings.Builder
+			if tasks := mergedTasks[target.ID]; len(tasks) > 0 {
+				extra.WriteString("\n\n[同时派发的任务]\n")
+				for _, task := range tasks {
+					extra.WriteString("- " + task + "\n")
+				}
+			}
+			h.launchSpaceHandoff(run, ho, target, cleanOutput, errMsg, extra.String())
 		}
 	}
 
 	// 2) If this was Lead finishing cleanly, inspect for structured <dispatch> directives.
-	if run.isLead && stopReason == "end_turn" {
-		sp, ok := h.spaces.get(spaceID)
-		if !ok {
+	if wantDispatch {
+		if !spOK {
 			return
 		}
-		dispatches, diag := parseSpaceDispatches(rawOutput, sp, h.getSettings().Bots)
 		if len(wokenTargets) > 0 && len(dispatches) > 0 {
 			filtered := dispatches[:0]
 			for _, d := range dispatches {
@@ -3662,9 +3680,21 @@ func (h *Host) spaceSessionClosed(spaceID, sessionID, botID, reason string) {
 	h.spaceMu.Lock()
 	rt := h.spaceRuntimes[runKey]
 	var run *spaceRun
+	var dropped []*spaceHandoff
 	if rt != nil {
 		if sess, ok := rt.sessions[botID]; ok {
 			run = sess.activeRun
+			if run != nil {
+				// The agent-side session is gone: accepted handoffs cannot run
+				// and late space_wake calls must not record new ones.
+				run.cancelled = true
+				for _, ho := range run.handoffs {
+					if !ho.sent {
+						ho.sent = true
+						dropped = append(dropped, ho)
+					}
+				}
+			}
 			if sess.connecting == nil {
 				delete(rt.sessions, botID)
 			}
@@ -3682,6 +3712,18 @@ func (h *Host) spaceSessionClosed(spaceID, sessionID, botID, reason string) {
 			"error":      msg,
 			"t":          now(),
 		})
+		if len(dropped) > 0 {
+			names := make([]string, 0, len(dropped))
+			for _, ho := range dropped {
+				names = append(names, "@"+ho.targetName)
+			}
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  "成员会话中断，已受理的 space_wake 移交未执行：" + strings.Join(names, "、"),
+				"t":     now(),
+			})
+		}
 		if run.batchID != "" {
 			h.recordBatchFailure(spaceID, sessionID, run.batchID, run.runID, msg)
 		}

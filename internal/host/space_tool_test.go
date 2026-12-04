@@ -144,7 +144,7 @@ func TestSpaceWakeGuidance(t *testing.T) {
 
 	hashes := computeSpacePromptHashes(sp, sf, bf, false, false)
 	prompt := buildSpaceMemberPrompt(sp, bot, sf, bf, SpaceMemberState{}, hashes, true, "", "handoff", "请处理汇报")
-	if !strings.Contains(prompt, "另一位成员通过 space_wake") {
+	if !strings.Contains(prompt, "有人（超管或其他成员）通过 space_wake") {
 		t.Fatalf("member handoff prompt missing peer guidance:\n%s", prompt)
 	}
 	leadPrompt := buildSpaceMemberPrompt(sp, Bot{ID: "bot-lead", Name: "架构师"}, sf, bf, SpaceMemberState{}, hashes, true, "", "handoff", "请处理汇报")
@@ -306,7 +306,7 @@ func TestSpaceWakeHandoffToPeerMember(t *testing.T) {
 	if got, _ := params["key"].(string); got != spaceSessionKey(sp.ID, sessionID, "bot-qa") {
 		t.Fatalf("prompt target = %q, want bot-qa", got)
 	}
-	if prompt := promptTextOf(t, params); !strings.Contains(prompt, "另一位成员通过 space_wake") {
+	if prompt := promptTextOf(t, params); !strings.Contains(prompt, "有人（超管或其他成员）通过 space_wake") {
 		t.Fatalf("peer prompt missing handoff guidance:\n%s", prompt)
 	}
 }
@@ -329,6 +329,7 @@ func TestSpaceWakeLateToolCall(t *testing.T) {
 		handoffs:  map[string]*spaceHandoff{},
 	}
 	run.textBuf.WriteString("工具调用迟到了")
+	run.endErr = "output limit"
 	h.spaceMu.Lock()
 	rt := h.spaceRuntimeLocked(runKey)
 	rt.sessions["bot-fe"] = &spaceMemberSession{
@@ -349,8 +350,9 @@ func TestSpaceWakeLateToolCall(t *testing.T) {
 		}
 	}
 	params := waitSpacePrompt(t, prompts)
-	if prompt := promptTextOf(t, params); !strings.Contains(prompt, "工具调用迟到了") {
-		t.Fatalf("late handoff prompt missing report:\n%s", prompt)
+	if prompt := promptTextOf(t, params); !strings.Contains(prompt, "工具调用迟到了") ||
+		!strings.Contains(prompt, "（本回合异常结束：output limit）") {
+		t.Fatalf("late handoff prompt missing report/error:\n%s", prompt)
 	}
 	select {
 	case extra := <-prompts:
@@ -788,8 +790,9 @@ func TestLeadSpaceWakeDeduplicatesSameTargetDispatch(t *testing.T) {
 	}
 	h.finishSpaceRun(sp.ID, sessionID, spaceLeaderBotID, Event{"type": "turn_end", "stopReason": "end_turn"})
 
+	var params map[string]any
 	select {
-	case params := <-prompts:
+	case params = <-prompts:
 		if params["key"] != spaceSessionKey(sp.ID, sessionID, "bot-fe") {
 			t.Fatalf("unexpected prompt key: %v", params["key"])
 		}
@@ -797,6 +800,11 @@ func TestLeadSpaceWakeDeduplicatesSameTargetDispatch(t *testing.T) {
 		t.Fatalf("bot-fe was not woken")
 	}
 	h.spaceRunWG.Wait()
+
+	// The dispatch was folded into the handoff, so its task text must survive.
+	if prompt := promptTextOf(t, params); !strings.Contains(prompt, "修按钮") {
+		t.Fatalf("handoff prompt dropped the dispatch task:\n%s", prompt)
+	}
 
 	h.spaceMu.Lock()
 	queued := len(rt.sessions["bot-fe"].queue)
@@ -807,9 +815,8 @@ func TestLeadSpaceWakeDeduplicatesSameTargetDispatch(t *testing.T) {
 	}
 }
 
-// TestSidecarPassesSpaceMcpServer checks the ACP wiring: a space session must
-// receive the x-chat-space MCP server (stdio shim + loopback bridge), while a
-// normal chat session must not.
+// TestSidecarPassesSpaceMcpServer checks the ACP wiring: a space session
+// receives the x-chat-space MCP server (stdio shim + loopback bridge).
 func TestSidecarPassesSpaceMcpServer(t *testing.T) {
 	script := sidecar.Script()
 	if len(script) == 0 {
@@ -954,5 +961,192 @@ lines.on("line", (line) => {
 	}
 	if env["XCHAT_SPACE_KEY"] != "space:sp-1:sess-1:bot-fe" || env["XCHAT_MCP_URL"] == "" || env["XCHAT_MCP_TOKEN"] == "" {
 		t.Fatalf("mcp env = %+v", srv.Env)
+	}
+
+	// The loopback bridge must bind its token to one session key: a valid
+	// token may post its own key, but not another member's.
+	post := func(token, key string) (int, map[string]any, error) {
+		body, _ := json.Marshal(map[string]any{"key": key, "to": "bot-qa", "reason": "验收"})
+		req, err := http.NewRequest("POST", env["XCHAT_MCP_URL"], strings.NewReader(string(body)))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("content-type", "application/json")
+		if token != "" {
+			req.Header.Set("authorization", "Bearer "+token)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer res.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(res.Body).Decode(&out)
+		return res.StatusCode, out, nil
+	}
+
+	type bridgeReply struct {
+		status int
+		body   map[string]any
+		err    error
+	}
+	valid := make(chan bridgeReply, 1)
+	go func() {
+		status, body, err := post(env["XCHAT_MCP_TOKEN"], env["XCHAT_SPACE_KEY"])
+		valid <- bridgeReply{status: status, body: body, err: err}
+	}()
+
+	// Take over stdout to answer the host call the bridge makes.
+	frames := make(chan map[string]any, 8)
+	go func() {
+		for scanner.Scan() {
+			var f map[string]any
+			if json.Unmarshal(scanner.Bytes(), &f) == nil {
+				frames <- f
+			}
+		}
+		close(frames)
+	}()
+	var hostCall map[string]any
+	timeout := time.After(2 * time.Second)
+	for hostCall == nil {
+		select {
+		case f, ok := <-frames:
+			if !ok {
+				t.Fatal("sidecar closed before calling the host")
+			}
+			if f["method"] == spaceWakeTool {
+				hostCall = f
+			}
+		case <-timeout:
+			t.Fatal("bridge did not forward its own session key to the host")
+		}
+	}
+	var called struct {
+		Key    string `json:"key"`
+		To     string `json:"to"`
+		Reason string `json:"reason"`
+	}
+	rawParams, _ := json.Marshal(hostCall["params"])
+	if err := json.Unmarshal(rawParams, &called); err != nil {
+		t.Fatalf("bad host call params: %v", err)
+	}
+	if called.Key != env["XCHAT_SPACE_KEY"] || called.To != "bot-qa" {
+		t.Fatalf("bridge forwarded %+v", called)
+	}
+	answer, _ := json.Marshal(map[string]any{
+		"id":     hostCall["id"],
+		"result": spaceWakeResult{OK: true, Message: "已移交"},
+	})
+	if _, err := stdin.Write(append(answer, '\n')); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case r := <-valid:
+		if r.err != nil || r.status != 200 || r.body["ok"] != true {
+			t.Fatalf("valid bridge call failed: status=%d body=%+v err=%v", r.status, r.body, r.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bridge call did not return")
+	}
+
+	if status, body, err := post(env["XCHAT_MCP_TOKEN"], "space:sp-1:sess-1:bot-qa"); err != nil || status != 403 || body["ok"] != false {
+		t.Fatalf("cross-key bridge call not rejected: status=%d body=%+v err=%v", status, body, err)
+	}
+	if status, _, err := post("bad-token", env["XCHAT_SPACE_KEY"]); err != nil || status != 401 {
+		t.Fatalf("bad token not rejected: status=%d err=%v", status, err)
+	}
+}
+
+func TestSpaceWakeRetryStaysIdempotentAfterQueueFills(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp := newWakeTestSpace(t, h, api, "agent")
+	sessionID := sp.ActiveSessionID
+	runKey := spaceRunKey(sp.ID, sessionID)
+
+	run := &spaceRun{
+		runID:     "run-worker",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     "bot-fe",
+		botName:   "前端",
+		source:    "mention",
+		chainID:   "chain-1",
+		startedAt: now(),
+		handoffs: map[string]*spaceHandoff{
+			"bot-qa": {targetID: "bot-qa", targetName: "测试", reason: "请验收"},
+		},
+	}
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions["bot-fe"] = &spaceMemberSession{
+		botID: "bot-fe", status: "running", pending: map[string]bool{}, activeRun: run,
+	}
+	// The target's queue filled up after the first wake was accepted.
+	rt.sessions["bot-qa"] = &spaceMemberSession{
+		botID: "bot-qa", status: "running", pending: map[string]bool{},
+		activeRun: &spaceRun{runID: "run-busy"},
+		queue:     make([]*spaceInvoke, maxSpaceQueue),
+	}
+	h.spaceMu.Unlock()
+
+	res := h.requestSpaceWake(spaceWakeRequest{
+		Key: spaceSessionKey(sp.ID, sessionID, "bot-fe"), To: "bot-qa", Reason: "请再看一次",
+	})
+	if !res.OK {
+		t.Fatalf("retry of an accepted wake must stay idempotent: %+v", res)
+	}
+	h.spaceMu.Lock()
+	reason := run.handoffs["bot-qa"].reason
+	h.spaceMu.Unlock()
+	if !strings.Contains(reason, "请验收") || !strings.Contains(reason, "请再看一次") {
+		t.Fatalf("retry reason not merged: %q", reason)
+	}
+}
+
+func TestSpaceSessionClosedDropsPendingHandoffs(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp := newWakeTestSpace(t, h, api, "agent")
+	sessionID := sp.ActiveSessionID
+	runKey := spaceRunKey(sp.ID, sessionID)
+
+	run := &spaceRun{
+		runID:     "run-worker",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     "bot-fe",
+		botName:   "前端",
+		source:    "mention",
+		startedAt: now(),
+		handoffs: map[string]*spaceHandoff{
+			"bot-qa": {targetID: "bot-qa", targetName: "测试", reason: "接手"},
+		},
+	}
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions["bot-fe"] = &spaceMemberSession{
+		botID: "bot-fe", status: "running", pending: map[string]bool{}, activeRun: run,
+	}
+	h.spaceMu.Unlock()
+
+	h.spaceSessionClosed(sp.ID, sessionID, "bot-fe", "agent crashed")
+	h.spaceRunWG.Wait()
+
+	h.spaceMu.Lock()
+	cancelled := run.cancelled
+	sent := run.handoffs["bot-qa"].sent
+	h.spaceMu.Unlock()
+	if !cancelled || !sent {
+		t.Fatalf("pending handoff not retired: cancelled=%v sent=%v", cancelled, sent)
+	}
+	found := false
+	for _, ev := range h.spaces.transcript(runKey) {
+		text, _ := ev["text"].(string)
+		if ev["type"] == "notice" && strings.Contains(text, "space_wake 移交未执行") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("session close did not surface the dropped handoff")
 	}
 }

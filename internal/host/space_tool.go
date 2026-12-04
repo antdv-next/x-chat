@@ -132,11 +132,7 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 	if target.ID == botID {
 		return spaceWakeResult{}.fail("不能唤醒自己；如需继续工作请直接输出结果")
 	}
-	reason := strings.TrimSpace(req.Reason)
-	if reason == "" {
-		reason = "（未说明原因）"
-	}
-	reason = truncateRunes(reason, 2000)
+	reason := truncateRunes(strings.TrimSpace(req.Reason), 2000)
 
 	runKey := spaceRunKey(spaceID, sessionID)
 	h.spaceMu.Lock()
@@ -165,6 +161,21 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 		h.spaceMu.Unlock()
 		return spaceWakeResult{}.fail("本轮协作已被取消，移交未生效")
 	}
+	// An accepted wake is idempotent: check it before the queue/hop/chain
+	// gates, which may have changed between a client retry and this call.
+	// Otherwise a retry could report failure for a handoff that is already
+	// scheduled, and the agent may compensate by waking someone else.
+	if ho := run.handoffs[target.ID]; ho != nil {
+		if !ho.sent && reason != "" && !strings.Contains(ho.reason, reason) {
+			ho.reason = truncateRunes(ho.reason+"\n补充："+reason, 2000)
+		}
+		if ho.sent {
+			h.spaceMu.Unlock()
+			return spaceWakeResult{OK: true, Queued: true, Message: "已移交 @" + target.Name}
+		}
+		h.spaceMu.Unlock()
+		return spaceWakeResult{OK: true, Queued: true, Message: "已受理，本回合结束后唤醒 @" + target.Name}
+	}
 	if immediate && run.endedAt > 0 && now()-run.endedAt > 30_000 {
 		h.spaceMu.Unlock()
 		return spaceWakeResult{}.fail("该回合已经结束，不能再移交")
@@ -175,13 +186,6 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 			h.spaceMu.Unlock()
 			return spaceWakeResult{}.fail("@%s 的任务队列已满，请稍后再试或直接回复用户", target.Name)
 		}
-	}
-	if ho := run.handoffs[target.ID]; ho != nil {
-		h.spaceMu.Unlock()
-		if ho.sent {
-			return spaceWakeResult{OK: true, Queued: true, Message: "已移交 @" + target.Name}
-		}
-		return spaceWakeResult{OK: true, Queued: true, Message: "已受理，本回合结束后唤醒 @" + target.Name}
 	}
 	if run.hop+1 > maxSpaceHops {
 		h.spaceMu.Unlock()
@@ -199,6 +203,9 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 		h.spaceMu.Unlock()
 		return spaceWakeResult{}.fail("本轮协作移交次数已达上限（%d 次），请直接回复用户", maxSpaceChainWakes)
 	}
+	if reason == "" {
+		reason = "（未说明原因）"
+	}
 	ho := &spaceHandoff{targetID: target.ID, targetName: target.Name, reason: reason}
 	if run.handoffs == nil {
 		run.handoffs = map[string]*spaceHandoff{}
@@ -212,7 +219,7 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 
 	if immediate {
 		output := stripSpaceDispatchBlocks(run.textBuf.String())
-		h.launchSpaceHandoff(run, ho, target, output, "")
+		h.launchSpaceHandoff(run, ho, target, output, run.endErr, "")
 		return spaceWakeResult{OK: true, Queued: true, Message: "已移交 @" + target.Name}
 	}
 	return spaceWakeResult{OK: true, Queued: true, Message: "已受理，本回合结束后唤醒 @" + target.Name}
@@ -221,7 +228,7 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 // launchSpaceHandoff wakes one target with the source member's report. It runs
 // at the end of the source turn (or immediately for a late tool call), so the
 // target always sees a completed turn rather than a partial stream.
-func (h *Host) launchSpaceHandoff(run *spaceRun, ho *spaceHandoff, target Bot, output, errMsg string) {
+func (h *Host) launchSpaceHandoff(run *spaceRun, ho *spaceHandoff, target Bot, output, errMsg, extra string) {
 	if run == nil || ho == nil || target.ID == "" {
 		return
 	}
@@ -242,10 +249,12 @@ func (h *Host) launchSpaceHandoff(run *spaceRun, ho *spaceHandoff, target Bot, o
 	var header string
 	if targetIsLead {
 		header = fmt.Sprintf("成员 @%s 通过 space_wake 请你接手。\n原因：%s\n\n它本回合的输出：", run.botName, ho.reason)
+	} else if run.isLead {
+		header = fmt.Sprintf("超管 @%s 通过 space_wake 把任务移交给你。\n原因：%s\n\n它本回合的输出：", run.botName, ho.reason)
 	} else {
 		header = fmt.Sprintf("成员 @%s 通过 space_wake 把任务移交给你。\n原因：%s\n\n它本回合的输出：", run.botName, ho.reason)
 	}
-	instruction := header + "\n" + report
+	instruction := header + "\n" + report + extra
 	seq := h.spaces.latestSeq(spaceRunKey(run.spaceID, run.sessionID))
 	h.goSpaceBot(func() {
 		h.invokeSpaceBot(
