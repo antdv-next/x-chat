@@ -11,24 +11,25 @@ import {
 import { Actions, ActionsCopy, Bubble, Sender } from "@antdv-next/x";
 import type { ItemType as ActionItemType, SenderRef } from "@antdv-next/x";
 import type { SlotConfigType } from "@antdv-next/x/dist/sender/interface";
-import { MessageScroller } from "@antdv-next/x-pro";
-import type { MessageScrollerItem, MessageScrollerRef } from "@antdv-next/x-pro";
 import { Icon } from "@iconify/vue";
 import { Dropdown, Image, Modal, Tooltip, message } from "antdv-next";
 import { computed, h, nextTick, ref, watch } from "vue";
-import { api } from "../api";
+import { api, inApp, spaceArtifactUrl } from "../api";
 import {
   LEADER_BOT_ID,
   activeSpace,
   activeSpaceMembersLive,
   activeSpaceSession,
   activeSpaceTranscript,
+  activeSpaceTranscriptState,
   archiveSpace,
   botById,
   cancelSpaceBot,
   cancelSpaceSession,
   deleteSpace,
+  ensureSpaceItem,
   isMac,
+  loadSpaceOlder,
   openSpaceBotInspect,
   openSpaceDialog,
   pinSpace,
@@ -45,9 +46,10 @@ import {
   type Segment,
   type SpaceItem,
 } from "../transcript";
-import type { Block, PermissionOption, SpaceMention } from "../types";
+import type { Block, PermissionOption, SpaceIndexItem, SpaceMention } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
+import SpaceTranscriptScroller from "./SpaceTranscriptScroller.vue";
 import TextBlock from "./TextBlock.vue";
 import ToolTimeline from "./ToolTimeline.vue";
 import WindowControls from "./WindowControls.vue";
@@ -56,6 +58,25 @@ const space = computed(() => activeSpace.value!);
 const session = computed(() => activeSpaceSession.value);
 const sessionId = computed(() => store.activeSpaceSessionId ?? "");
 const transcript = computed(() => activeSpaceTranscript.value);
+const transcriptState = computed(() => activeSpaceTranscriptState.value);
+const paged = computed(() => transcriptState.value?.mode === "v2");
+const loadingHistory = computed(() => Boolean(store.spaceLoading[space.value.id]) && !transcript.value);
+const items = computed(() => paged.value ? transcriptState.value?.items ?? [] : transcript.value?.items ?? []);
+const renderEntries = computed(() => {
+  if (!paged.value) return items.value.map((item, index) => ({ item, summary: summaryOf(item), index }));
+  const byId = new Map(items.value.map((item) => [item.id, item]));
+  return transcriptState.value!.index.map((summary, index) => {
+    const item = byId.get(summary.itemId);
+    return { item, summary, index };
+  });
+});
+function summaryOf(item: SpaceItem): SpaceIndexItem {
+  const kind = item.kind;
+  return { itemId: item.id, kind, seqStart: itemTimestamp(item), seqEnd: itemTimestamp(item), t: itemTimestamp(item), updatedAt: 0, botId: item.kind === "bot_run" ? item.botId : undefined, botName: item.kind === "bot_run" ? item.botName : undefined, shard: { path: "", size: 0, encoding: "", schemaVersion: 0, sealed: false } };
+}
+const scrollerItemIds = computed(() => renderEntries.value.map((entry) => entry.item?.id ?? entry.summary.itemId));
+const scrollerEstimates = computed(() => renderEntries.value.map((entry) => entry.summary.kind === "bot_run" ? 220 : entry.summary.kind === "user" ? 100 : 60));
+const entryById = computed(() => new Map(renderEntries.value.map((entry) => [entry.item?.id ?? entry.summary.itemId, entry])));
 const isDedicatedLeaderSpace = computed(
   () => space.value.leaderMode === "agent" || (!space.value.leaderMode && Boolean(space.value.leaderAgentId)),
 );
@@ -65,9 +86,7 @@ const leadMember = computed(() => membersLive.value.find((m) => m.isLead) ?? mem
 const runningMembers = computed(() =>
   membersLive.value.filter((m) => m.status === "running" || m.status === "connecting"),
 );
-const anyRunning = computed(() => runningMembers.value.length > 0);
-const loadingHistory = computed(() => Boolean(store.spaceLoading[space.value.id]) && !transcript.value);
-const items = computed(() => transcript.value?.items ?? []);
+const anyRunning = computed(() => runningMembers.value.length > 0 || Boolean(transcriptState.value?.openRuns.length));
 const artifactImageUrls = ref<Record<string, string>>({});
 const artifactImagePending = new Set<string>();
 
@@ -79,6 +98,7 @@ function imageSrc(img: Extract<Block, { type: "image" }>) {
   if (img.data) return `data:${img.mimeType};base64,${img.data}`;
   const artifactId = img.artifactRef?.artifactId;
   if (!artifactId) return "";
+  if (!inApp) return spaceArtifactUrl(space.value.id, sessionId.value, artifactId);
   return artifactImageUrls.value[artifactImageKey(space.value.id, sessionId.value, artifactId)] ?? "";
 }
 
@@ -88,7 +108,7 @@ watch(
     for (const item of nextItems) {
       if (item.kind !== "user") continue;
       for (const block of item.blocks) {
-        if (block.type !== "image" || block.data || !block.artifactRef) continue;
+        if (block.type !== "image" || block.data || !block.artifactRef || !inApp) continue;
         const artifactId = block.artifactRef.artifactId;
         const key = artifactImageKey(space.value.id, sessionId.value, artifactId);
         if (artifactImageUrls.value[key] || artifactImagePending.has(key)) continue;
@@ -109,7 +129,13 @@ watch(
   { immediate: true },
 );
 
-const scroller = ref<MessageScrollerRef | null>(null);
+interface SpaceScrollerHandle {
+  viewportElement: HTMLDivElement | null;
+  contentElement: HTMLDivElement | null;
+  scrollToEnd(behavior?: ScrollBehavior): void;
+  scrollToItemStart(id: string, smooth?: boolean): void;
+}
+const scroller = ref<SpaceScrollerHandle | null>(null);
 const following = ref(true);
 const canScroll = ref(false);
 const deleteOpen = ref(false);
@@ -456,10 +482,46 @@ interface PendingSpacePerm {
   requestId: string;
   title: string;
   detail?: string;
-  options: PermissionOption[];
+  options?: PermissionOption[];
+  itemId?: string;
+}
+
+function ensureVisibleItems(ids: string[]) {
+  if (!paged.value) return;
+  for (const id of ids) void ensureSpaceItem(space.value.id, sessionId.value, id);
+}
+
+function permissionOptions(p: PendingSpacePerm): PermissionOption[] {
+  return p.options ?? [];
+}
+
+async function loadPermissionDetail(p: PendingSpacePerm) {
+  if (!p.itemId) return;
+  await ensureSpaceItem(space.value.id, sessionId.value, p.itemId);
 }
 
 const pendingPerms = computed<PendingSpacePerm[]>(() => {
+  if (paged.value) {
+    return (transcriptState.value?.pendingPermissions ?? []).map((p) => {
+      let seg: Extract<Segment, { kind: "permission" }> | undefined;
+      for (const it of items.value) {
+        if (it.kind !== "bot_run") continue;
+        seg = it.segments.find((s): s is Extract<Segment, { kind: "permission" }> => s.kind === "permission" && s.requestId === p.requestId);
+        if (seg) break;
+      }
+      const run = items.value.find((it): it is Extract<SpaceItem, { kind: "bot_run" }> => it.kind === "bot_run" && it.id === p.runId);
+      return {
+        runId: p.runId ?? "",
+        botId: p.botId ?? "",
+        botName: run?.botName || p.botId || p.requestId,
+        requestId: p.requestId,
+        title: p.title || seg?.toolCall?.title || seg?.toolCall?.kind || "需要你的确认",
+        detail: seg?.toolCall?.locations?.[0]?.path,
+        options: seg?.options,
+        itemId: p.runId,
+      };
+    });
+  }
   const list: PendingSpacePerm[] = [];
   for (const it of items.value) {
     if (it.kind !== "bot_run") continue;
@@ -609,11 +671,8 @@ function onRailItemSelect(id: string | number) {
   void nextTick(() => scrollToItemStart(id, true));
 }
 
-const scrollerItems = computed<MessageScrollerItem[]>(() => {
-  // Rail follows the chat page: one tick per user message ("我的消息") only.
-  // The scroll-spy selector below matches the data-rail-item marker so bot
-  // runs (which keep data-message-id for dispatch jump-to-reply) stay out.
-  const out: MessageScrollerItem[] = [];
+const scrollerItems = computed(() => {
+  const out: { id: string; title: string; description?: string }[] = [];
   for (const it of items.value) {
     if (it.kind !== "user") continue;
     const raw = userText(it.blocks).replace(/\s+/g, " ").trim();
@@ -621,11 +680,7 @@ const scrollerItems = computed<MessageScrollerItem[]>(() => {
     const mentionHint = it.mentions?.length
       ? it.mentions.map((m) => `@${m.botName}`).join(" ")
       : timeOnlyText(it.t);
-    out.push({
-      id: it.id,
-      title: `你：${snippet}`,
-      description: mentionHint || undefined,
-    });
+    out.push({ id: it.id, title: `你：${snippet}`, description: mentionHint || undefined });
   }
   return out;
 });
@@ -824,13 +879,17 @@ function dayLabel(t?: number): string {
 }
 
 function showDateDivider(idx: number): boolean {
-  const cur = items.value[idx];
+  const cur = renderEntries.value[idx];
   if (!cur) return false;
-  const curKey = dayKey(itemTimestamp(cur));
+  const curKey = dayKey(cur.summary.t || itemTimestampForSummary(cur.summary));
   if (!curKey) return false;
   if (idx === 0) return true;
-  const prev = items.value[idx - 1];
-  return curKey !== dayKey(itemTimestamp(prev));
+  const prev = renderEntries.value[idx - 1];
+  return curKey !== dayKey(prev.summary.t || itemTimestampForSummary(prev.summary));
+}
+
+function itemTimestampForSummary(summary: SpaceIndexItem): number {
+  return summary.t || summary.seqStart;
 }
 
 
@@ -1072,7 +1131,7 @@ async function confirmDelete() {
 
         <!-- Clean Centered Empty State -->
         <div
-          v-else-if="items.length === 0"
+          v-else-if="scrollerItemIds.length === 0"
           class="absolute inset-0 z-5 flex items-center justify-center px-6 pointer-events-none"
         >
           <div class="max-w-[420px] w-full flex flex-col items-center text-center gap-3.5 -mt-8 animate-xc-bubble-in pointer-events-auto">
@@ -1120,25 +1179,41 @@ async function confirmDelete() {
           </div>
         </div>
 
-        <MessageScroller
+        <SpaceTranscriptScroller
           ref="scroller"
           :key="`${space.id}:${sessionId}`"
+          :item-ids="scrollerItemIds"
+          :estimates="scrollerEstimates"
           :follow="following"
           class="flex-1 min-h-0"
-          :busy="anyRunning"
-          :navigation="scrollerItems.length > 1 ? 'rail' : undefined"
-          :items="scrollerItems"
-          item-selector="[data-message-id][data-rail-item]"
-          :back-to-bottom="canScroll"
           @update:follow="onFollowUpdate"
-          @rail-item-select="onRailItemSelect"
           @scroll="updateScrollable"
+          @load-older="loadSpaceOlder(space.id, sessionId)"
+          @visible-items="ensureVisibleItems"
         >
-          <div class="max-w-[960px] mx-auto w-full px-3 pt-3 pb-4 min-h-full flex flex-col">
-            <template v-for="(item, idx) in items" :key="item.id">
-              <!-- Slack Date Divider -->
-              <div
-                v-if="showDateDivider(idx)"
+          <template #before>
+            <div v-if="transcriptState?.hasMore" class="flex justify-center py-2">
+              <button
+                type="button"
+                class="h-7 px-3 rounded-full border border-solid border-line bg-surface text-[11.5px] text-ink-2 cursor-pointer disabled:opacity-50"
+                :disabled="transcriptState.loadingOlder"
+                @click="loadSpaceOlder(space.id, sessionId)"
+              >
+                {{ transcriptState.loadingOlder ? "正在加载更早的消息…" : "加载更早的消息" }}
+              </button>
+            </div>
+            <div v-if="transcriptState?.error" class="px-3 py-1 text-center text-[11.5px] text-err">{{ transcriptState.error }}</div>
+          </template>
+          <template #default="{ item: itemId, index: idx }">
+            <template v-for="entry in [entryById.get(itemId)!]" :key="entry.summary.itemId">
+            <div v-if="!entry.item" class="flex justify-center py-5 text-[12px] text-ink-3">
+              <span class="animate-xc-pulse">正在加载消息…</span>
+            </div>
+            <template v-else>
+            <template v-for="item in [entry.item]" :key="item.id">
+            <!-- Slack Date Divider -->
+            <div
+              v-if="showDateDivider(idx)"
                 class="flex items-center gap-3 my-3 px-2 select-none"
               >
                 <div class="flex-1 h-[1px] bg-line" />
@@ -1477,9 +1552,33 @@ async function confirmDelete() {
                 </Bubble>
               </div>
             </template>
+            </template>
+            </template>
+          </template>
+          <template #after>
+            <button
+              v-if="canScroll"
+              type="button"
+              class="sticky bottom-3 left-1/2 -translate-x-1/2 h-8 px-3 rounded-full border border-solid border-line-strong bg-surface-strong glass shadow-card text-[11.5px] text-ink-2 cursor-pointer"
+              @click="following = true; scroller?.scrollToEnd()"
+            >回到最新消息</button>
             <div class="h-3 flex-none" />
-          </div>
-        </MessageScroller>
+          </template>
+        </SpaceTranscriptScroller>
+        <nav
+          v-if="scrollerItems.length > 1"
+          class="absolute right-3 top-3 bottom-3 w-[150px] z-5 overflow-y-auto rounded-[10px] border border-line bg-surface/90 glass-sm p-1.5 flex flex-col gap-0.5"
+          aria-label="我的消息"
+        >
+          <button
+            v-for="entry in scrollerItems"
+            :key="entry.id"
+            type="button"
+            class="text-left px-2 py-1.5 rounded-[6px] border-0 bg-transparent text-ink-3 text-[11px] truncate cursor-pointer hover:bg-hover hover:text-ink"
+            :title="`${entry.title} ${entry.description ?? ''}`"
+            @click="onRailItemSelect(entry.id)"
+          >{{ entry.title }}</button>
+        </nav>
       </div>
 
       <!-- Slack-style Bottom Composer Area -->
@@ -1505,8 +1604,13 @@ async function confirmDelete() {
               </div>
               <div class="flex items-center gap-1.5 flex-none">
                 <button
-                  v-for="opt in p.options"
-                  :key="opt.optionId"
+                  v-if="!permissionOptions(p).length && p.itemId"
+                  type="button"
+                  class="h-6 px-2.5 rounded-[6px] border border-solid border-line-strong bg-transparent text-[11.5px] text-ink-2 cursor-pointer"
+                  @click="loadPermissionDetail(p)"
+                >加载权限详情</button>
+                <template v-for="opt in permissionOptions(p)" :key="opt.optionId">
+                <button
                   type="button"
                   class="h-6 px-2.5 rounded-[6px] border border-solid text-[11.5px] cursor-pointer transition-colors"
                   :class="
@@ -1518,6 +1622,7 @@ async function confirmDelete() {
                 >
                   {{ opt.name }}
                 </button>
+                </template>
                 <button
                   type="button"
                   class="h-6 px-2 rounded-[6px] border border-solid border-line bg-transparent text-[11.5px] text-ink-3 cursor-pointer hover:bg-err-soft hover:text-err"

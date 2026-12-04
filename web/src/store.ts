@@ -1,5 +1,5 @@
 // App state: one reactive store, fed by the host's pushes.
-import { computed, reactive, ref, watch } from "vue";
+import { computed, markRaw, reactive, ref, watch } from "vue";
 import { api, inApp, subscribe } from "./api";
 import {
   editorDisplayMode,
@@ -16,6 +16,7 @@ import {
   type FileViewerMode,
 } from "./workspaceEditor";
 import { initNotifications, notifyNeedYou, notifyTurnDone } from "./notify";
+import { SpaceTranscriptSession } from "./spaceTranscript";
 import {
   apply,
   applySpace,
@@ -87,6 +88,8 @@ export const store = reactive({
   spaces: {} as Record<string, Space>,
   activeSpaceId: null as string | null,
   spaceTranscripts: {} as Record<string, SpaceTranscript>,
+  /** Session-scoped paged state; marked raw so Vue never proxies host promises/caches. */
+  spaceTranscriptSessions: {} as Record<string, SpaceTranscriptSession>,
   spaceMembers: {} as Record<string, SpaceMemberLive[]>,
   spaceDrafts: {} as Record<string, string>,
   spaceLoading: {} as Record<string, boolean>,
@@ -459,6 +462,12 @@ watch(
 
 export const activeMeta = computed(() => (store.activeId ? store.metas[store.activeId] ?? null : null));
 export const activeSpace = computed(() => (store.activeSpaceId ? store.spaces[store.activeSpaceId] ?? null : null));
+export const activeSpaceTranscriptState = computed(() =>
+  store.activeSpaceSessionId ? store.spaceTranscriptSessions[store.activeSpaceSessionId]?.state ?? null : null,
+);
+export const activeSpacePendingPermissions = computed(() => activeSpaceTranscriptState.value?.pendingPermissions ?? []);
+export const activeSpaceOpenRuns = computed(() => activeSpaceTranscriptState.value?.openRuns ?? []);
+
 export const activeSpaceTranscript = computed(() =>
   store.activeSpaceSessionId ? store.spaceTranscripts[store.activeSpaceSessionId] ?? null : null,
 );
@@ -646,7 +655,11 @@ function onPush(p: Push) {
     case "space_events": {
       const sid = p.sessionId ?? "";
       const tr = sid ? store.spaceTranscripts[sid] : undefined;
-      if (tr) applySpace(tr, p.events);
+      if (tr && !store.spaceTranscriptSessions[sid]) applySpace(tr, p.events);
+      if (sid && p.spaceId && p.events?.length) {
+        const session = (store.spaceTranscriptSessions[sid] ??= markRaw(new SpaceTranscriptSession(p.spaceId, sid)));
+        session.push(p.events);
+      }
       for (const ev of p.events) {
         if (ev.type === "bot_run_end") {
           const reason = String(ev.stopReason ?? "");
@@ -675,6 +688,8 @@ function onPush(p: Push) {
     case "space_session_removed": {
       const sid = p.sessionId;
       delete store.spaceTranscripts[sid];
+      store.spaceTranscriptSessions[sid]?.dispose();
+      delete store.spaceTranscriptSessions[sid];
       delete store.spaceMembers[sid];
       delete store.spaceDrafts[sid];
       delete store.spaceOutcome[sid];
@@ -747,8 +762,9 @@ async function reload() {
   if (open && metas[open]) await load(open);
   else store.activeId = null;
   const openSpace = store.activeSpaceId;
-  store.spaceTranscripts = {};
-  if (openSpace && spaces[openSpace]) await loadSpace(openSpace);
+  // Keep paged space sessions warm across reconnects. Resume from their cursor
+  // instead of discarding caches and downloading the whole transcript.
+  if (openSpace && spaces[openSpace]) await resumeSpace(openSpace);
   else store.activeSpaceId = null;
 }
 
@@ -1276,8 +1292,26 @@ export function closeSpaceBotInspect() {
 // Loads are serialized per space: dropping a concurrent load used to swallow
 // session switches (e.g. 新建会话 landing on the previous session's transcript).
 const spaceLoadChains: Record<string, Promise<void>> = {};
+let spaceSelectionGeneration = 0;
+const spaceSessionOrder: string[] = [];
 
-async function loadSpace(id: string, sessionId?: string) {
+function trimSpaceSessionCache() {
+  while (spaceSessionOrder.length > 8) {
+    const sid = spaceSessionOrder.shift()!;
+    if (sid === store.activeSpaceSessionId) continue;
+    store.spaceTranscriptSessions[sid]?.dispose();
+    delete store.spaceTranscriptSessions[sid];
+    delete store.spaceTranscripts[sid];
+  }
+}
+
+function touchSpaceSession(sid: string) {
+  const idx = spaceSessionOrder.indexOf(sid);
+  if (idx >= 0) spaceSessionOrder.splice(idx, 1);
+  spaceSessionOrder.push(sid);
+}
+
+async function loadSpace(id: string, sessionId?: string, selectionGeneration?: number) {
   const run = (spaceLoadChains[id] ?? Promise.resolve())
     .catch(() => {})
     .then(async () => {
@@ -1285,12 +1319,19 @@ async function loadSpace(id: string, sessionId?: string) {
       try {
         const detail = await api.openSpace(id, sessionId ?? "");
         const sid = detail.session.id;
-        const tr = emptySpaceTranscript();
-        applySpace(tr, detail.events ?? []);
-        store.spaceTranscripts[sid] = tr;
+        const selected = selectionGeneration === undefined || selectionGeneration === spaceSelectionGeneration;
+        const session = (store.spaceTranscriptSessions[sid] ??= markRaw(new SpaceTranscriptSession(id, sid)));
+        touchSpaceSession(sid);
+        await session.open(detail);
+        // A resumed session can still refresh member state, but stale session
+        // responses must never become the active transcript.
         store.spaceMembers[sid] = detail.members ?? [];
-        store.spaces[id] = detail.space;
-        store.activeSpaceSessionId = sid;
+        if (selected) {
+          store.spaces[id] = detail.space;
+          store.activeSpaceSessionId = sid;
+        }
+        store.spaceTranscripts[sid] = session.state;
+        trimSpaceSessionCache();
       } finally {
         store.spaceLoading[id] = false;
       }
@@ -1299,7 +1340,29 @@ async function loadSpace(id: string, sessionId?: string) {
   return run;
 }
 
+async function resumeSpace(id: string) {
+  const sid = store.activeSpaceSessionId ?? store.spaces[id]?.activeSessionId;
+  if (sid && store.spaceTranscriptSessions[sid]) {
+    const session = store.spaceTranscriptSessions[sid];
+    session.flush();
+    await session.resume();
+    return;
+  }
+  await loadSpace(id, sid);
+}
+
+export async function loadSpaceOlder(spaceId: string, sessionId: string) {
+  const session = store.spaceTranscriptSessions[sessionId];
+  if (session?.spaceId === spaceId) await session.loadOlder();
+}
+
+export async function ensureSpaceItem(spaceId: string, sessionId: string, itemId: string) {
+  const session = store.spaceTranscriptSessions[sessionId];
+  if (session?.spaceId === spaceId) await session.ensureItem(itemId);
+}
+
 export async function selectSpace(id: string | null, switchMode = true) {
+  const generation = ++spaceSelectionGeneration;
   if (switchMode && id) store.navMode = "space";
   store.activeSpaceId = id;
   if (id) {
@@ -1309,16 +1372,16 @@ export async function selectSpace(id: string | null, switchMode = true) {
     store.activeSpaceSessionId = null;
   }
   if (id) {
-    await loadSpace(id);
+    await loadSpace(id, undefined, generation);
   }
 }
 
 export async function selectSpaceSession(spaceId: string, sessionId: string) {
-  if (store.activeSpaceId !== spaceId) {
-    await selectSpace(spaceId, true);
-  }
+  const generation = ++spaceSelectionGeneration;
+  store.activeSpaceId = spaceId;
+  store.navMode = "space";
   if (store.spaceOutcome[sessionId] === "unseen") store.spaceOutcome[sessionId] = "done";
-  await loadSpace(spaceId, sessionId);
+  await loadSpace(spaceId, sessionId, generation);
 }
 
 // Aggregated badge for the sidebar row: worst outcome across the space's sessions.

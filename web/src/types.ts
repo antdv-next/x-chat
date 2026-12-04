@@ -119,7 +119,15 @@ export interface SpaceDispatchEntry {
   task: string;
 }
 
-export type SpaceEvent = { t?: number; seq?: number; runId?: string; botId?: string; botName?: string } & (
+export type SpaceEvent = {
+  t?: number;
+  seq?: number;
+  eventId?: string;
+  itemId?: string;
+  runId?: string;
+  botId?: string;
+  botName?: string;
+} & (
   | { type: "user_message"; id: string; blocks: Block[]; mentions?: SpaceMention[] }
   | {
       type: "bot_run_start";
@@ -166,12 +174,127 @@ export type SpaceEvent = { t?: number; seq?: number; runId?: string; botId?: str
   | { type: "agent_error"; message: string }
 );
 
+export type SpaceStorageState = "legacy" | "migrating" | "v2" | "failed";
+
+export interface SpaceShardRef {
+  path: string;
+  size: number;
+  sha256?: string;
+  encoding: string;
+  schemaVersion: number;
+  sealed: boolean;
+  parts?: SpaceShardRef[];
+  offset?: number;
+  length?: number;
+}
+
+export interface SpaceIndexItem {
+  itemId: string;
+  kind: "user" | "bot_run" | "notice";
+  seqStart: number;
+  seqEnd: number;
+  t: number;
+  updatedAt: number;
+  botId?: string;
+  botName?: string;
+  preview?: string;
+  status?: string;
+  shard: SpaceShardRef;
+  hasArtifacts?: boolean;
+}
+
+export interface SpaceIndexPage {
+  pageId: string;
+  spaceId: string;
+  sessionId: string;
+  seqStart: number;
+  seqEnd: number;
+  prevPage?: string;
+  nextPage?: string;
+  items: SpaceIndexItem[];
+  sealed: boolean;
+  sha256?: string;
+  ref: SpaceShardRef;
+}
+
+export interface SpaceShard {
+  item: SpaceIndexItem;
+  events: SpaceEvent[];
+}
+
+export interface SpaceToolDetail {
+  toolCallId: string;
+  data: Record<string, unknown>;
+}
+
+export interface SpaceOpenRun {
+  runId: string;
+  botId?: string;
+  botName?: string;
+  itemId: string;
+  seqStart: number;
+  updatedAt: number;
+}
+
+export interface SpacePendingPermission {
+  requestId: string;
+  runId?: string;
+  botId?: string;
+  toolCallId?: string;
+  title?: string;
+  updatedAt: number;
+}
+
+export interface SpaceSessionManifest {
+  schemaVersion: number;
+  spaceId: string;
+  sessionId: string;
+  name: string;
+  preview?: string;
+  archived?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  latestSeq: number;
+  latestItemId?: string;
+  indexHead?: string;
+  firstPage?: string;
+  openRuns?: SpaceOpenRun[];
+  pendingPermissions?: SpacePendingPermission[];
+  storageState: SpaceStorageState;
+  persistenceError?: string;
+}
+
+export interface SpaceIndexPageResult {
+  page?: SpaceIndexPage;
+  items: SpaceIndexItem[];
+  latestSeq: number;
+  hasMore: boolean;
+  nextBeforeSeq: number;
+}
+
+export interface SpaceResumeResult {
+  latestSeq: number;
+  items: SpaceIndexItem[];
+  shards: SpaceShard[];
+  nextAfterSeq: number;
+  complete: boolean;
+  resetRequired?: boolean;
+}
+
 export interface SpaceDetail {
   space: Space;
   session: SpaceSession;
   sessions: SpaceSession[];
-  events: SpaceEvent[] | null;
+  events?: SpaceEvent[] | null;
   members: SpaceMemberLive[];
+  manifest?: SpaceSessionManifest | null;
+  indexPage?: SpaceIndexPage | null;
+  items?: SpaceIndexItem[];
+  latestSeq: number;
+  indexHead?: string;
+  hasMore: boolean;
+  nextBeforeSeq: number;
+  storageState?: SpaceStorageState;
 }
 
 export interface BotFiles {
@@ -319,6 +442,7 @@ export interface ToolCall {
   title?: string;
   rawInput?: unknown;
   rawOutput?: unknown;
+  detailRef?: string;
   content?: ToolContent[];
   locations?: { path: string; line?: number | null }[];
 }
@@ -519,7 +643,7 @@ export type Push =
   | { kind: "agent_update"; agentUpdate: AgentUpdateProgress }
   | { kind: "term_out"; termOut: TermOut }
   | { kind: "term_exit"; termExit: TermExit }
-  | { kind: "space_events"; spaceId: string; sessionId?: string; events: SpaceEvent[] }
+  | { kind: "space_events"; spaceId: string; sessionId?: string; events: SpaceEvent[]; latestSeq?: number }
   | { kind: "space_meta"; spaceId: string; space: Space }
   | { kind: "space_live"; spaceId: string; sessionId?: string; spaceMembers: SpaceMemberLive[] }
   | { kind: "space_session_removed"; spaceId: string; sessionId: string }

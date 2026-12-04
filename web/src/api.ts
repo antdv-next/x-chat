@@ -24,7 +24,12 @@ import type {
   Space,
   SpaceArtifact,
   SpaceDetail,
+  SpaceIndexPage,
+  SpaceIndexPageResult,
+  SpaceResumeResult,
   SpaceSession,
+  SpaceShard,
+  SpaceToolDetail,
   SpaceFiles,
   SpaceInput,
   TermInfo,
@@ -37,6 +42,10 @@ import type {
 } from "./types";
 
 export const inApp = isMyGo();
+
+export function spaceArtifactUrl(spaceId: string, sessionId: string, artifactId: string): string {
+  return `api/space/artifact/${encodeURIComponent(spaceId)}/${encodeURIComponent(sessionId)}/${encodeURIComponent(artifactId)}`;
+}
 
 async function request<T>(method: string, args: unknown[], signal?: AbortSignal): Promise<T> {
   if (inApp) return mygoCall<T>(`Host.${method}`, ...args);
@@ -101,6 +110,16 @@ export const api = {
   updateSpace: (id: string, input: SpaceInput) => call<Space>("UpdateSpace", id, input),
   deleteSpace: (id: string) => call<void>("DeleteSpace", id),
   openSpace: (id: string, sessionId?: string) => call<SpaceDetail>("OpenSpace", id, sessionId ?? ""),
+  getSpaceIndexPage: (spaceId: string, sessionId: string, pageId: string) =>
+    call<SpaceIndexPage>("GetSpaceIndexPage", spaceId, sessionId, pageId),
+  getSpaceIndexPageBySeq: (spaceId: string, sessionId: string, beforeSeq: number) =>
+    call<SpaceIndexPageResult>("GetSpaceIndexPageBySeq", spaceId, sessionId, beforeSeq),
+  getSpaceShard: (spaceId: string, sessionId: string, itemId: string) =>
+    call<SpaceShard>("GetSpaceShard", spaceId, sessionId, itemId),
+  getSpaceToolDetail: (spaceId: string, sessionId: string, toolCallId: string) =>
+    call<SpaceToolDetail>("GetSpaceToolDetail", spaceId, sessionId, toolCallId),
+  resumeSpaceStream: (spaceId: string, sessionId: string, afterSeq: number) =>
+    call<SpaceResumeResult>("ResumeSpaceStream", spaceId, sessionId, afterSeq),
   getSpaceArtifact: (id: string, sessionId: string, artifactId: string) =>
     call<SpaceArtifact>("GetSpaceArtifact", id, sessionId, artifactId),
   sendSpace: (id: string, sessionId: string, blocks: Block[]) => call<void>("SendSpace", id, sessionId, blocks),

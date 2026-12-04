@@ -16,11 +16,11 @@ import {
 import { Think } from "@antdv-next/x";
 import { message } from "antdv-next";
 import { computed, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { api, inApp } from "../api";
+import { api, inApp, spaceArtifactUrl } from "../api";
 import { activeMeta, activeSpace, openWorkspaceFile } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import type { Segment } from "../transcript";
-import type { ToolCall } from "../types";
+import type { SpaceToolDetail, ToolCall } from "../types";
 import DiffView from "./DiffView.vue";
 import TextBlock from "./TextBlock.vue";
 
@@ -153,7 +153,7 @@ function rawInputJsonOf(call: ToolCall): string {
 }
 
 function hasDetail(call: ToolCall): boolean {
-  if (hasDiff(call) || hasTextOutput(call)) return true;
+  if (call.detailRef || hasDiff(call) || hasTextOutput(call)) return true;
   if (call.kind === "execute" && (commandOf(call) || titleOf(call).length > 60)) return true;
   if (call.rawInput != null) {
     if (typeof call.rawInput === "object") {
@@ -372,6 +372,9 @@ const pendingExpand = new Set<string>();
 const artifactTexts = ref<Record<string, string>>({});
 const artifactStates = ref<Record<string, "loading" | "error">>({});
 const artifactPending = new Set<string>();
+const toolDetails = ref<Record<string, SpaceToolDetail["data"]>>({});
+const toolDetailStates = ref<Record<string, "loading" | "error">>({});
+const toolDetailPending = new Set<string>();
 
 function artifactKey(artifactId: string) {
   return `${props.spaceId ?? ""}/${props.sessionId ?? ""}/${artifactId}`;
@@ -387,11 +390,18 @@ function loadToolArtifacts(call: ToolCall) {
     if (key in artifactTexts.value || key in artifactStates.value || artifactPending.has(key)) continue;
     artifactPending.add(key);
     artifactStates.value = { ...artifactStates.value, [key]: "loading" };
-    void api
-      .getSpaceArtifact(props.spaceId, props.sessionId, artifactId)
-      .then((artifact) => {
-        const bytes = Uint8Array.from(atob(artifact.data), (char) => char.charCodeAt(0));
-        artifactTexts.value = { ...artifactTexts.value, [key]: new TextDecoder().decode(bytes) };
+    const request = inApp
+      ? api.getSpaceArtifact(props.spaceId, props.sessionId, artifactId).then((artifact) => {
+          const bytes = Uint8Array.from(atob(artifact.data), (char) => char.charCodeAt(0));
+          return new TextDecoder().decode(bytes);
+        })
+      : fetch(spaceArtifactUrl(props.spaceId, props.sessionId, artifactId)).then((response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          return response.text();
+        });
+    void request
+      .then((text) => {
+        artifactTexts.value = { ...artifactTexts.value, [key]: text };
         const states = { ...artifactStates.value };
         delete states[key];
         artifactStates.value = states;
@@ -403,9 +413,38 @@ function loadToolArtifacts(call: ToolCall) {
   }
 }
 
+function loadToolDetail(call: ToolCall) {
+  if (!call.detailRef || !props.spaceId || !props.sessionId) return;
+  const id = call.toolCallId;
+  if (id in toolDetails.value || id in toolDetailStates.value || toolDetailPending.has(id)) return;
+  toolDetailPending.add(id);
+  toolDetailStates.value = { ...toolDetailStates.value, [id]: "loading" };
+  void api.getSpaceToolDetail(props.spaceId, props.sessionId, id)
+    .then((detail) => { toolDetails.value = { ...toolDetails.value, [id]: detail.data }; })
+    .catch(() => { toolDetailStates.value = { ...toolDetailStates.value, [id]: "error" }; })
+    .finally(() => {
+      toolDetailPending.delete(id);
+      const states = { ...toolDetailStates.value };
+      delete states[id];
+      toolDetailStates.value = states;
+    });
+}
+
+function toolDetailOutput(call: ToolCall): string {
+  const detail = toolDetails.value[call.toolCallId];
+  if (!detail) return "";
+  const value = detail.rawOutput ?? detail.content ?? detail.rawInput;
+  if (typeof value === "string") return value;
+  if (value == null) return "";
+  try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+}
+
 function loadExpandedArtifacts() {
   for (const item of timelineItems.value) {
-    if (item.kind === "tool" && expandedKeys.value.has(item.id)) loadToolArtifacts(item.call);
+    if (item.kind === "tool" && expandedKeys.value.has(item.id)) {
+      loadToolArtifacts(item.call);
+      loadToolDetail(item.call);
+    }
   }
 }
 
@@ -682,13 +721,17 @@ function toggleStep(id: string) {
                     />
 
                     <div
-                      v-if="artifactStateOf(item.call)"
+                      v-if="artifactStateOf(item.call) || toolDetailStates[item.call.toolCallId]"
                       class="text-[11px] text-ink-3 px-[10px]"
                     >
-                      {{ artifactStateOf(item.call) === "loading" ? "正在加载完整输出…" : "完整输出加载失败，当前显示预览" }}
+                      {{ (artifactStateOf(item.call) || toolDetailStates[item.call.toolCallId]) === "loading" ? "正在加载完整输出…" : "完整输出加载失败，当前显示预览" }}
                     </div>
                     <pre
-                      v-if="textOutputOf(item.call)"
+                      v-if="toolDetailOutput(item.call)"
+                      class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
+                    >{{ toolDetailOutput(item.call) }}</pre>
+                    <pre
+                      v-else-if="textOutputOf(item.call)"
                       class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
                     >{{ textOutputOf(item.call) }}</pre>
                     <pre

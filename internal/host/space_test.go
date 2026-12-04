@@ -50,6 +50,22 @@ func newTestSpaceHost(t *testing.T) (*Host, *API) {
 	return h, NewAPI(h)
 }
 
+func spaceTestTranscript(t *testing.T, api *API, detail SpaceDetail) []Event {
+	t.Helper()
+	if len(detail.Items) == 0 {
+		return detail.Events
+	}
+	var events []Event
+	for _, item := range detail.Items {
+		shard, err := api.GetSpaceShard(detail.Space.ID, detail.Session.ID, item.ItemID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, shard.Events...)
+	}
+	return events
+}
+
 func TestSpaceFilesInitAndRosterAutoSync(t *testing.T) {
 	h, api := newTestSpaceHost(t)
 
@@ -116,7 +132,7 @@ func TestSpaceFilesInitAndRosterAutoSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	foundNotice := false
-	for _, ev := range detail.Events {
+	for _, ev := range spaceTestTranscript(t, api, detail) {
 		if ev["type"] == "notice" {
 			txt, _ := ev["text"].(string)
 			if strings.Contains(txt, "加入 @测试") && strings.Contains(txt, "移除 @前端") && strings.Contains(txt, "Lead 切换为 @测试") {
@@ -372,15 +388,15 @@ func TestSpaceSessionMigrationAndIsolation(t *testing.T) {
 	if len(detail.Sessions) != 1 {
 		t.Fatalf("expected 1 migrated session, got %+v", detail.Sessions)
 	}
-	if len(detail.Events) != 1 || detail.Events[0]["id"] != "m1" {
-		t.Fatalf("legacy transcript not migrated: %+v", detail.Events)
+	if events := spaceTestTranscript(t, api, detail); len(events) != 1 || events[0]["id"] != "m1" {
+		t.Fatalf("legacy transcript not migrated: %+v", events)
 	}
 	migrated := detail.Session.ID
 	if detail.Space.ActiveSessionID != migrated {
 		t.Fatalf("active session id not set: %q vs %q", detail.Space.ActiveSessionID, migrated)
 	}
-	if _, err := os.Stat(h.spaces.legacyTranscriptPath(sp.ID)); !os.IsNotExist(err) {
-		t.Fatalf("legacy transcript should have been renamed away")
+	if data, err := os.ReadFile(h.spaces.legacyTranscriptPath(sp.ID)); err != nil || string(data) != legacyTranscript {
+		t.Fatalf("legacy transcript should be preserved: %q %v", data, err)
 	}
 
 	// A second session starts empty and stays isolated from the first.
@@ -392,19 +408,19 @@ func TestSpaceSessionMigrationAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(d2.Events) != 0 {
-		t.Fatalf("new session should be empty, got %+v", d2.Events)
+	if events := spaceTestTranscript(t, api, d2); len(events) != 0 {
+		t.Fatalf("new session should be empty, got %+v", events)
 	}
 	if err := api.SendSpace(context.Background(), sp.ID, sess2.ID, []Block{{"type": "text", "text": "第二轮任务"}}); err != nil {
 		t.Fatal(err)
 	}
 	d2b, _ := api.OpenSpace(sp.ID, sess2.ID)
-	if len(d2b.Events) == 0 {
+	if len(spaceTestTranscript(t, api, d2b)) == 0 {
 		t.Fatal("message not appended to session 2")
 	}
 	d1b, _ := api.OpenSpace(sp.ID, migrated)
-	if len(d1b.Events) != 1 {
-		t.Fatalf("session 1 transcript polluted: %+v", d1b.Events)
+	if events := spaceTestTranscript(t, api, d1b); len(events) != 1 {
+		t.Fatalf("session 1 transcript polluted: %+v", events)
 	}
 	if d2b.Session.Name != "第二轮任务" {
 		t.Fatalf("session not auto-named from first message: %q", d2b.Session.Name)
@@ -473,6 +489,16 @@ func stopSpaceFlushTimer(s *spaceStore) {
 	s.mu.Unlock()
 }
 
+func forceLegacySpaceTestSession(h *Host, spaceID, sessionID string) {
+	dir := h.spaces.sessionDir(spaceID, sessionID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(h.spaces.transcriptPath(spaceRunKey(spaceID, sessionID)), []byte("[]"), 0o600); err != nil {
+		panic(err)
+	}
+}
+
 func TestSpaceFlushRetainsDirtyAfterWriteFailure(t *testing.T) {
 	h, api := newTestSpaceHost(t)
 	sp, err := api.CreateSpace(SpaceInput{Name: "写盘重试", LeaderMode: "bot", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
@@ -480,13 +506,14 @@ func TestSpaceFlushRetainsDirtyAfterWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	forceLegacySpaceTestSession(h, sp.ID, sp.ActiveSessionID)
 	stopSpaceFlushTimer(h.spaces)
 	writes := 0
 	h.spaces.write = func(string, []byte) error {
 		writes++
 		return errors.New("disk full")
 	}
-	if _, err := h.spaces.append(runKey, Event{"type": "user_message", "text": "first"}); err != nil {
+	if _, err := h.spaces.appendLegacy(runKey, Event{"type": "user_message", "text": "first"}); err != nil {
 		t.Fatal(err)
 	}
 	stopSpaceFlushTimer(h.spaces)
@@ -521,6 +548,7 @@ func TestSpaceFlushDoesNotClearConcurrentAppend(t *testing.T) {
 		t.Fatal(err)
 	}
 	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	forceLegacySpaceTestSession(h, sp.ID, sp.ActiveSessionID)
 	stopSpaceFlushTimer(h.spaces)
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -534,7 +562,7 @@ func TestSpaceFlushDoesNotClearConcurrentAppend(t *testing.T) {
 		}
 		return writeAtomic(path, data)
 	}
-	if _, err := h.spaces.append(runKey, Event{"type": "user_message", "text": "first"}); err != nil {
+	if _, err := h.spaces.appendLegacy(runKey, Event{"type": "user_message", "text": "first"}); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -543,7 +571,7 @@ func TestSpaceFlushDoesNotClearConcurrentAppend(t *testing.T) {
 		close(done)
 	}()
 	<-entered
-	if _, err := h.spaces.append(runKey, Event{"type": "user_message", "text": "second"}); err != nil {
+	if _, err := h.spaces.appendLegacy(runKey, Event{"type": "user_message", "text": "second"}); err != nil {
 		t.Fatal(err)
 	}
 	close(release)
@@ -674,9 +702,10 @@ func TestSpaceAppendNormalizesPersistedAndPushedEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	blocks := stamped[0]["blocks"].([]map[string]any)
-	if _, ok := blocks[0]["artifactRef"]; !ok {
-		t.Fatalf("pushed image was not normalized: %+v", blocks[0])
+	blocks := stamped[0]["blocks"].([]any)
+	block := blocks[0].(map[string]any)
+	if _, ok := block["artifactRef"]; !ok {
+		t.Fatalf("pushed image was not normalized: %+v", block)
 	}
 	if len(pushes) != 1 || pushes[0].Kind != "space_events" {
 		t.Fatalf("unexpected pushes: %+v", pushes)
@@ -701,19 +730,36 @@ func TestSpaceAppendNormalizesPersistedAndPushedEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	h.spaces.flush()
-	data, err := os.ReadFile(h.spaces.transcriptPath(runKey))
+	persisted, err := json.Marshal(h.spaces.transcript(runKey))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(data), "rawOutput") || strings.Contains(string(data), `"data":"`) {
-		t.Fatalf("transcript retained large or raw payloads: %s", data)
+	if strings.Contains(string(persisted), "rawOutput") || strings.Contains(string(persisted), `"data":"`) {
+		t.Fatalf("transcript retained large or raw payloads: %s", persisted)
+	}
+	repo, repoErr := h.spaces.repositoryForRunKey(runKey, false)
+	if repoErr != nil {
+		t.Fatal(repoErr)
+	}
+	if _, repoErr := repo.fullTranscript(); repoErr != nil {
+		t.Fatalf("v2 transcript before reopen: %v", repoErr)
 	}
 	reopened, err := openSpaceStore(h.opts.DataDir)
 	if err != nil {
 		t.Fatal(err)
 	}
+	reopenedRepo, err := reopened.repositoryForRunKey(runKey, false)
+	if err != nil {
+		t.Fatalf("reopen v2 repository: %v", err)
+	}
+	if reopenedRepo == nil {
+		t.Fatal("reopen lost v2 repository")
+	}
+	if _, err := reopenedRepo.fullTranscript(); err != nil {
+		t.Fatalf("reopened v2 transcript: %v", err)
+	}
 	events := reopened.transcript(runKey)
-	if len(events) != 2 {
+	if len(events) != 3 {
 		t.Fatalf("unexpected persisted event count: %d", len(events))
 	}
 	artifactID := events[0]["blocks"].([]any)[0].(map[string]any)["artifactRef"].(map[string]any)["artifactId"].(string)

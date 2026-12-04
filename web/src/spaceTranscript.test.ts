@@ -1,0 +1,278 @@
+import { describe, expect, it, vi } from "vitest";
+import type { SpaceDetail, SpaceEvent, SpaceIndexItem, SpaceIndexPage, SpaceIndexPageResult, SpaceResumeResult, SpaceShard } from "./types";
+import {
+  LRUCache,
+  SpaceTranscriptSession,
+  putCanonicalEvent,
+  reduceSpaceItem,
+  type SpaceTranscriptHost,
+} from "./spaceTranscript";
+
+vi.mock("./api", () => ({ api: {} }));
+
+const ref = { path: "shard", size: 1, encoding: "json", schemaVersion: 2, sealed: false };
+function item(id: string, seq: number, botId = "worker"): SpaceIndexItem {
+  return { itemId: id, kind: id.startsWith("run") ? "bot_run" : "user", seqStart: seq, seqEnd: seq, t: seq * 1000, updatedAt: seq, botId, shard: ref };
+}
+function page(id: string, items: SpaceIndexItem[], seqStart: number, seqEnd: number, prevPage?: string): SpaceIndexPage {
+  return { pageId: id, spaceId: "space", sessionId: "session", seqStart, seqEnd, items, sealed: true, ref, prevPage };
+}
+function start(seq: number, runId = "run-1"): SpaceEvent {
+  return { type: "bot_run_start", eventId: `start-${runId}`, seq, runId, botId: "worker", botName: "Worker", t: seq * 1000 };
+}
+function delta(seq: number, text: string, runId = "run-1"): SpaceEvent {
+  return { type: "message_delta", eventId: `text-${runId}`, seq, runId, botId: "worker", text, t: seq * 1000 };
+}
+function detail(summary: SpaceIndexItem, events: SpaceEvent[], latestSeq: number): SpaceDetail {
+  return {
+    space: { id: "space", name: "Space", memberBotIds: [], createdAt: 0, updatedAt: 0, status: "idle" },
+    session: { id: "session", name: "Session", createdAt: 0, updatedAt: 0 },
+    sessions: [], members: [], storageState: "v2", latestSeq, indexHead: "head", hasMore: false, nextBeforeSeq: 0,
+    indexPage: page("head", [summary], summary.seqStart, summary.seqEnd),
+  };
+}
+function harness(initial: SpaceDetail, shards: Record<string, SpaceShard> = {}) {
+  const host = {
+    openSpace: vi.fn(async () => initial),
+    getSpaceIndexPage: vi.fn(async (_s: string, _ss: string, id: string) => page(id, [], 0, 0)),
+    getSpaceIndexPageBySeq: vi.fn(async (): Promise<SpaceIndexPageResult> => ({ items: [] as SpaceIndexItem[], latestSeq: initial.latestSeq, hasMore: false, nextBeforeSeq: 0 })),
+    getSpaceShard: vi.fn(async (_s: string, _ss: string, id: string) => shards[id]),
+    resumeSpaceStream: vi.fn(async (_s: string, _ss: string, afterSeq: number): Promise<SpaceResumeResult> => ({ latestSeq: Math.max(initial.latestSeq, afterSeq), items: [], shards: [], nextAfterSeq: 0, complete: true })),
+  } satisfies SpaceTranscriptHost;
+  return { host, session: new SpaceTranscriptSession("space", "session", host) };
+}
+
+describe("space transcript sharding", () => {
+  it("orders an older index page before live items without reordering live runs", async () => {
+    const older = item("user-old", 10);
+    const live = item("run-1", 20);
+    const { session, host } = harness(detail(live, [], 20), {
+      "run-1": { item: live, events: [start(20), delta(21, "live")] },
+      "user-old": { item: older, events: [{ type: "user_message", id: older.itemId, eventId: older.itemId, seq: 10, blocks: [{ type: "text", text: "old" }], t: 10_000 }] },
+    });
+    await session.open(detail(live, [], 20));
+    await session.ensureItem("run-1");
+    host.getSpaceIndexPageBySeq.mockResolvedValueOnce({ page: page("older", [older], 10, 10), items: [older], latestSeq: 20, hasMore: false, nextBeforeSeq: 0 });
+    await session.loadOlder();
+    await session.ensureItem("user-old");
+    session.push([delta(22, "!")]);
+    session.flush();
+    expect(session.state.index.map((i) => i.itemId)).toEqual(["user-old", "run-1"]);
+    expect(session.state.items.map((i) => i.id)).toEqual(["user-old", "run-1"]);
+    const run = session.state.items[1];
+    expect(run.kind === "bot_run" && run.segments[0].kind === "text" && run.segments[0].text).toBe("live!");
+  });
+
+  it("replaces canonical updates idempotently and folds only advancing deltas", async () => {
+    const summary = item("run-1", 20);
+    const tool = (seq: number, status: "in_progress" | "completed"): SpaceEvent => ({
+      type: "tool_call_update", eventId: "tool-event", seq, runId: "run-1", toolCall: { toolCallId: "call-1", status, title: `title-${status}` },
+    });
+    const { session } = harness(detail(summary, [], 20), { "run-1": { item: summary, events: [start(20), tool(21, "in_progress")] } });
+    await session.open(detail(summary, [], 20));
+    await session.ensureItem("run-1");
+    session.push([tool(22, "completed")]);
+    session.flush();
+    session.push([tool(22, "completed")]);
+    session.flush();
+    session.push([delta(23, "a"), delta(24, "b"), delta(24, "b")]);
+    session.flush();
+    const run = session.state.items[0];
+    expect(run.kind).toBe("bot_run");
+    if (run.kind !== "bot_run") return;
+    const tools = run.segments.flatMap((s) => s.kind === "tools" ? s.calls : []);
+    expect(tools).toHaveLength(1);
+    expect(tools[0]).toMatchObject({ status: "completed", title: "title-completed" });
+    const texts = run.segments.flatMap((s) => s.kind === "text" ? [s.text] : []);
+    expect(texts).toEqual(["ab"]);
+
+    const canonical = new Map<string, SpaceEvent>();
+    putCanonicalEvent(canonical, delta(1, "hello"));
+    putCanonicalEvent(canonical, delta(1, "hello world"));
+    expect((canonical.get("text-run-1") as Extract<SpaceEvent, { type: "message_delta" }>)?.text).toBe("hello world");
+  });
+
+  it("resumes from the persisted cursor and treats resetRequired as a fresh open", async () => {
+    const summary = item("run-1", 20);
+    const { session, host } = harness(detail(summary, [], 20));
+    await session.open(detail(summary, [], 20));
+    expect(host.resumeSpaceStream).toHaveBeenLastCalledWith("space", "session", 20);
+    host.resumeSpaceStream.mockResolvedValueOnce({
+      latestSeq: 25, items: [], shards: [{ item: summary, events: [start(20), delta(21, "caught up")] }], nextAfterSeq: 25, complete: true,
+    });
+    await session.resume();
+    expect(host.resumeSpaceStream).toHaveBeenLastCalledWith("space", "session", 20);
+    expect(session.state.latestSeq).toBe(25);
+    await session.resume();
+    expect(host.resumeSpaceStream).toHaveBeenLastCalledWith("space", "session", 25);
+
+    host.resumeSpaceStream.mockResolvedValueOnce({ latestSeq: 0, items: [], shards: [], nextAfterSeq: 0, complete: false, resetRequired: true });
+    const replacement = detail(summary, [], 25);
+    host.openSpace.mockResolvedValueOnce(replacement);
+    await session.resume();
+    expect(host.openSpace).toHaveBeenCalledTimes(1);
+    expect(session.state.latestSeq).toBe(25);
+  });
+
+  it("evicts index pages and shards with bounded per-session LRUs", async () => {
+    const cache = new LRUCache<string, number>(2);
+    cache.set("a", 1); cache.set("b", 2); cache.get("a"); cache.set("c", 3);
+    expect([...cache.values.keys()]).toEqual(["a", "c"]);
+
+    const summary = item("run-1", 1);
+    const shards: Record<string, SpaceShard> = {};
+    for (let i = 0; i < 260; i++) {
+      const current = { ...summary, itemId: `run-${i}` };
+      shards[current.itemId] = { item: current, events: [start(1, current.itemId)] };
+    }
+    const initial = detail(summary, [], 1);
+    initial.hasMore = true;
+    const { session, host } = harness(initial, shards);
+    await session.open(initial);
+    for (let i = 0; i < 260; i++) await session.ensureItem(`run-${i}`);
+    expect(session.shards.values.size).toBe(256);
+    expect(session.shards.has("run-0")).toBe(false);
+    expect(session.shards.has("run-259")).toBe(true);
+
+    for (let i = 0; i < 10; i++) {
+      const older = { ...summary, itemId: `old-${i}`, seqStart: i + 2, seqEnd: i + 2 };
+      host.getSpaceIndexPageBySeq.mockResolvedValueOnce({ page: page(`old-${i}`, [older], older.seqStart, older.seqEnd), items: [older], latestSeq: 1, hasMore: i < 9, nextBeforeSeq: older.seqStart });
+      await session.loadOlder();
+    }
+    expect(session.pages.values.size).toBe(8);
+    expect(session.pages.has("head")).toBe(false);
+  });
+
+  it("discards shard and older-page responses from an older session generation", async () => {
+    const old = item("run-old", 1);
+    const fresh = item("run-fresh", 2);
+    let resolveOld!: (shard: SpaceShard) => void;
+    const initial = detail(old, [], 1);
+    initial.hasMore = true;
+    const { session, host } = harness(initial, { "run-fresh": { item: fresh, events: [start(2, "run-fresh")] } });
+    await session.open(initial);
+    host.getSpaceShard.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+    const staleShard = session.ensureItem("run-old");
+    const replacement = detail(fresh, [], 2);
+    replacement.hasMore = true;
+    await session.open(replacement);
+    await session.ensureItem("run-fresh");
+    resolveOld({ item: old, events: [start(1, "run-old")] });
+    await staleShard;
+    expect(session.state.items.map((i) => i.id)).toEqual(["run-fresh"]);
+
+    let resolvePage!: (value: Awaited<ReturnType<SpaceTranscriptHost["getSpaceIndexPageBySeq"]>>) => void;
+    host.getSpaceIndexPageBySeq.mockImplementationOnce(() => new Promise((resolve) => { resolvePage = resolve; }));
+    host.resumeSpaceStream.mockResolvedValueOnce({ latestSeq: 3, items: [], shards: [], nextAfterSeq: 3, complete: true });
+    const olderRequest = session.loadOlder();
+    await session.open(detail(fresh, [], 3));
+    resolvePage({ page: page("stale", [old], 1, 1), items: [old], latestSeq: 1, hasMore: false, nextBeforeSeq: 0 });
+    await olderRequest;
+    expect(session.state.index.map((i) => i.itemId)).toEqual(["run-fresh"]);
+    session.dispose();
+    session.push([delta(4, "ignored")]);
+    expect(session.state.items.map((i) => i.id)).toEqual([]);
+  });
+
+  it("resumes a newly pushed item that arrives before its index summary", async () => {
+    const initial = detail(item("run-1", 1), [], 1);
+    const { session, host } = harness(initial);
+    await session.open(initial);
+    const user = item("user-new", 2);
+    const userEvent: SpaceEvent = { type: "user_message", id: user.itemId, eventId: user.itemId, seq: 2, t: 2000, blocks: [{ type: "text", text: "new" }] };
+    host.resumeSpaceStream.mockResolvedValueOnce({
+      latestSeq: 2, items: [user], shards: [{ item: user, events: [userEvent] }], nextAfterSeq: 2, complete: true,
+    });
+    session.push([userEvent]);
+    session.flush();
+    await vi.waitFor(() => expect(session.state.items.map((i) => i.id)).toContain("user-new"));
+    expect(session.state.latestSeq).toBe(2);
+  });
+
+  it("does not let an older resume snapshot erase newer pushed deltas", async () => {
+    const summary = item("run-1", 1);
+    const initial = detail(summary, [], 2);
+    const { session, host } = harness(initial, {
+      "run-1": { item: { ...summary, seqEnd: 2 }, events: [start(1), delta(2, "old")] },
+    });
+    await session.open(initial);
+    await session.ensureItem("run-1");
+    let resolveSnapshot!: (result: SpaceResumeResult) => void;
+    host.resumeSpaceStream.mockImplementationOnce(() => new Promise((resolve) => { resolveSnapshot = resolve; }));
+    host.resumeSpaceStream.mockResolvedValue({ latestSeq: 3, items: [], shards: [], nextAfterSeq: 3, complete: true });
+    const pending = session.resume();
+    await vi.waitFor(() => expect(resolveSnapshot).toBeTypeOf("function"));
+    session.push([delta(3, "new")]);
+    session.flush();
+    resolveSnapshot({ latestSeq: 2, items: [], shards: [{ item: { ...summary, seqEnd: 2 }, events: [start(1), delta(2, "old")] }], nextAfterSeq: 2, complete: true });
+    await pending;
+    const run = session.state.items[0];
+    expect(run.kind === "bot_run" && run.segments[0].kind === "text" && run.segments[0].text).toBe("oldnew");
+    expect(session.state.latestSeq).toBe(3);
+  });
+
+  it("ignores an older shard snapshot after a newer same-session snapshot", async () => {
+    const summary = item("run-1", 1);
+    const initial = detail(summary, [], 1);
+    const { session, host } = harness(initial);
+    await session.open(initial);
+    let resolveOld!: (shard: SpaceShard) => void;
+    host.getSpaceShard.mockImplementationOnce(() => new Promise((resolve) => { resolveOld = resolve; }));
+    const pending = session.ensureItem("run-1");
+    const oldTool: SpaceEvent = {
+      type: "tool_call_update", eventId: "tool-event", seq: 2, runId: "run-1", botId: "worker",
+      toolCall: { toolCallId: "call-1", status: "in_progress" },
+    };
+    const newTool: SpaceEvent = {
+      type: "tool_call_update", eventId: "tool-event", seq: 2, runId: "run-1", botId: "worker",
+      toolCall: { toolCallId: "call-1", status: "completed" },
+    };
+    const permission: SpaceEvent = {
+      type: "permission_request", eventId: "permission-event", seq: 3, runId: "run-1", botId: "worker",
+      requestId: "perm-1", toolCall: { toolCallId: "call-1", title: "write", status: "pending" }, options: [],
+    };
+    host.resumeSpaceStream.mockResolvedValueOnce({
+      latestSeq: 3, items: [], shards: [{ item: { ...summary, seqEnd: 3 }, events: [start(1), newTool, permission] }],
+      nextAfterSeq: 3, complete: true,
+    });
+    await session.resume();
+    resolveOld({ item: { ...summary, seqEnd: 2 }, events: [start(1), oldTool] });
+    await pending;
+    const run = session.state.items[0];
+    expect(run.kind).toBe("bot_run");
+    if (run.kind !== "bot_run") return;
+    const tools = run.segments.flatMap((s) => s.kind === "tools" ? s.calls : []);
+    expect(tools[0]).toMatchObject({ status: "completed" });
+    expect(session.state.pendingPermissions.map((p) => p.requestId)).toEqual(["perm-1"]);
+  });
+
+  it("keeps manifest permissions and open runs available before their shards render", async () => {
+    const initial = detail(item("run-1", 1), [], 1);
+    initial.manifest = {
+      schemaVersion: 2, spaceId: "space", sessionId: "session", name: "Session", createdAt: 0, updatedAt: 0,
+      latestSeq: 1, storageState: "v2",
+      pendingPermissions: [{ requestId: "perm-1", runId: "run-1", botId: "worker", title: "Allow command", updatedAt: 1 }],
+      openRuns: [{ runId: "run-1", itemId: "run-1", botId: "worker", seqStart: 1, updatedAt: 1 }],
+    };
+    const { session } = harness(initial);
+    await session.open(initial);
+    expect(session.state.items).toEqual([]);
+    expect(session.state.pendingPermissions.map((p) => p.requestId)).toEqual(["perm-1"]);
+    expect(session.state.openRuns.map((r) => r.itemId)).toEqual(["run-1"]);
+  });
+
+  it("keeps legacy Events fallback independent from v2 pages", async () => {
+    const legacy = detail(item("run-1", 1), [], 0);
+    legacy.storageState = "legacy";
+    legacy.events = [start(1), delta(2, "legacy")];
+    const { session } = harness(legacy);
+    await session.open(legacy);
+    session.push([delta(3, " live")]);
+    session.flush();
+    expect(session.state.mode).toBe("legacy");
+    expect(session.state.items).toHaveLength(1);
+    const run = session.state.items[0];
+    expect(run.kind === "bot_run" && run.segments[0].kind === "text" && run.segments[0].text).toBe("legacy live");
+    expect(reduceSpaceItem([start(1), delta(2, "one")])).toHaveLength(1);
+  });
+});
