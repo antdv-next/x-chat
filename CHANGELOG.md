@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.0.5
+
+### English
+
+- Grok Build: Grok's native ACP launch ships as a built-in agent, with its own icon and colour in the agent list and Settings, `grok update` plus mise / Homebrew / npm detection like every other agent, and login guidance that follows a custom launch command. Authentication failures are matched on real OAuth wording now, so a message that merely contains "author" no longer tells you to log in.
+- Space handoffs: members pass work to each other through a `space_wake` tool instead of writing `@Leader` in their reply — the handoff carries the task, shows up as a handoff run in the space panel, and is checked against membership, self-wake, hop and chain budgets, cancellation, and the target's queue capacity before it is accepted. Typing `@` yourself routes exactly as before.
+- Space transcript recovery: a Leader reply that only mentions `<dispatch>` keeps its body again. An unclosed dispatch block is recovered only when it is the last opening tag and its payload looks like JSON, and a raw payload no longer leaks into the message bubble.
+- Chat polish: execution plans render as their own card at the top of a turn instead of being folded into the tool timeline, the duplicate changed-file chips at the end of a turn are gone (the turn diff card already lists them), the unlinked project group always sorts to the bottom of the sidebar, and the space composer's `@` completion follows the cursor.
+- Markdown: `@antdv-next/x-markdown` 0.3.1.
+
+### 简体中文
+
+- Grok Build：Grok 原生 ACP 启动方式内置进 Agent 列表，带独立图标与配色，并可像其他 Agent 一样通过 `grok update`、mise、Homebrew 或 npm 检测与升级；登录指引会跟随自定义启动命令。认证失败改为按真实的 OAuth 措辞识别，仅包含 `author` 等无关词时不再误提示需要登录。
+- 空间任务交接：空间成员改用 `space_wake` 工具把任务交给其他成员，不再靠回复正文里的 `@Leader`。交接会携带任务内容、在空间面板中以 handoff 运行记录展示，并在受理前校验成员身份、自唤醒、跳数与链路预算、取消状态以及目标队列容量；手动输入的 `@` 路由保持不变。
+- 空间文本恢复：Leader 只是提到 `<dispatch>` 的回复不再被吞掉正文——仅在未闭合标签是最后一个开标签且内容形似 JSON 时才回收，原始 JSON 也不会再泄漏到消息气泡里。
+- 对话界面细节：执行计划从工具调用时间线中抽出，独立成回合顶部的计划卡片；移除回合底部重复的变更文件标签（回合变更快照已展示）；侧边栏「未关联项目」分组固定排在最后；空间输入框的 `@` 补全改为跟随光标。
+- Markdown：升级 `@antdv-next/x-markdown` 到 0.3.1。
+
 ## 0.0.4
 
 ### English
