@@ -14,6 +14,7 @@ export interface AgentInfo {
   env?: Record<string, string>;
   homepage?: string;
   probe: string;
+  loginCommand?: string;
   /** Available is whether the agent's CLI was found on the PATH. */
   available: boolean;
   /** Resolved is where it was found. */

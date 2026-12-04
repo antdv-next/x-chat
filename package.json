@@ -27,7 +27,7 @@
   "dependencies": {
     "@antdv-next/icons": "^1.0.6",
     "@antdv-next/x": "1.2.9",
-    "@antdv-next/x-markdown": "0.3.0",
+    "@antdv-next/x-markdown": "0.3.1",
     "@antdv-next/x-pro": "^0.0.2",
     "@aora-bot/engine": "^0.3.0",
     "@cc-heart/acp-hub-adapter-claude": "0.0.1",

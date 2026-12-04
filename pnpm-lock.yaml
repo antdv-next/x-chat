@@ -15,8 +15,8 @@ importers:
         specifier: 1.2.9
         version: 1.2.9(antdv-next@1.8.2(vue@3.5.45(typescript@5.9.3)))(vue@3.5.45(typescript@5.9.3))
       '@antdv-next/x-markdown':
-        specifier: 0.3.0
-        version: 0.3.0(vue@3.5.45(typescript@5.9.3))
+        specifier: 0.3.1
+        version: 0.3.1(vue@3.5.45(typescript@5.9.3))
       '@antdv-next/x-pro':
         specifier: ^0.0.2
         version: 0.0.2(vue@3.5.45(typescript@5.9.3))
@@ -179,8 +179,8 @@ packages:
     peerDependencies:
       vue: '>=3.2.0'
 
-  '@antdv-next/x-markdown@0.3.0':
-    resolution: {integrity: sha512-ij+g3y4mUel6gNrWBQFYbf7HKKPOebMIzy23j4u3jAuYmDIzu64/6P2WDEAhYkQA2E+ys2dtD0ipBAMzHwEqZg==}
+  '@antdv-next/x-markdown@0.3.1':
+    resolution: {integrity: sha512-xVqxLVk16TAG/Ew52+HvgtRNfTBSFlVpo1aSITjOXE1aupTh5OqHjpKbu10yZX09mqcfUcSa9fg+B4J1E3kwMg==}
     peerDependencies:
       vue: '>=3.5.0'
 
@@ -2175,7 +2175,7 @@ snapshots:
       '@v-c/util': 1.4.2(vue@3.5.45(typescript@5.9.3))
       vue: 3.5.45(typescript@5.9.3)
 
-  '@antdv-next/x-markdown@0.3.0(vue@3.5.45(typescript@5.9.3))':
+  '@antdv-next/x-markdown@0.3.1(vue@3.5.45(typescript@5.9.3))':
     dependencies:
       dompurify: 3.4.18
       katex: 0.16.47
