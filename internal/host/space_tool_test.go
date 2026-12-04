@@ -1150,3 +1150,54 @@ func TestSpaceSessionClosedDropsPendingHandoffs(t *testing.T) {
 		t.Fatal("session close did not surface the dropped handoff")
 	}
 }
+
+func TestLeadSpaceWakePreservesDispatchDiagnostics(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp := newWakeTestSpace(t, h, api, "agent")
+	sessionID := sp.ActiveSessionID
+	runKey := spaceRunKey(sp.ID, sessionID)
+	run := &spaceRun{
+		runID:     "run-lead",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     spaceLeaderBotID,
+		botName:   "超管",
+		isLead:    true,
+		source:    "lead",
+		chainID:   "chain-1",
+		startedAt: now(),
+		handoffs:  map[string]*spaceHandoff{},
+	}
+	run.textBuf.WriteString("交给你处理\n<dispatch>[{\"to\": \"bot-fe\", \"task\": \"修按钮\"}, {\"to\": \"ghost-bot\", \"task\": \"不存在\"}]</dispatch>")
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+		botID: spaceLeaderBotID, status: "running", pending: map[string]bool{}, activeRun: run,
+	}
+	seedReadySession(rt, "bot-fe")
+	h.spaceMu.Unlock()
+
+	prompts := captureSpacePrompts(t, h)
+	if res := h.requestSpaceWake(spaceWakeRequest{
+		Key: spaceSessionKey(sp.ID, sessionID, spaceLeaderBotID), To: "bot-fe", Reason: "修按钮",
+	}); !res.OK {
+		t.Fatalf("space_wake rejected: %+v", res)
+	}
+	h.finishSpaceRun(sp.ID, sessionID, spaceLeaderBotID, Event{"type": "turn_end", "stopReason": "end_turn"})
+
+	waitSpacePrompt(t, prompts)
+	h.spaceRunWG.Wait()
+
+	foundWarn := false
+	for _, ev := range h.spaces.transcript(runKey) {
+		if ev["type"] == "notice" {
+			if text, _ := ev["text"].(string); strings.Contains(text, "ghost-bot") {
+				foundWarn = true
+				break
+			}
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected invalid dispatch target warning for ghost-bot")
+	}
+}

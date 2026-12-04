@@ -3356,20 +3356,6 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 		if !spOK {
 			return
 		}
-		if len(wokenTargets) > 0 && len(dispatches) > 0 {
-			filtered := dispatches[:0]
-			for _, d := range dispatches {
-				if wokenTargets[d.To] {
-					continue
-				}
-				filtered = append(filtered, d)
-			}
-			dispatches = filtered
-			if len(dispatches) == 0 {
-				h.pumpSpaceQueue(spaceID, sessionID, botID)
-				return
-			}
-		}
 		for _, name := range diag.invalidTargets {
 			h.emitSpace(runKey, Event{
 				"type":  "notice",
@@ -3393,6 +3379,20 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 				"text":  fmt.Sprintf("检测到 %d 个无法解析的 <dispatch> 派发块（JSON 不完整或格式错误），已忽略", diag.malformedBlocks),
 				"t":     now(),
 			})
+		}
+		if len(wokenTargets) > 0 && len(dispatches) > 0 {
+			filtered := dispatches[:0]
+			for _, d := range dispatches {
+				if wokenTargets[d.To] {
+					continue
+				}
+				filtered = append(filtered, d)
+			}
+			dispatches = filtered
+			if len(dispatches) == 0 {
+				h.pumpSpaceQueue(spaceID, sessionID, botID)
+				return
+			}
 		}
 		if len(dispatches) == 0 {
 			if diag.blocks > 0 && diag.unclosedBlocks == 0 && diag.malformedBlocks == 0 {
