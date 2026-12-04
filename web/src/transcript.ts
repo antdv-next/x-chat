@@ -241,6 +241,14 @@ export function userText(blocks: Block[]): string {
     .join("");
 }
 
+/** The composer prepends `/skill` to the prompt it sends; bubbles show the skill as a chip instead. */
+export function splitSkillPrefix(text: string): { skill: string; rest: string } {
+  const lead = text.length - text.trimStart().length;
+  const match = /^\/([\w.-]+)(?=\s|$)/.exec(text.slice(lead));
+  if (!match) return { skill: "", rest: text };
+  return { skill: match[1], rest: text.slice(lead + match[0].length).replace(/^\s+/, "") };
+}
+
 // ------------------------------------------------------ Space (Group Chat) reducer
 
 export type SpaceItem =

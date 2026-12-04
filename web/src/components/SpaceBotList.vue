@@ -21,7 +21,7 @@ import {
   store,
 } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
-import { spaceBotAnswerText, stripSpaceDispatchBlocks, userText, type Segment, type SpaceItem } from "../transcript";
+import { spaceBotAnswerText, splitSkillPrefix, stripSpaceDispatchBlocks, userText, type Segment, type SpaceItem } from "../transcript";
 import type { ConfigSelectOption, SpaceMemberLive } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
@@ -749,7 +749,17 @@ async function onStopAll() {
                       </div>
                     </template>
                     <template #content>
-                      <div class="user-text whitespace-pre-wrap break-words">{{ turn.promptText }}</div>
+                      <div class="flex flex-col gap-1.5">
+                        <div v-if="splitSkillPrefix(turn.promptText).skill" class="xc-skill-chip">
+                          <span class="xc-skill-label mono">
+                            <span class="xc-skill-slash">/</span
+                            ><span class="xc-skill-name">{{ splitSkillPrefix(turn.promptText).skill }}</span>
+                          </span>
+                        </div>
+                        <div v-if="splitSkillPrefix(turn.promptText).rest" class="user-text whitespace-pre-wrap break-words">
+                          {{ splitSkillPrefix(turn.promptText).rest }}
+                        </div>
+                      </div>
                     </template>
                   </Bubble>
                 </div>
