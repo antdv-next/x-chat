@@ -2004,7 +2004,11 @@ async function confirmDeleteSpaceSession() {
                         </Tooltip>
                       </div>
                     </div>
-                    <span v-if="s.preview" class="pl-[18px] text-[10.5px] text-ink-3 truncate">{{ s.preview }}</span>
+                    <span
+                      v-if="s.preview"
+                      class="pl-[18px] text-[10.5px] text-ink-3 truncate transition-opacity duration-120 group-hover/ss:opacity-0"
+                      >{{ s.preview }}</span
+                    >
                   </div>
                 </template>
                 <button
@@ -2079,7 +2083,11 @@ async function confirmDeleteSpaceSession() {
                           </Tooltip>
                         </div>
                       </div>
-                      <span v-if="s.preview" class="pl-[17px] text-[10px] text-ink-3 truncate">{{ s.preview }}</span>
+                      <span
+                        v-if="s.preview"
+                        class="pl-[17px] text-[10px] text-ink-3 truncate transition-opacity duration-120 group-hover/ss:opacity-0"
+                        >{{ s.preview }}</span
+                      >
                     </div>
                   </div>
                 </div>

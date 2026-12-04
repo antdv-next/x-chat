@@ -670,6 +670,7 @@
   color: var(--text-3);
   line-height: 15px;
   min-width: 0;
+  transition: opacity 0.14s var(--ease);
 }
 .xc-convs .conv-sub {
   display: inline-flex;
@@ -763,9 +764,11 @@
 .xc-convs:not(.is-selecting) .antd-conversations-item:hover .st-pill,
 .xc-convs:not(.is-selecting) .antd-conversations-item:hover .st-done-ic,
 .xc-convs:not(.is-selecting) .antd-conversations-item:hover .conv-time,
+.xc-convs:not(.is-selecting) .antd-conversations-item:hover .conv-meta,
 .xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .st-pill,
 .xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .st-done-ic,
-.xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .conv-time {
+.xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .conv-time,
+.xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .conv-meta {
   opacity: 0;
   pointer-events: none;
 }
@@ -1389,6 +1392,19 @@
   align-items: center;
   gap: 1px;
   font-size: 12px;
+}
+.xc-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  height: 21px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: color-mix(in srgb, #6366f1 10%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, #6366f1 22%, var(--border-strong));
+  color: var(--text);
+  font-weight: 530;
+  line-height: 1;
 }
 .xc-skill-slash,
 .xc-skill-tag-project {
