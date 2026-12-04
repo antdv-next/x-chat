@@ -14,8 +14,10 @@
  *
  * stdout carries protocol frames only — logs go to stderr.
  */
+import { randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
-import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
+import { createServer } from "node:http";
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { version } from "../../package.json";
 import {
@@ -24,6 +26,7 @@ import {
   AdapterError,
   type AgentCapabilities,
   type ContentBlock,
+  type McpServer,
   type SessionEvent,
 } from "@cc-heart/acp-hub-core";
 import { CLAUDE_CODE_ACP_DEFAULT } from "@cc-heart/acp-hub-adapter-claude";
@@ -69,6 +72,175 @@ function notify(method: string, params: unknown): void {
 function log(level: string, message: string): void {
   process.stderr.write(`[sidecar] ${level} ${message}\n`);
 }
+
+// --------------------------------------------------- host calls (space tools)
+
+interface HostCall {
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  timer: NodeJS.Timeout;
+}
+
+const hostCalls = new Map<number, HostCall>();
+let hostCallSeq = 0;
+
+/**
+ * Call the Go host and wait for its answer. Used by the MCP bridge because a
+ * tool call needs a synchronous result (member exists? budget left?).
+ */
+function callHost(method: string, params: unknown, timeoutMs = 15000): Promise<unknown> {
+  if (!process.stdout.writable) return Promise.reject(new Error("host channel closed"));
+  const id = ++hostCallSeq;
+  const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+  const timer = setTimeout(() => {
+    hostCalls.delete(id);
+    reject(new Error(`host timeout: ${method}`));
+  }, timeoutMs);
+  hostCalls.set(id, { resolve, reject, timer });
+  send({ id, method, params });
+  return promise;
+}
+
+function settleHostCall(frame: { id?: unknown; result?: unknown; error?: unknown }): void {
+  if (typeof frame.id !== "number") return;
+  const pending = hostCalls.get(frame.id);
+  if (!pending) return;
+  hostCalls.delete(frame.id);
+  clearTimeout(pending.timer);
+  if (frame.error) {
+    let message = "host error";
+    if (typeof frame.error === "object" && frame.error !== null && "message" in frame.error) {
+      const raw = frame.error.message;
+      message = typeof raw === "string" && raw ? raw : message;
+    }
+    pending.reject(new Error(message));
+  } else {
+    pending.resolve(frame.result);
+  }
+}
+
+function rejectHostCalls(reason: string): void {
+  for (const pending of hostCalls.values()) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error(reason));
+  }
+  hostCalls.clear();
+}
+
+interface SpaceMcpBridge {
+  url: string;
+}
+
+let spaceMcpBridge: SpaceMcpBridge | null = null;
+
+// Each space session gets its own bearer token bound to its session key, so a
+// compromised agent cannot post another member's key and spoof a handoff.
+const spaceBridgeTokens = new Map<string, string>(); // token -> key
+const spaceBridgeKeyTokens = new Map<string, string>(); // key -> token
+
+function spaceBridgeToken(key: string): string {
+  let token = spaceBridgeKeyTokens.get(key);
+  if (!token) {
+    token = randomBytes(24).toString("hex");
+    spaceBridgeKeyTokens.set(key, token);
+    spaceBridgeTokens.set(token, key);
+  }
+  return token;
+}
+
+/**
+ * Loopback endpoint the `--space-mcp` child posts tool calls to. It forwards
+ * them to the host, which owns membership, chain budgets and queueing.
+ */
+function startSpaceMcpBridge(): Promise<void> {
+  const { promise, resolve: resolvePromise, reject } = Promise.withResolvers<void>();
+  const server = createServer((req, res) => {
+    const reply = (status: number, body: unknown) => {
+      if (res.writableEnded) return;
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+    if (req.method !== "POST" || req.url !== "/space-wake") {
+      reply(404, { ok: false, error: "not found" });
+      return;
+    }
+    const authorization = req.headers.authorization;
+    const token = authorization?.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : "";
+    const boundKey = spaceBridgeTokens.get(token);
+    if (!boundKey) {
+      reply(401, { ok: false, error: "unauthorized" });
+      return;
+    }
+    let body = "";
+    let tooLarge = false;
+    req.setEncoding("utf8");
+    req.on("data", (chunk: string) => {
+      if (tooLarge) return;
+      body += chunk;
+      if (body.length > 64 * 1024) {
+        tooLarge = true;
+        body = "";
+        reply(413, { ok: false, error: "payload too large" });
+      }
+    });
+    req.on("end", () => {
+      if (tooLarge) return;
+      let raw: unknown;
+      try {
+        raw = JSON.parse(body);
+      } catch {
+        reply(400, { ok: false, error: "invalid JSON" });
+        return;
+      }
+      if (!raw || typeof raw !== "object") {
+        reply(400, { ok: false, error: "invalid JSON object" });
+        return;
+      }
+      const key = "key" in raw && typeof raw.key === "string" ? raw.key : "";
+      const to = "to" in raw && typeof raw.to === "string" ? raw.to : "";
+      const reason = "reason" in raw && typeof raw.reason === "string" ? raw.reason : "";
+      if (key && key !== boundKey) {
+        reply(403, { ok: false, error: "token 与空间会话不匹配" });
+        return;
+      }
+      callHost(spaceWakeTool, { key: boundKey, to, reason }).then(
+        (result) => reply(200, result ?? { ok: false, error: "empty host result" }),
+        (error: unknown) =>
+          reply(200, { ok: false, error: error instanceof Error ? error.message : String(error) }),
+      );
+    });
+  });
+  server.on("error", reject);
+  server.listen(0, "127.0.0.1", () => {
+    const address = server.address();
+    if (address && typeof address === "object") {
+      spaceMcpBridge = { url: `http://127.0.0.1:${address.port}/space-wake` };
+    }
+    resolvePromise();
+  });
+  return promise;
+}
+
+/** MCP stdio config handed to every space session; empty elsewhere. */
+function spaceMcpServers(key: string): McpServer[] {
+  if (!key.startsWith("space:") || !spaceMcpBridge) return [];
+  const script = process.argv[1] ? resolve(process.argv[1]) : "";
+  if (!script) return [];
+  return [
+    {
+      name: "x-chat-space",
+      command: process.execPath,
+      args: [script, "--space-mcp"],
+      env: [
+        { name: "XCHAT_MCP_URL", value: spaceMcpBridge.url },
+        { name: "XCHAT_MCP_TOKEN", value: spaceBridgeToken(key) },
+        { name: "XCHAT_SPACE_KEY", value: key },
+      ],
+    },
+  ];
+}
+
+const spaceWakeTool = "space_wake";
 
 // ----------------------------------------------------------------- catalog
 
@@ -747,10 +919,15 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
 
     let session: AcpSession;
     let resumed = false;
+    const mcpServers = spaceMcpServers(key);
+    const sessionOptions = mcpServers.length ? { cwd, mcpServers } : { cwd };
     try {
       if (resumeId && caps.supportsLoad) {
         try {
-          session = (await adapter.createSession({ cwd, resumeSessionId: resumeId })) as AcpSession;
+          session = (await adapter.createSession({
+            ...sessionOptions,
+            resumeSessionId: resumeId,
+          })) as AcpSession;
           resumed = true;
         } catch (error) {
           const detail =
@@ -762,10 +939,10 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
                 })
               : String(error);
           log("warn", `${agent.id}: session/load ${resumeId} failed, starting fresh: ${detail}`);
-          session = (await adapter.createSession({ cwd })) as AcpSession;
+          session = (await adapter.createSession(sessionOptions)) as AcpSession;
         }
       } else {
-        session = (await adapter.createSession({ cwd })) as AcpSession;
+        session = (await adapter.createSession(sessionOptions)) as AcpSession;
       }
     } catch (error) {
       if (!adapter.rawConnection?.isConnected) adapters.delete(agentKey);
@@ -1052,17 +1229,133 @@ function errorFrame(id: number, error: unknown) {
   return { id, error: { message: bounded, code: errorCode(error) } };
 }
 
-function serve(): void {
+const spaceWakeToolDef = {
+  name: spaceWakeTool,
+  description:
+    "把当前任务移交给协作空间里的另一个成员或超管，并唤醒它继续处理。只在确实需要对方接手/确认时调用；目标用花名册里的 botId。正文里的 @名字只用于展示，不会唤醒任何人。",
+  inputSchema: {
+    type: "object",
+    properties: {
+      to: { type: "string", description: "目标成员的 botId（见花名册 ROSTER.md），或唯一的成员名称" },
+      reason: { type: "string", description: "为什么移交，以及对方需要做什么" },
+    },
+    required: ["to", "reason"],
+    additionalProperties: false,
+  },
+};
+
+/**
+ * Minimal MCP stdio server (`sidecar.mjs --space-mcp`). It is spawned by the
+ * agent via ACP `mcpServers`; every tool call is forwarded to the loopback
+ * bridge, which asks the Go host to validate and route it.
+ */
+function runSpaceMcp(): void {
+  const url = process.env.XCHAT_MCP_URL ?? "";
+  const token = process.env.XCHAT_MCP_TOKEN ?? "";
+  const key = process.env.XCHAT_SPACE_KEY ?? "";
+  const write = (frame: unknown) => process.stdout.write(`${JSON.stringify(frame)}\n`);
+  const respond = (id: unknown, result: unknown) => write({ jsonrpc: "2.0", id, result });
+  const fail = (id: unknown, code: number, message: string) =>
+    write({ jsonrpc: "2.0", id, error: { code, message } });
+
+  const toolError = (id: unknown, message: string) =>
+    respond(id, { content: [{ type: "text", text: message }], isError: true });
+
+  const callTool = async (id: unknown, params: Record<string, unknown> | undefined) => {
+    if (params?.name !== spaceWakeTool) {
+      fail(id, -32602, `unknown tool ${String(params?.name ?? "")}`);
+      return;
+    }
+    const rawArgs = params.arguments;
+    const args = rawArgs && typeof rawArgs === "object" ? (rawArgs as Record<string, unknown>) : {};
+    const to = typeof args.to === "string" ? args.to.trim() : "";
+    const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+    if (!to || !reason) {
+      toolError(id, "space_wake 需要 to 和 reason");
+      return;
+    }
+    if (!url || !token || !key) {
+      toolError(id, "space_wake 未配置：这份会话没有接上宿主");
+      return;
+    }
+    try {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+        body: JSON.stringify({ key, to, reason }),
+        signal: AbortSignal.timeout(15000),
+      });
+      const data: unknown = await res.json();
+      let ok = false;
+      if (typeof data === "object" && data !== null && "ok" in data) {
+        ok = data.ok === true;
+      }
+      respond(id, { content: [{ type: "text", text: JSON.stringify(data) }], isError: !ok });
+    } catch (error) {
+      toolError(id, error instanceof Error ? error.message : String(error));
+    }
+  };
+
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
   lines.on("line", (line) => {
     if (!line.trim()) return;
-    let request: Request;
+    let raw: unknown;
     try {
-      request = JSON.parse(line) as Request;
+      raw = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!raw || typeof raw !== "object") return;
+    if (!("method" in raw) || typeof raw.method !== "string") return;
+    if (!("id" in raw) || (typeof raw.id !== "number" && typeof raw.id !== "string")) return; // notifications need no answer
+    const id = raw.id;
+    const params =
+      "params" in raw && raw.params && typeof raw.params === "object"
+        ? (raw.params as Record<string, unknown>)
+        : undefined;
+    switch (raw.method) {
+      case "initialize": {
+        const requested = typeof params?.protocolVersion === "string" ? params.protocolVersion : "2024-11-05";
+        respond(id, {
+          protocolVersion: requested,
+          capabilities: { tools: {} },
+          serverInfo: { name: "x-chat-space", version },
+        });
+        return;
+      }
+      case "tools/list":
+        respond(id, { tools: [spaceWakeToolDef] });
+        return;
+      case "tools/call":
+        void callTool(id, params);
+        return;
+      case "ping":
+        respond(id, {});
+        return;
+      default:
+        fail(id, -32601, `unknown method ${raw.method}`);
+    }
+  });
+  lines.on("close", () => process.exit(0));
+}
+
+async function serve(): Promise<void> {
+  await startSpaceMcpBridge();
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+  lines.on("line", (line) => {
+    if (!line.trim()) return;
+    let frame: { id?: unknown; method?: unknown; params?: unknown; result?: unknown; error?: unknown };
+    try {
+      frame = JSON.parse(line) as typeof frame;
     } catch {
       log("error", `bad frame: ${line.slice(0, 200)}`);
       return;
     }
+    if (typeof frame.method !== "string") {
+      settleHostCall(frame);
+      return;
+    }
+    const request = frame as Request;
     const handler = methods[request.method];
     if (!handler) {
       send({ id: request.id, error: { message: `unknown method ${request.method}`, code: "unknown" } });
@@ -1075,14 +1368,17 @@ function serve(): void {
   });
   // The host going away (stdin closed) takes every agent process with it.
   lines.on("close", () => {
+    rejectHostCalls("host closed");
     void disposeAll().finally(() => process.exit(0));
   });
   for (const signal of ["SIGTERM", "SIGINT"] as const) {
     process.on(signal, () => {
+      rejectHostCalls("sidecar stopped");
       void disposeAll().finally(() => process.exit(0));
     });
   }
   notify("ready", { version, node: process.version });
 }
 
-serve();
+if (process.argv.includes("--space-mcp")) runSpaceMcp();
+else void serve();

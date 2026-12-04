@@ -1,11 +1,14 @@
 package host
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func newTestSpaceHost(t *testing.T) (*Host, *API) {
@@ -44,6 +47,47 @@ func newTestSpaceHost(t *testing.T) (*Host, *API) {
 		h.Close()
 	})
 	return h, NewAPI(h)
+}
+
+func captureSpacePrompts(t *testing.T, h *Host) chan map[string]any {
+	t.Helper()
+	reader, writer := io.Pipe()
+	sc := &sidecarProc{
+		stdin:   writer,
+		pending: map[int64]chan rpcResponse{},
+		dead:    make(chan struct{}),
+	}
+	prompts := make(chan map[string]any, 16)
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		for scanner.Scan() {
+			var f frame
+			if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
+				continue
+			}
+			var params map[string]any
+			_ = json.Unmarshal(f.Params, &params)
+			prompts <- params
+			sc.mu.Lock()
+			ch := sc.pending[f.ID]
+			delete(sc.pending, f.ID)
+			sc.mu.Unlock()
+			if ch != nil {
+				ch <- rpcResponse{Result: json.RawMessage(`{}`)}
+			}
+		}
+	}()
+	h.scMu.Lock()
+	h.sc = sc
+	h.scMu.Unlock()
+	t.Cleanup(func() {
+		h.scMu.Lock()
+		h.sc = nil
+		h.scMu.Unlock()
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	return prompts
 }
 
 func TestSpaceFilesInitAndRosterAutoSync(t *testing.T) {
@@ -165,6 +209,27 @@ func TestParseSpaceMentions(t *testing.T) {
 	// No mentions -> nil
 	if got3 := parseSpaceMentions("大家觉得这个方案怎么样？", bots); len(got3) != 0 {
 		t.Fatalf("expected no mentions, got %+v", got3)
+	}
+}
+
+func TestLowerSpaceTextOffsets(t *testing.T) {
+	for _, text := range []string{
+		"@超管 请看",
+		"Ⱥİ mixed CASE @超管",
+		"坏字节 \xff @超管",
+	} {
+		lower, offsets := lowerSpaceText(text)
+		if want := strings.ToLower(text); lower != want {
+			t.Fatalf("lowerSpaceText(%q) = %q, want %q", text, lower, want)
+		}
+		if len(offsets) != len(lower)+1 {
+			t.Fatalf("lowerSpaceText(%q) returned %d offsets for %d lower bytes", text, len(offsets), len(lower))
+		}
+		for i, off := range offsets {
+			if off < 0 || off > len(text) || (off < len(text) && !utf8.RuneStart(text[off])) {
+				t.Fatalf("lowerSpaceText(%q) offset %d = %d is not a rune start in the original text", text, i, off)
+			}
+		}
 	}
 }
 

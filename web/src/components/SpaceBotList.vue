@@ -106,6 +106,17 @@ const inspectTurns = computed<InspectTurn[]>(() => {
       continue;
     }
 
+    if (it.source === "handoff") {
+      out.push({
+        run: it,
+        promptText: it.task || "成员通过 space_wake 请求你接手",
+        promptFrom: "system",
+        promptSenderName: it.dispatchedBy || "空间成员",
+        promptTime: it.startedAt,
+      });
+      continue;
+    }
+
     if (it.source === "callback") {
       out.push({
         run: it,

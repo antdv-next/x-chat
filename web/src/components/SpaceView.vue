@@ -611,6 +611,8 @@ function sourceLabel(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
       return "回复 @你";
     case "dispatch":
       return run.dispatchedBy ? `回复 @${run.dispatchedBy}` : "回复 @超管";
+    case "handoff":
+      return "接手成员任务";
     case "callback":
       return "汇总汇报";
     case "summarize":
@@ -1273,12 +1275,12 @@ async function confirmDelete() {
 
                   <template #content>
                     <div class="min-w-0">
-                      <!-- Dispatched Task Context Quote -->
+                      <!-- Dispatched / handed-off Task Context Quote -->
                       <div
-                        v-if="item.source === 'dispatch' && item.task"
+                        v-if="(item.source === 'dispatch' || item.source === 'handoff') && item.task"
                         class="mb-2 pl-2.5 py-1 border-0 border-l-[3px] border-solid border-l-line-strong bg-hover/40 rounded-r-[6px] text-[12px] text-ink-2 leading-relaxed"
                       >
-                        <span class="text-ink-3 fw-540">指派任务：</span>{{ item.task }}
+                        <span class="text-ink-3 fw-540">{{ item.source === 'handoff' ? '移交任务：' : '指派任务：' }}</span>{{ item.task }}
                       </div>
 
                       <!-- Segments: Process (click -> Bot detail dialog), Markdown Text, Plans, Dispatches, Permissions -->

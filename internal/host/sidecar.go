@@ -33,6 +33,28 @@ type sidecarProc struct {
 	pending map[int64]chan rpcResponse
 	dead    chan struct{}
 	err     error
+	// onCall answers sidecar-initiated requests (id + method). It must never
+	// block on the sidecar itself.
+	onCall func(method string, params json.RawMessage) (any, error)
+}
+
+// answer executes one sidecar-initiated call and writes the response frame.
+func (p *sidecarProc) answer(id int64, method string, params json.RawMessage) {
+	resp := map[string]any{"id": id}
+	if p.onCall == nil {
+		resp["error"] = map[string]any{"message": "host does not handle " + method, "code": "unsupported"}
+	} else if result, err := p.onCall(method, params); err != nil {
+		resp["error"] = map[string]any{"message": err.Error(), "code": "host_error"}
+	} else {
+		resp["result"] = result
+	}
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return
+	}
+	p.writeMu.Lock()
+	_, _ = p.stdin.Write(append(b, '\n'))
+	p.writeMu.Unlock()
 }
 
 type rpcResponse struct {
@@ -79,7 +101,7 @@ func sidecarScript(cacheDir string) (string, error) {
 	return path, os.Rename(tmp, path)
 }
 
-func startSidecar(node, script string, env []string, onNotify func(method string, params json.RawMessage)) (*sidecarProc, error) {
+func startSidecar(node, script string, env []string, onNotify func(method string, params json.RawMessage), onCall func(method string, params json.RawMessage) (any, error)) (*sidecarProc, error) {
 	cmd := execCmd(node, script)
 	cmd.Env = env
 	cmd.Stderr = os.Stderr
@@ -100,6 +122,7 @@ func startSidecar(node, script string, env []string, onNotify func(method string
 		stdin:   stdin,
 		pending: map[int64]chan rpcResponse{},
 		dead:    make(chan struct{}),
+		onCall:  onCall,
 	}
 	ready := make(chan struct{})
 	var readyOnce sync.Once
@@ -124,6 +147,12 @@ func startSidecar(node, script string, env []string, onNotify func(method string
 			}
 			if f.Method == "ready" {
 				readyOnce.Do(func() { close(ready) })
+				continue
+			}
+			if f.ID != 0 {
+				// The sidecar can call back into the host (e.g. an MCP tool
+				// requesting a space handoff) and needs a synchronous answer.
+				go p.answer(f.ID, f.Method, f.Params)
 				continue
 			}
 			onNotify(f.Method, f.Params)
