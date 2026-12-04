@@ -49,7 +49,7 @@ func (r spaceWakeResult) fail(format string, args ...any) spaceWakeResult {
 // roster. botId is exact; a display name must be unique. The Leader is a valid
 // target in both dedicated-agent and member-bot modes.
 func (h *Host) resolveSpaceWakeTarget(sp Space, to string) (Bot, bool) {
-	to = strings.TrimSpace(to)
+	to = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(to), "@"))
 	if to == "" {
 		return Bot{}, false
 	}
@@ -161,7 +161,7 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 		h.spaceMu.Unlock()
 		return spaceWakeResult{}.fail("你在批量派发中执行；请把结论写进回复，超管会收到汇总")
 	}
-	if run.cancelGen != rt.cancelGen {
+	if run.cancelGen != rt.cancelGen || run.cancelled {
 		h.spaceMu.Unlock()
 		return spaceWakeResult{}.fail("本轮协作已被取消，移交未生效")
 	}

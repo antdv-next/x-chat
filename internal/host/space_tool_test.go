@@ -600,7 +600,7 @@ func TestSpaceMcpShim(t *testing.T) {
 	}()
 
 	reader := bufio.NewReader(stdout)
-	roundTrip := func(id int, method string, params any) map[string]any {
+	roundTrip := func(id any, method string, params any) map[string]any {
 		req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 		if _, err := stdin.Write(append(req, '\n')); err != nil {
 			t.Fatal(err)
@@ -646,6 +646,164 @@ func TestSpaceMcpShim(t *testing.T) {
 	callResult, _ := call["result"].(map[string]any)
 	if callResult["isError"] == true {
 		t.Fatalf("tool reported an error: %+v", call)
+	}
+
+	// JSON-RPC 2.0 / MCP clients may also use string request IDs.
+	strPing := roundTrip("req-str-1", "ping", map[string]any{})
+	if strPing["id"] != "req-str-1" || strPing["error"] != nil {
+		t.Fatalf("string-id ping failed: %+v", strPing)
+	}
+}
+
+func TestResolveSpaceWakeTargetStripsLeadingAt(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp := newWakeTestSpace(t, h, api, "agent")
+
+	if got, ok := h.resolveSpaceWakeTarget(sp, "@bot-qa"); !ok || got.ID != "bot-qa" {
+		t.Fatalf("resolve @bot-qa = (%+v, %v), want bot-qa", got, ok)
+	}
+	if got, ok := h.resolveSpaceWakeTarget(sp, " @超管 "); !ok || got.ID != spaceLeaderBotID {
+		t.Fatalf("resolve @超管 = (%+v, %v), want %s", got, ok, spaceLeaderBotID)
+	}
+	if _, ok := h.resolveSpaceWakeTarget(sp, "@"); ok {
+		t.Fatalf("bare @ should not resolve")
+	}
+}
+
+func TestSpaceWakeLateCallRejectedAfterSingleBotCancel(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp := newWakeTestSpace(t, h, api, "agent")
+	sessionID := sp.ActiveSessionID
+	runKey := spaceRunKey(sp.ID, sessionID)
+	run := &spaceRun{
+		runID:     "run-worker",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     "bot-fe",
+		botName:   "前端",
+		source:    "mention",
+		chainID:   "chain-1",
+		startedAt: now(),
+		handoffs:  map[string]*spaceHandoff{},
+	}
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions["bot-fe"] = &spaceMemberSession{
+		botID: "bot-fe", status: "running", pending: map[string]bool{}, activeRun: run,
+	}
+	seedReadySession(rt, spaceLeaderBotID)
+	h.spaceMu.Unlock()
+
+	prompts := captureSpacePrompts(t, h)
+	h.finishSpaceRun(sp.ID, sessionID, "bot-fe", Event{"type": "turn_end", "stopReason": "cancelled"})
+
+	res := h.requestSpaceWake(spaceWakeRequest{
+		Key: spaceSessionKey(sp.ID, sessionID, "bot-fe"), To: "超管", Reason: "迟到的移交",
+	})
+	if res.OK {
+		t.Fatalf("late space_wake after single-bot cancel should be rejected: %+v", res)
+	}
+	h.spaceRunWG.Wait()
+	select {
+	case params := <-prompts:
+		t.Fatalf("cancelled run woke target via late call: %+v", params)
+	default:
+	}
+}
+
+func TestSpaceCancelledRunPumpsQueuedFollowUp(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp := newWakeTestSpace(t, h, api, "agent")
+	sessionID := sp.ActiveSessionID
+	runKey := spaceRunKey(sp.ID, sessionID)
+	run := &spaceRun{
+		runID:     "run-worker",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     "bot-fe",
+		botName:   "前端",
+		source:    "mention",
+		chainID:   "chain-1",
+		startedAt: now(),
+		handoffs:  map[string]*spaceHandoff{},
+	}
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions["bot-fe"] = &spaceMemberSession{
+		botID: "bot-fe", status: "running", acpSessionID: "acp-bot-fe", pending: map[string]bool{}, activeRun: run,
+		queue: []*spaceInvoke{
+			{
+				spaceID: sp.ID, sessionID: sessionID, botID: "bot-fe", runID: "run-next",
+				source: "mention", instruction: "新任务", expectedCancelGen: currentSpaceCancelGen, chainID: "chain-2",
+			},
+		},
+	}
+	h.spaceMu.Unlock()
+
+	prompts := captureSpacePrompts(t, h)
+	h.finishSpaceRun(sp.ID, sessionID, "bot-fe", Event{"type": "turn_end", "stopReason": "cancelled"})
+
+	select {
+	case params := <-prompts:
+		if params["key"] != spaceSessionKey(sp.ID, sessionID, "bot-fe") {
+			t.Fatalf("unexpected prompt key: %v", params["key"])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("queued follow-up was not pumped after cancelled run")
+	}
+	h.spaceRunWG.Wait()
+}
+
+func TestLeadSpaceWakeDeduplicatesSameTargetDispatch(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp := newWakeTestSpace(t, h, api, "agent")
+	sessionID := sp.ActiveSessionID
+	runKey := spaceRunKey(sp.ID, sessionID)
+	run := &spaceRun{
+		runID:     "run-lead",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     spaceLeaderBotID,
+		botName:   "超管",
+		isLead:    true,
+		source:    "lead",
+		chainID:   "chain-1",
+		startedAt: now(),
+		handoffs:  map[string]*spaceHandoff{},
+	}
+	run.textBuf.WriteString("交给你处理\n<dispatch>[{\"to\": \"bot-fe\", \"task\": \"修按钮\"}]</dispatch>")
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+		botID: spaceLeaderBotID, status: "running", pending: map[string]bool{}, activeRun: run,
+	}
+	seedReadySession(rt, "bot-fe")
+	h.spaceMu.Unlock()
+
+	prompts := captureSpacePrompts(t, h)
+	if res := h.requestSpaceWake(spaceWakeRequest{
+		Key: spaceSessionKey(sp.ID, sessionID, spaceLeaderBotID), To: "bot-fe", Reason: "修按钮",
+	}); !res.OK {
+		t.Fatalf("space_wake rejected: %+v", res)
+	}
+	h.finishSpaceRun(sp.ID, sessionID, spaceLeaderBotID, Event{"type": "turn_end", "stopReason": "end_turn"})
+
+	select {
+	case params := <-prompts:
+		if params["key"] != spaceSessionKey(sp.ID, sessionID, "bot-fe") {
+			t.Fatalf("unexpected prompt key: %v", params["key"])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("bot-fe was not woken")
+	}
+	h.spaceRunWG.Wait()
+
+	h.spaceMu.Lock()
+	queued := len(rt.sessions["bot-fe"].queue)
+	batches := len(rt.batches)
+	h.spaceMu.Unlock()
+	if queued != 0 || batches != 0 {
+		t.Fatalf("duplicate dispatch leaked: queued=%d batches=%d", queued, batches)
 	}
 }
 

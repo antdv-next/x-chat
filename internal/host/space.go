@@ -849,6 +849,7 @@ type spaceRun struct {
 	triggerSeq  int64
 	extraBlocks []Block
 	cancelGen   int
+	cancelled   bool
 }
 
 type spaceDispatchResult struct {
@@ -3176,6 +3177,7 @@ func (h *Host) spaceAgentEvents(spaceID, sessionID, botID string, events []Event
 
 func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	runKey := spaceRunKey(spaceID, sessionID)
+	stopReason, _ := turnEnd["stopReason"].(string)
 	h.spaceMu.Lock()
 	rt := h.spaceRuntimes[runKey]
 	var run *spaceRun
@@ -3188,6 +3190,9 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 			sess.activeRun = nil
 			if run != nil {
 				run.endedAt = now()
+				if stopReason == "cancelled" || run.cancelGen != curCancelGen {
+					run.cancelled = true
+				}
 				sess.lastRun = run
 				// Consume every space_wake accepted during this run in the same
 				// critical section that retires it, so a concurrent late tool
@@ -3216,7 +3221,6 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 		return
 	}
 
-	stopReason, _ := turnEnd["stopReason"].(string)
 	errMsg, _ := turnEnd["error"].(string)
 	durationMs := int64(0)
 	if run.startedAt > 0 {
@@ -3271,8 +3275,9 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	}
 	h.pushSpaceLive(spaceID, sessionID)
 
-	// If cancelled globally, do not orchestrate further hops.
+	// If cancelled globally or manually stopped, do not orchestrate further hops.
 	if run.cancelGen != curCancelGen || stopReason == "cancelled" {
+		h.pumpSpaceQueue(spaceID, sessionID, botID)
 		return
 	}
 
@@ -3306,6 +3311,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	// space_wake is an explicit tool call, so hand off regardless of how the
 	// turn ended (max_tokens included). Cancelled/stale runs returned above and
 	// never reach this point. Batch workers report through completeBatchWorker.
+	wokenTargets := map[string]bool{}
 	if len(handoffs) > 0 {
 		if sp, ok := h.spaces.get(spaceID); ok {
 			for _, ho := range handoffs {
@@ -3319,6 +3325,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 					})
 					continue
 				}
+				wokenTargets[target.ID] = true
 				h.launchSpaceHandoff(run, ho, target, cleanOutput, errMsg)
 			}
 		}
@@ -3331,6 +3338,20 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 			return
 		}
 		dispatches, diag := parseSpaceDispatches(rawOutput, sp, h.getSettings().Bots)
+		if len(wokenTargets) > 0 && len(dispatches) > 0 {
+			filtered := dispatches[:0]
+			for _, d := range dispatches {
+				if wokenTargets[d.To] {
+					continue
+				}
+				filtered = append(filtered, d)
+			}
+			dispatches = filtered
+			if len(dispatches) == 0 {
+				h.pumpSpaceQueue(spaceID, sessionID, botID)
+				return
+			}
+		}
 		for _, name := range diag.invalidTargets {
 			h.emitSpace(runKey, Event{
 				"type":  "notice",

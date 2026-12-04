@@ -1285,7 +1285,7 @@ function runSpaceMcp(): void {
     }
     if (!raw || typeof raw !== "object") return;
     if (!("method" in raw) || typeof raw.method !== "string") return;
-    if (!("id" in raw) || typeof raw.id !== "number") return; // notifications need no answer
+    if (!("id" in raw) || (typeof raw.id !== "number" && typeof raw.id !== "string")) return; // notifications need no answer
     const id = raw.id;
     const params =
       "params" in raw && raw.params && typeof raw.params === "object"
