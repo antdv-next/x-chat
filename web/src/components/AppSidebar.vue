@@ -54,6 +54,7 @@ import { stateForLiveStatus } from "../botAvatar";
 import type { Meta, Space, SpaceSession } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import SpaceAvatarStack, { type SpaceStackAvatar } from "./SpaceAvatarStack.vue";
 
 addCollection(rawLucide as unknown as IconifyJSON);
 
@@ -1193,6 +1194,18 @@ function spaceHasStatusDot(sp: Space): boolean {
   return (sp.pending ?? 0) > 0 || sp.status === "running" || spaceOutcomeOf(sp) === "unseen";
 }
 
+function spaceStackAvatars(sp: Space): SpaceStackAvatar[] {
+  const out: SpaceStackAvatar[] = [];
+  if (sp.leaderMode === "agent" || (!sp.leaderMode && Boolean(sp.leaderAgentId))) {
+    out.push({ avatar: sp.leaderAvatar, name: sp.leaderName || "Leader" });
+  }
+  for (const bid of sp.memberBotIds) {
+    const bot = botById(bid);
+    out.push({ avatar: bot?.avatar, name: bot?.name || bid });
+  }
+  return out;
+}
+
 function spaceNamePadClass(sp: Space): string {
   if (openSpaceMenuId.value === sp.id) return "!pr-[42px]";
   const hasDot = spaceHasStatusDot(sp);
@@ -1856,29 +1869,7 @@ async function confirmDeleteSpaceSession() {
                 />
               </span>
 
-              <div class="flex items-center -space-x-[5px] flex-none">
-                <BotAvatar
-                  v-if="sp.leaderMode === 'agent' || (!sp.leaderMode && Boolean(sp.leaderAgentId))"
-                  :avatar="sp.leaderAvatar"
-                  :name="sp.leaderName || 'Leader'"
-                  :size="18"
-                  class="rounded-full border border-solid border-[var(--bg)]"
-                />
-                <BotAvatar
-                  v-for="bid in sp.memberBotIds.slice(0, 3)"
-                  :key="bid"
-                  :avatar="botById(bid)?.avatar"
-                  :name="botById(bid)?.name || bid"
-                  :size="18"
-                  class="rounded-full border border-solid border-[var(--bg)]"
-                />
-                <span
-                  v-if="sp.memberBotIds.length > 3"
-                  class="w-[18px] h-[18px] rounded-full border border-solid border-[var(--bg)] bg-active text-ink-2 text-[9px] font-mono inline-grid place-items-center"
-                >
-                  +{{ sp.memberBotIds.length - 3 }}
-                </span>
-              </div>
+              <SpaceAvatarStack :avatars="spaceStackAvatars(sp)" :max="3" :size="20" />
 
               <span
                 class="flex-1 min-w-0 truncate text-[12.5px] fw-600 group-hover/sp:pr-[42px] group-focus-within/sp:pr-[42px]"
