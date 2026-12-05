@@ -268,6 +268,17 @@ func (s *store) materializeLocked(id string) []Event {
 	return ev
 }
 
+// materializeForFlushLocked snapshots a dirty transcript without touching its
+// LRU position. Counting the flush pass as an access would reorder evOrder by
+// map iteration order and evict an arbitrary conversation.
+func (s *store) materializeForFlushLocked(id string) []Event {
+	ev := s.loadWithTouchLocked(id, false)
+	if st := s.streams[id]; st != nil {
+		st.materialize(ev)
+	}
+	return ev
+}
+
 func (s *store) transcript(id string) []Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -275,8 +286,14 @@ func (s *store) transcript(id string) []Event {
 }
 
 func (s *store) loadLocked(id string) []Event {
+	return s.loadWithTouchLocked(id, true)
+}
+
+func (s *store) loadWithTouchLocked(id string, touch bool) []Event {
 	if ev, ok := s.events[id]; ok {
-		s.touchEventLocked(id)
+		if touch {
+			s.touchEventLocked(id)
+		}
 		return ev
 	}
 	var ev []Event
@@ -347,7 +364,7 @@ func (s *store) flushPending(generation uint64) {
 			needIndex = true
 			continue
 		}
-		ev := s.materializeLocked(id)
+		ev := s.materializeForFlushLocked(id)
 		snaps[id] = flushSnapshot{events: append([]Event(nil), ev...)}
 	}
 	if needIndex {

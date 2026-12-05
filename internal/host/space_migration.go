@@ -528,10 +528,9 @@ func validateSpaceMigrationGroup(group spaceMigrationGroup) error {
 func groupSpaceMigrationEvents(root string, artifacts *spaceArtifactStore, source []Event, manifest *SpaceSessionManifest) ([]spaceMigrationGroup, error) {
 	var groups []spaceMigrationGroup
 	groupIndex := map[string]int{}
-	runItems := map[string]int{}
 	toolIDs := map[string]string{}
 	permissionIDs := map[string]string{}
-	lastByRun := map[string]Event{}
+	lastByItem := map[string]Event{}
 	usedIDs := map[string]string{}
 	for i, original := range source {
 		// externalizeSpaceToolEvent must see rawInput/rawOutput before the
@@ -549,35 +548,12 @@ func groupSpaceMigrationEvents(root string, artifacts *spaceArtifactStore, sourc
 			seq = int64(i + 1)
 		}
 		event["seq"] = seq
-		event["eventId"] = spaceMigrationEventID(event, seq, lastByRun, toolIDs, permissionIDs, usedIDs)
-		lastByRun[spaceString(event, "runId")] = event
+		itemID := spaceMigrationItemID(event, seq)
+		event["eventId"] = spaceMigrationEventID(event, seq, itemID, lastByItem, toolIDs, permissionIDs, usedIDs)
+		lastByItem[itemID] = event
 
 		eventType := spaceEventType(event)
 		runID := spaceString(event, "runId")
-		itemID := ""
-		switch {
-		case eventType == "user_message":
-			itemID = spaceString(event, "id")
-			if itemID == "" {
-				itemID = fmt.Sprintf("user-%d", seq)
-				event["id"] = itemID
-			}
-		case eventType == "bot_run_start":
-			itemID = runID
-		case (eventType == "notice" || eventType == "agent_error") && runID == "":
-			itemID = spaceString(event, "id")
-			if itemID == "" {
-				itemID = fmt.Sprintf("notice-%d", seq)
-				event["id"] = itemID
-			}
-		case runID != "":
-			itemID = runID
-		default:
-			itemID = fmt.Sprintf("system-%d", seq)
-		}
-		if itemID == "" {
-			return nil, errors.New("space migration event has no item identity")
-		}
 		index, ok := groupIndex[itemID]
 		if !ok {
 			kind := "notice"
@@ -585,7 +561,6 @@ func groupSpaceMigrationEvents(root string, artifacts *spaceArtifactStore, sourc
 				kind = "user"
 			} else if runID != "" || eventType == "bot_run_start" {
 				kind = "bot_run"
-				runItems[runID] = len(groups)
 			}
 			groups = append(groups, spaceMigrationGroup{item: SpaceIndexItem{
 				ItemID: itemID, Kind: kind, SeqStart: seq, SeqEnd: seq,
@@ -604,10 +579,41 @@ func groupSpaceMigrationEvents(root string, artifacts *spaceArtifactStore, sourc
 	return groups, nil
 }
 
+// spaceMigrationItemID mirrors applyEventLocked's item assignment. An
+// identity-less delta must still get its own item; reusing the previous event
+// id across items would fold unrelated text.
+func spaceMigrationItemID(event Event, seq int64) string {
+	eventType := spaceEventType(event)
+	runID := spaceString(event, "runId")
+	switch {
+	case eventType == "user_message":
+		itemID := spaceString(event, "id")
+		if itemID == "" {
+			itemID = fmt.Sprintf("user-%d", seq)
+			event["id"] = itemID
+		}
+		return itemID
+	case eventType == "bot_run_start" && runID != "":
+		return runID
+	case (eventType == "notice" || eventType == "agent_error") && runID == "":
+		itemID := spaceString(event, "id")
+		if itemID == "" {
+			itemID = fmt.Sprintf("notice-%d", seq)
+			event["id"] = itemID
+		}
+		return itemID
+	case runID != "":
+		return runID
+	default:
+		return fmt.Sprintf("system-%d", seq)
+	}
+}
+
 // spaceMigrationEventID mirrors spaceIdentityFromEvents, including its
 // backwards run boundary for deltas, while using indexes to avoid quadratic
-// scans of large legacy transcripts.
-func spaceMigrationEventID(event Event, seq int64, lastByRun map[string]Event, toolIDs, permissionIDs map[string]string, owners map[string]string) string {
+// scans of large legacy transcripts. Identity is scoped to the item that will
+// hold the record, mirroring identityForEventLocked.
+func spaceMigrationEventID(event Event, seq int64, itemID string, lastByItem map[string]Event, toolIDs, permissionIDs map[string]string, owners map[string]string) string {
 	eventType := spaceEventType(event)
 	runID := spaceString(event, "runId")
 	id := spaceString(event, "eventId")
@@ -616,7 +622,7 @@ func spaceMigrationEventID(event Event, seq int64, lastByRun map[string]Event, t
 	case "message_delta", "thought_delta":
 		identityKey = "delta:" + runID + ":" + eventType
 		if id == "" {
-			if previous := lastByRun[runID]; previous != nil && spaceEventType(previous) == eventType {
+			if previous := lastByItem[itemID]; previous != nil && spaceEventType(previous) == eventType {
 				id = spaceString(previous, "eventId")
 			}
 		}
@@ -629,7 +635,7 @@ func spaceMigrationEventID(event Event, seq int64, lastByRun map[string]Event, t
 	case "plan":
 		identityKey = "plan:" + runID
 		if id == "" {
-			if previous := lastByRun[runID]; previous != nil && spaceEventType(previous) == eventType {
+			if previous := lastByItem[itemID]; previous != nil && spaceEventType(previous) == eventType {
 				id = spaceString(previous, "eventId")
 			}
 		}
@@ -1041,7 +1047,7 @@ func removeSpaceMigrationFiles(root string, files []string) error {
 }
 
 func spaceMigrationExpectedEventCount(source []Event) int {
-	lastByRun := map[string]Event{}
+	lastByItem := map[string]Event{}
 	toolIDs := map[string]string{}
 	permissionIDs := map[string]string{}
 	used := map[string]string{}
@@ -1052,10 +1058,11 @@ func spaceMigrationExpectedEventCount(source []Event) int {
 		if seq <= 0 {
 			seq = int64(i + 1)
 		}
-		id := spaceMigrationEventID(event, seq, lastByRun, toolIDs, permissionIDs, used)
+		itemID := spaceMigrationItemID(event, seq)
+		id := spaceMigrationEventID(event, seq, itemID, lastByItem, toolIDs, permissionIDs, used)
 		event["eventId"] = id
-		identities[id] = true
-		lastByRun[spaceString(event, "runId")] = event
+		identities[itemID+"\x00"+id] = true
+		lastByItem[itemID] = event
 	}
 	return len(identities)
 }

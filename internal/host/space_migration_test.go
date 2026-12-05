@@ -578,3 +578,40 @@ func TestSpaceMigrationFailureBacksOffRetries(t *testing.T) {
 		t.Fatalf("failed migration was retried immediately: attempt=%d", metadata.Attempt)
 	}
 }
+
+func TestSpaceMigrationRunlessDeltasKeepPerItemIdentity(t *testing.T) {
+	store, sess, _, _ := newSpaceMigrationFixture(t, []Event{
+		{"type": "message_delta", "seq": 1, "text": "a"},
+		{"type": "message_delta", "seq": 2, "text": "b"},
+	})
+	if err := migrateLegacySpaceSession(store, "space-synthetic", sess.ID, sess); err != nil {
+		t.Fatalf("runId-less deltas did not migrate: %v", err)
+	}
+	repo, err := newSpaceSessionRepository(store, "space-synthetic", sess.ID, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.close()
+	events, err := repo.fullTranscript()
+	if err != nil || len(events) != 2 {
+		t.Fatalf("runId-less delta transcript: %d %v", len(events), err)
+	}
+	if eventSeq(events[0]) != 1 || eventSeq(events[1]) != 2 {
+		t.Fatalf("runId-less delta order changed: %+v", events)
+	}
+}
+
+func TestSpaceMigrationEmptyRunIDStartStaysOpen(t *testing.T) {
+	store, sess, _, _ := newSpaceMigrationFixture(t, []Event{
+		{"type": "bot_run_start", "runId": "", "seq": 1},
+		{"type": "bot_run_end", "runId": "", "seq": 2, "stopReason": "end_turn"},
+	})
+	if err := migrateLegacySpaceSession(store, "space-synthetic", sess.ID, sess); err != nil {
+		t.Fatalf("empty runId start did not migrate: %v", err)
+	}
+	var manifest SpaceSessionManifest
+	readSpaceMigrationTestJSON(t, filepath.Join(store.sessionDir("space-synthetic", sess.ID), "session.json"), &manifest)
+	if len(manifest.OpenRuns) != 1 || manifest.OpenRuns[0].RunID != "system-1" {
+		t.Fatalf("unexpected open runs after empty runId migration: %+v", manifest.OpenRuns)
+	}
+}
