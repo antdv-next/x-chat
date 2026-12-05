@@ -547,6 +547,14 @@ func (h *Host) connect(ctx context.Context, id string) (LiveState, error) {
 		l.state = LiveState{Status: "error", Error: err.Error(), ConfigOptions: []any{}, Commands: []Command{}}
 		l.err = err
 	} else {
+		// Preserve session updates (notably available_commands_update / usage)
+		// pushed by the agent while h.open() was still completing (e.g. setConfig).
+		if len(st.Commands) == 0 && len(l.state.Commands) > 0 {
+			st.Commands = l.state.Commands
+		}
+		if st.Usage == nil && l.state.Usage != nil {
+			st.Usage = l.state.Usage
+		}
 		l.state = st
 		l.acpSessionID = acpSessionID
 	}
