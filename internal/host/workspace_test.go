@@ -254,3 +254,54 @@ func TestWorkspaceSearchScanBudget(t *testing.T) {
 		t.Fatalf("expected traversal to stop after 2 files, got %+v", res.Files)
 	}
 }
+
+func TestWorkspaceReadWriteRejectsSymlinkEscape(t *testing.T) {
+	root, outside := t.TempDir(), t.TempDir()
+	secret := filepath.Join(outside, "secret.txt")
+	if err := os.WriteFile(secret, []byte("top-secret\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(root, "inside.txt")
+	if err := os.WriteFile(inside, []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secret, filepath.Join(root, "escape-file.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "escape-dir")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := os.Symlink(inside, filepath.Join(root, "internal-link.txt")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	// Reading through symlinks pointing outside root must be rejected.
+	if _, err := readWorkspaceFile(root, "escape-file.txt"); err == nil {
+		t.Fatal("readWorkspaceFile allowed reading outside file via symlink")
+	}
+	if _, err := readWorkspaceFile(root, "escape-dir/secret.txt"); err == nil {
+		t.Fatal("readWorkspaceFile allowed reading outside dir via symlink")
+	}
+
+	// Writing through symlinks pointing outside root must be rejected without touching target.
+	if err := writeWorkspaceFile(root, "escape-file.txt", "pwned"); err == nil {
+		t.Fatal("writeWorkspaceFile allowed overwriting outside file via symlink")
+	}
+	if err := writeWorkspaceFile(root, "escape-dir/new.txt", "pwned"); err == nil {
+		t.Fatal("writeWorkspaceFile allowed creating outside file via dir symlink")
+	}
+	if data, err := os.ReadFile(secret); err != nil || string(data) != "top-secret\n" {
+		t.Fatalf("outside secret was modified: %q %v", data, err)
+	}
+
+	// Internal files and symlinks strictly within root remain readable and writable.
+	if got, err := readWorkspaceFile(root, "internal-link.txt"); err != nil || got != "hello\n" {
+		t.Fatalf("expected internal symlink to remain readable, got %q err=%v", got, err)
+	}
+	if err := writeWorkspaceFile(root, "inside.txt", "updated\n"); err != nil {
+		t.Fatalf("expected normal workspace write to succeed: %v", err)
+	}
+	if got, err := readWorkspaceFile(root, "inside.txt"); err != nil || got != "updated\n" {
+		t.Fatalf("expected updated content, got %q err=%v", got, err)
+	}
+}

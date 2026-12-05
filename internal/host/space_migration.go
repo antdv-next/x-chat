@@ -862,33 +862,38 @@ func stageSpaceMigrationDirectory(sourceRoot, stagingRoot, directory string, val
 }
 
 func writeSpaceMigrationAtomicReader(filePath string, write func(io.Writer) error) error {
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
+	parent := filepath.Dir(filePath)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return err
 	}
-	tmp := filePath + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	file, err := os.CreateTemp(parent, "."+filepath.Base(filePath)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if err := write(file); err != nil {
 		_ = file.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	if err := os.Rename(tmp, filePath); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(filePath))
+	cleanup = false
+	dir, err := os.Open(parent)
 	if err != nil {
 		return err
 	}

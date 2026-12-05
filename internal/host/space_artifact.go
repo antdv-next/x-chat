@@ -111,27 +111,35 @@ func (s *spaceArtifactStore) Put(data []byte, mimeType string) (SpaceArtifactRef
 	}, nil
 }
 
-func writeSpaceArtifactAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+func writeSpaceArtifactAtomic(filePath string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(filePath), "."+filepath.Base(filePath)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := file.Write(data); err != nil {
 		_ = file.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
-	return os.Rename(tmp, path)
+	_ = os.Chmod(tmp, 0o600)
+	if err := os.Rename(tmp, filePath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *spaceArtifactStore) Get(artifactID string) ([]byte, error) {
