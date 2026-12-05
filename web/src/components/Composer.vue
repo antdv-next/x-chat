@@ -5,7 +5,7 @@ type SkillType = NonNullable<SenderProps["skill"]>;
 type SlotConfigType = NonNullable<SenderProps["slotConfig"]>[number];
 import { CopyOutlined, DeleteOutlined } from "@antdv-next/icons";
 import { Checkbox, Dropdown, Input, Modal, Popover, Tooltip, message } from "antdv-next";
-import { computed, h, nextTick, ref, watch } from "vue";
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "../api";
 import { isPiAgent, isStarting, resolvePermissionTarget, saveSettings, store, type PermissionMode, type QueuedMessage } from "../store";
 import { userText } from "../transcript";
@@ -454,21 +454,57 @@ async function switchBranch(branch: string) {
 
 const senderRef = ref<SenderRef | null>(null);
 const localSkills = ref<SkillInfo[]>([]);
+const refreshingSkills = ref(false);
 const selectedSkill = ref<SkillEntry | null>(null);
 const skillFilter = ref<"all" | "project" | "user" | "command">("all");
+let skillsRefreshSeq = 0;
 
-async function refreshSkills(dir: string) {
+async function refreshSkills(dir: string, opts?: { force?: boolean }) {
   const key = dir || "__global__";
-  const cached = skillsCache.get(key);
-  if (cached) localSkills.value = cached;
+  const seq = ++skillsRefreshSeq;
+  if (opts?.force) {
+    skillsCache.delete(key);
+    refreshingSkills.value = true;
+  } else {
+    const cached = skillsCache.get(key);
+    if (cached) localSkills.value = cached;
+  }
+  const startedAt = performance.now();
   try {
     const list = (await api.listSkills(dir)) ?? [];
+    if (seq !== skillsRefreshSeq) return;
     localSkills.value = list;
     skillsCache.set(key, list);
   } catch {
-    if (!cached) localSkills.value = [];
+    if (seq !== skillsRefreshSeq) return;
+    if (!opts?.force && !skillsCache.has(key)) localSkills.value = [];
+  } finally {
+    if (opts?.force && seq === skillsRefreshSeq) {
+      const wait = Math.max(0, 220 - (performance.now() - startedAt));
+      window.setTimeout(() => {
+        if (seq === skillsRefreshSeq) refreshingSkills.value = false;
+      }, wait);
+    }
   }
 }
+
+function onManualRefreshSkills() {
+  void refreshSkills(props.cwd, { force: true });
+}
+
+function onWindowFocus() {
+  if (slashOpen.value) {
+    void refreshSkills(props.cwd);
+  }
+}
+
+onMounted(() => {
+  window.addEventListener("focus", onWindowFocus);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener("focus", onWindowFocus);
+});
 
 watch(
   () => props.conversationId,
@@ -1056,6 +1092,28 @@ defineExpose({ addFiles });
               {{ tab.label }}
             </button>
           </div>
+          <Tooltip title="刷新 Skills" :mouse-enter-delay="0.3">
+            <button
+              type="button"
+              class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer flex-none transition-colors duration-120 hover:bg-hover hover:text-ink"
+              aria-label="刷新 Skills"
+              @mousedown.prevent="onManualRefreshSkills"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                class="w-[12.5px] h-[12.5px]"
+                :class="{ 'animate-xc-spin': refreshingSkills }"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              >
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <path d="M21 3v6h-6" />
+              </svg>
+            </button>
+          </Tooltip>
           <button type="button" class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer flex-none transition-colors duration-120 hover:bg-hover hover:text-ink" aria-label="收起" @mousedown.prevent="slashDismissed = true">
             <svg viewBox="0 0 24 24" class="w-[13px] h-[13px]" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="M18 6 6 18" />
