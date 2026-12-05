@@ -650,6 +650,54 @@ export function stripSpaceDispatchBlocks(text: string): string {
   return (out + text.slice(last)).trim();
 }
 
+const STREAMING_TRAILING_OPEN_RE = /(?:^|\r?\n)[ \t\u00a0\u3000]*<dispatch>(?:[ \t\r\n\u00a0\u3000]*(?:```(?:json)?)?[ \t\r\n\u00a0\u3000]*)?$/i;
+const DISPATCH_TO_VALUE_RE = /"to"\s*:\s*"((?:[^"\\]|\\.)+)"/g;
+
+/**
+ * Strips `<dispatch>` blocks during live streaming, including an opening
+ * `<dispatch>` tag at the tail whose JSON payload has not started arriving yet.
+ */
+export function stripStreamingSpaceDispatch(text: string): string {
+  const stripped = stripSpaceDispatchBlocks(text);
+  return stripped.replace(STREAMING_TRAILING_OPEN_RE, "").trim();
+}
+
+/**
+ * While a Lead run is still streaming (before `space_dispatch` is emitted),
+ * detects whether a `<dispatch>` block is being generated and extracts any
+ * `"to"` targets already streamed so the UI can show a subtle notification cue.
+ */
+export function extractPendingSpaceDispatch(text: string): string[] | null {
+  const blocks = spaceDispatchBlocks(text);
+  let slice = "";
+  if (blocks.length > 0) {
+    const last = blocks[blocks.length - 1];
+    slice = text.slice(last.start, last.end);
+  } else {
+    const trailing = STREAMING_TRAILING_OPEN_RE.exec(text);
+    if (!trailing) return null;
+    slice = trailing[0];
+  }
+
+  const targets: string[] = [];
+  const seen = new Set<string>();
+  DISPATCH_TO_VALUE_RE.lastIndex = 0;
+  for (let m = DISPATCH_TO_VALUE_RE.exec(slice); m; m = DISPATCH_TO_VALUE_RE.exec(slice)) {
+    let val = m[1];
+    try {
+      val = JSON.parse(`"${val}"`) as string;
+    } catch {
+      // Keep raw capture if escape sequence is still incomplete.
+    }
+    val = val.trim();
+    if (val && !seen.has(val)) {
+      seen.add(val);
+      targets.push(val);
+    }
+  }
+  return targets;
+}
+
 export function spaceBotAnswerText(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
   const raw = run.segments
     .filter((s): s is Extract<Segment, { kind: "text" }> => s.kind === "text")

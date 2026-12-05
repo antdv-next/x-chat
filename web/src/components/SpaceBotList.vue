@@ -6,8 +6,9 @@ import { MessageScroller } from "@antdv-next/x-pro";
 import type { MessageScrollerRef } from "@antdv-next/x-pro";
 import { Icon } from "@iconify/vue";
 import { Modal, Tooltip, message } from "antdv-next";
-import { computed, h, nextTick, ref, watch } from "vue";
+import { computed, h, nextTick, provide, ref, watch } from "vue";
 import { stateForLiveStatus } from "../botAvatar";
+import { createSpaceMarkdownConfig } from "../markdown";
 import {
   LEADER_BOT_ID,
   activeSpace,
@@ -20,12 +21,23 @@ import {
   probeModels,
   store,
 } from "../store";
+import { spaceMarkdownKey, type SpaceDispatchRunState, type SpaceMentionInfo } from "../theme-keys";
 import { useThinkingPhrase } from "../thinkingPhrases";
-import { spaceBotAnswerText, splitSkillPrefix, stripSpaceDispatchBlocks, userText, type Segment, type SpaceItem } from "../transcript";
+import {
+  extractPendingSpaceDispatch,
+  spaceBotAnswerText,
+  splitSkillPrefix,
+  stripSpaceDispatchBlocks,
+  stripStreamingSpaceDispatch,
+  userText,
+  type Segment,
+  type SpaceItem,
+} from "../transcript";
 import type { ConfigSelectOption, SpaceMemberLive } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import SpaceDispatchBar from "./SpaceDispatchBar.vue";
 import TextBlock from "./TextBlock.vue";
 import ToolTimeline from "./ToolTimeline.vue";
 
@@ -210,6 +222,7 @@ type InspectRenderBlock =
   | { kind: "process"; id: string; segments: Segment[]; isLast: boolean }
   | { kind: "plan"; id: string; entries: Extract<Segment, { kind: "plan" }>["entries"] }
   | { kind: "text"; id: string; text: string; isLast: boolean }
+  | { kind: "dispatch"; id: string; dispatches: Extract<Segment, { kind: "dispatch" }>["dispatches"] }
   | { kind: "notice"; id: string; level: Extract<Segment, { kind: "notice" }>["level"]; text: string };
 
 function renderInspectBlocks(run: BotRunItem): InspectRenderBlock[] {
@@ -233,10 +246,15 @@ function renderInspectBlocks(run: BotRunItem): InspectRenderBlock[] {
         blocks.push({ kind: "plan", id: seg.id, entries: seg.entries });
       }
     } else if (seg.kind === "text") {
-      const cleaned = cleanText(seg);
+      const cleaned = cleanText(seg, !run.end && i === segs.length - 1);
       if (cleaned) {
         flushBuf(false);
         blocks.push({ kind: "text", id: seg.id, text: cleaned, isLast: i === segs.length - 1 });
+      }
+    } else if (seg.kind === "dispatch") {
+      if (seg.dispatches.length > 0) {
+        flushBuf(false);
+        blocks.push({ kind: "dispatch", id: seg.id, dispatches: seg.dispatches });
       }
     } else if (seg.kind === "notice") {
       flushBuf(false);
@@ -247,17 +265,121 @@ function renderInspectBlocks(run: BotRunItem): InspectRenderBlock[] {
   return blocks;
 }
 
+function inspectPendingDispatchNames(run: BotRunItem): string[] | null {
+  if (run.end) return null;
+  if (run.segments.some((s) => s.kind === "dispatch" && s.dispatches.length > 0)) return null;
+  for (let i = run.segments.length - 1; i >= 0; i--) {
+    const seg = run.segments[i];
+    if (seg.kind !== "text") continue;
+    const rawTargets = extractPendingSpaceDispatch(seg.text);
+    if (rawTargets === null) return null;
+    const resolved: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawTargets) {
+      const match = activeSpaceMembersLive.value.find(
+        (m) => m.botId === raw || m.botName === raw || m.botName.toLowerCase() === raw.toLowerCase(),
+      );
+      const display = match?.botName || raw;
+      if (display && !seen.has(display)) {
+        seen.add(display);
+        resolved.push(display);
+      }
+    }
+    return resolved;
+  }
+  return null;
+}
+
 function hasInspectRunOutput(run: BotRunItem): boolean {
-  return renderInspectBlocks(run).length > 0;
+  return renderInspectBlocks(run).length > 0 || inspectPendingDispatchNames(run) !== null;
 }
 
 const inspectWaitingPhrase = useThinkingPhrase(
   computed(() => Boolean(inspectBotId.value) && inspectTurns.value.some((t) => !t.run.end && !hasInspectRunOutput(t.run))),
 );
 
-function cleanText(seg: Extract<Segment, { kind: "text" }>): string {
-  return stripSpaceDispatchBlocks(seg.text);
+function cleanText(seg: Extract<Segment, { kind: "text" }>, streaming = false): string {
+  return streaming ? stripStreamingSpaceDispatch(seg.text) : stripSpaceDispatchBlocks(seg.text);
 }
+
+function inspectDispatchRun(runId?: string): BotRunItem | null {
+  if (!runId) return null;
+  const all = activeSpaceTranscript.value?.items ?? [];
+  const found = all.find((it): it is BotRunItem => it.kind === "bot_run" && it.id === runId);
+  return found ?? null;
+}
+
+function inspectDispatchState(runId?: string): SpaceDispatchRunState | undefined {
+  if (!runId) return undefined;
+  const run = inspectDispatchRun(runId);
+  if (!run) return "pending";
+  if (!run.end) return "running";
+  return run.end.stopReason === "end_turn" ? "done" : "failed";
+}
+
+function inspectDispatchDuration(runId?: string): string {
+  const run = inspectDispatchRun(runId);
+  return run ? runDurationText(run) : "";
+}
+
+const inspectMentionKey = computed(() =>
+  activeSpaceMembersLive.value
+    .map((m) => m.botName.trim())
+    .filter(Boolean)
+    .sort()
+    .join("\u0000"),
+);
+const inspectMarkdownConfig = computed(() =>
+  createSpaceMarkdownConfig(inspectMentionKey.value ? inspectMentionKey.value.split("\u0000") : []),
+);
+
+provide(spaceMarkdownKey, {
+  resolveMention(name: string, runId?: string): SpaceMentionInfo | null {
+    if (name === "你" || name === "用户") {
+      return { kind: "you", name };
+    }
+    const member =
+      activeSpaceMembersLive.value.find((m) => m.botName === name) ??
+      activeSpaceMembersLive.value.find((m) => m.botName.toLowerCase() === name.toLowerCase());
+    if (!member) return null;
+
+    let task: string | undefined;
+    let state: SpaceDispatchRunState | undefined;
+    if (runId) {
+      const ownerRun = inspectDispatchRun(runId);
+      if (ownerRun) {
+        for (let i = ownerRun.segments.length - 1; i >= 0; i--) {
+          const seg = ownerRun.segments[i];
+          if (seg.kind !== "dispatch") continue;
+          const entry = seg.dispatches.find(
+            (d) => d.botId === member.botId || d.botName === member.botName,
+          );
+          if (entry) {
+            task = entry.task;
+            state = inspectDispatchState(entry.runId);
+            break;
+          }
+        }
+      }
+    }
+    if (!state && (member.status === "running" || member.status === "connecting")) {
+      state = "running";
+    }
+
+    return {
+      kind: "member",
+      name: member.botName,
+      botId: member.botId,
+      avatar: avatarOf(member.botId),
+      description: botById(member.botId)?.description,
+      task,
+      state,
+    };
+  },
+  onSelectMention(info: SpaceMentionInfo) {
+    if (info.botId) inspectBotId.value = info.botId;
+  },
+});
 
 function timeOnlyText(t?: number): string {
   if (!t) return "";
@@ -814,8 +936,20 @@ async function onStopAll() {
                             <TextBlock
                               :content="block.text"
                               :streaming="!turn.run.end && block.isLast"
+                              :config="inspectMarkdownConfig"
+                              :space-run-id="turn.run.id"
                             />
                           </div>
+                          <SpaceDispatchBar
+                            v-else-if="block.kind === 'dispatch'"
+                            :dispatches="block.dispatches"
+                            :resolve-state="inspectDispatchState"
+                            :resolve-avatar="avatarOf"
+                            :resolve-duration="inspectDispatchDuration"
+                            :has-reply="(id) => Boolean(inspectDispatchRun(id))"
+                            :can-jump="false"
+                            @inspect="(botId) => (inspectBotId = botId)"
+                          />
                           <div
                             v-else-if="block.kind === 'notice'"
                             class="flex items-center gap-[7px] text-[12px] my-1"
@@ -830,6 +964,25 @@ async function onStopAll() {
                             {{ block.text }}
                           </div>
                         </template>
+
+                        <div
+                          v-if="inspectPendingDispatchNames(turn.run) !== null"
+                          class="mt-1.5 mb-1 inline-flex items-center gap-2 text-[12px] text-ink-3"
+                        >
+                          <span class="inline-flex items-center gap-[3px] text-mention">
+                            <i class="xc-typing-dot" />
+                            <i class="xc-typing-dot" />
+                            <i class="xc-typing-dot" />
+                          </span>
+                          <span v-if="inspectPendingDispatchNames(turn.run)!.length > 0">
+                            正在通知
+                            <span class="text-mention fw-540">
+                              {{ inspectPendingDispatchNames(turn.run)!.map((n) => `@${n}`).join("、") }}
+                            </span>
+                            接手任务…
+                          </span>
+                          <span v-else>正在通知成员接手任务…</span>
+                        </div>
 
                         <div
                           v-if="!turn.run.end && !hasInspectRunOutput(turn.run)"

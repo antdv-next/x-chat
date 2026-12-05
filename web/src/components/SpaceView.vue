@@ -15,7 +15,8 @@ import { MessageScroller } from "@antdv-next/x-pro";
 import type { MessageScrollerItem, MessageScrollerRef } from "@antdv-next/x-pro";
 import { Icon } from "@iconify/vue";
 import { Dropdown, Image, Modal, Tooltip, message } from "antdv-next";
-import { computed, h, nextTick, ref, watch } from "vue";
+import { computed, h, nextTick, provide, ref, watch } from "vue";
+import { createSpaceMarkdownConfig } from "../markdown";
 import {
   LEADER_BOT_ID,
   activeSpace,
@@ -36,10 +37,13 @@ import {
   sendSpace,
   store,
 } from "../store";
+import { spaceMarkdownKey, type SpaceDispatchRunState, type SpaceMentionInfo } from "../theme-keys";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import {
+  extractPendingSpaceDispatch,
   spaceBotAnswerText,
   stripSpaceDispatchBlocks,
+  stripStreamingSpaceDispatch,
   userText,
   type Segment,
   type SpaceItem,
@@ -47,6 +51,7 @@ import {
 import type { Block, PermissionOption, SpaceMention } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
+import SpaceDispatchBar from "./SpaceDispatchBar.vue";
 import TextBlock from "./TextBlock.vue";
 import ToolTimeline from "./ToolTimeline.vue";
 import WindowControls from "./WindowControls.vue";
@@ -88,8 +93,7 @@ const senderAutoSize = { minRows: 1, maxRows: 10 };
 const sendKey = computed(() => (store.settings?.sendKey === "enter" ? "enter" : "shiftEnter"));
 const senderPlaceholder = computed(() => {
   const chan = session.value?.name || space.value.name;
-  const lead = leadMember.value?.botName || "超管";
-  return `发送消息到 #${chan}（默认由 ${lead} 统筹，输入 @ 指定成员）…`;
+  return `给 #${chan} 发消息，@ 提及成员`;
 });
 const composing = ref(false);
 let lastCompositionEndAt = 0;
@@ -537,7 +541,7 @@ function onFollowUpdate(next: boolean) {
   following.value = next;
 }
 
-function scrollToItemStart(itemId: string | number, smooth = true) {
+function scrollToItemStart(itemId: string | number, smooth = true, highlight = false) {
   const vp = scroller.value?.viewportElement;
   const content = scroller.value?.contentElement;
   if (!vp || !content) return;
@@ -562,6 +566,13 @@ function scrollToItemStart(itemId: string | number, smooth = true) {
   }
 
   vp.scrollTo({ top: targetTop, behavior });
+
+  if (highlight && !reducedMotion) {
+    el.classList.remove("xc-locate-flash");
+    void el.offsetWidth;
+    el.classList.add("xc-locate-flash");
+    window.setTimeout(() => el.classList.remove("xc-locate-flash"), 1300);
+  }
 }
 
 function onRailItemSelect(id: string | number) {
@@ -665,7 +676,7 @@ function renderBlocksOf(run: Extract<SpaceItem, { kind: "bot_run" }>): SpaceRend
     if (seg.kind === "thought" || seg.kind === "tools") {
       buf.push(seg);
     } else if (seg.kind === "text") {
-      const cleaned = cleanSegmentText(seg);
+      const cleaned = cleanSegmentText(seg, isRunStreaming(run) && i === segs.length - 1);
       if (cleaned) {
         flushBuf(false);
         blocks.push({ kind: "text", id: seg.id, text: cleaned, isLast: i === segs.length - 1 });
@@ -694,8 +705,33 @@ function renderBlocksOf(run: Extract<SpaceItem, { kind: "bot_run" }>): SpaceRend
   return blocks;
 }
 
+function pendingDispatchNamesOf(run: Extract<SpaceItem, { kind: "bot_run" }>): string[] | null {
+  if (!isRunStreaming(run)) return null;
+  if (run.segments.some((s) => s.kind === "dispatch" && s.dispatches.length > 0)) return null;
+  for (let i = run.segments.length - 1; i >= 0; i--) {
+    const seg = run.segments[i];
+    if (seg.kind !== "text") continue;
+    const rawTargets = extractPendingSpaceDispatch(seg.text);
+    if (rawTargets === null) return null;
+    const resolved: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawTargets) {
+      const match = mentionTargets.value.find(
+        (t) => t.id === raw || t.name === raw || t.name.toLowerCase() === raw.toLowerCase(),
+      );
+      const display = match?.name || raw;
+      if (display && !seen.has(display)) {
+        seen.add(display);
+        resolved.push(display);
+      }
+    }
+    return resolved;
+  }
+  return null;
+}
+
 function hasRunVisibleOutput(run: Extract<SpaceItem, { kind: "bot_run" }>): boolean {
-  return renderBlocksOf(run).length > 0;
+  return renderBlocksOf(run).length > 0 || pendingDispatchNamesOf(run) !== null;
 }
 
 const anyRunWaiting = computed(() =>
@@ -710,8 +746,8 @@ function runDurationText(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
-function cleanSegmentText(seg: Extract<Segment, { kind: "text" }>): string {
-  return stripSpaceDispatchBlocks(seg.text);
+function cleanSegmentText(seg: Extract<Segment, { kind: "text" }>, streaming = false): string {
+  return streaming ? stripStreamingSpaceDispatch(seg.text) : stripSpaceDispatchBlocks(seg.text);
 }
 
 function userActionItems(text: string): ActionItemType[] {
@@ -736,9 +772,7 @@ function botActionItems(run: Extract<SpaceItem, { kind: "bot_run" }>): ActionIte
   ];
 }
 
-type DispatchRunState = "pending" | "running" | "done" | "failed";
-
-function dispatchRunState(runId?: string): DispatchRunState | undefined {
+function dispatchRunState(runId?: string): SpaceDispatchRunState | undefined {
   if (!runId) return undefined;
   const run = items.value.find(
     (it): it is Extract<SpaceItem, { kind: "bot_run" }> => it.kind === "bot_run" && it.id === runId,
@@ -748,12 +782,132 @@ function dispatchRunState(runId?: string): DispatchRunState | undefined {
   return run.end.stopReason === "end_turn" ? "done" : "failed";
 }
 
-const dispatchStateLabel: Record<DispatchRunState, string> = {
-  pending: "排队中",
-  running: "执行中",
-  done: "已完成",
-  failed: "失败",
-};
+function dispatchRunDuration(runId?: string): string {
+  const run = dispatchWorkerRun(runId);
+  return run ? runDurationText(run) : "";
+}
+
+// Stable MarkedConfig for Space prose @mentions (rebuilt only when roster names change).
+const spaceMentionKey = computed(() =>
+  mentionTargets.value
+    .map((t) => t.name.trim())
+    .filter(Boolean)
+    .sort()
+    .join("\u0000"),
+);
+const spaceMarkdownConfig = computed(() =>
+  createSpaceMarkdownConfig(spaceMentionKey.value ? spaceMentionKey.value.split("\u0000") : []),
+);
+
+provide(spaceMarkdownKey, {
+  resolveMention(name: string, runId?: string): SpaceMentionInfo | null {
+    if (name === "你" || name === "用户") {
+      return { kind: "you", name };
+    }
+    const target =
+      mentionTargets.value.find((t) => t.name === name) ??
+      mentionTargets.value.find((t) => t.name.toLowerCase() === name.toLowerCase());
+    if (!target) return null;
+
+    let task: string | undefined;
+    let state: SpaceDispatchRunState | undefined;
+    let replyRunId: string | undefined;
+
+    if (runId) {
+      const ownerRun = items.value.find(
+        (it): it is Extract<SpaceItem, { kind: "bot_run" }> => it.kind === "bot_run" && it.id === runId,
+      );
+      if (ownerRun) {
+        for (let i = ownerRun.segments.length - 1; i >= 0; i--) {
+          const seg = ownerRun.segments[i];
+          if (seg.kind !== "dispatch") continue;
+          const entry = seg.dispatches.find(
+            (d) => d.botId === target.id || d.botName === target.name,
+          );
+          if (entry) {
+            task = entry.task;
+            state = dispatchRunState(entry.runId);
+            replyRunId = entry.runId && dispatchWorkerRun(entry.runId) ? entry.runId : undefined;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!state) {
+      const live = memberStatusOf(target.id);
+      if (live === "running" || live === "connecting") state = "running";
+    }
+
+    return {
+      kind: "member",
+      name: target.name,
+      botId: target.id,
+      avatar: target.avatar || botAvatarOf(target.id),
+      description: target.description,
+      task,
+      state,
+      replyRunId,
+    };
+  },
+  onSelectMention(info: SpaceMentionInfo) {
+    if (info.replyRunId) {
+      scrollToItemStart(info.replyRunId, true, true);
+      return;
+    }
+    if (info.botId) {
+      openSpaceBotInspect(info.botId);
+    }
+  },
+});
+
+const expandedWorkerQuotes = ref<Set<string>>(new Set());
+
+function toggleWorkerQuote(runId: string) {
+  const next = new Set(expandedWorkerQuotes.value);
+  if (next.has(runId)) next.delete(runId);
+  else next.add(runId);
+  expandedWorkerQuotes.value = next;
+}
+
+function isLongTaskQuote(task: string): boolean {
+  return task.length > 64 || task.includes("\n");
+}
+
+function quoteSenderName(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
+  if (run.dispatchedBy) return run.dispatchedBy;
+  if (run.source === "handoff") return "空间成员";
+  return leadMember.value?.botName || "超管";
+}
+
+function dispatchOriginRunId(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
+  const list = items.value;
+  let selfIdx = list.length;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].id === run.id) {
+      selfIdx = i;
+      break;
+    }
+  }
+  for (let i = selfIdx - 1; i >= 0; i--) {
+    const it = list[i];
+    if (it.kind !== "bot_run") continue;
+    for (const seg of it.segments) {
+      if (seg.kind === "dispatch" && seg.dispatches.some((d) => d.runId === run.id)) {
+        return it.id;
+      }
+    }
+  }
+  if (run.dispatchedBy) {
+    for (let i = selfIdx - 1; i >= 0; i--) {
+      const it = list[i];
+      if (it.kind === "bot_run" && it.botName === run.dispatchedBy) {
+        return it.id;
+      }
+    }
+  }
+  return "";
+}
 
 // ---- Slack-style rows, date dividers & compact grouping --------------------
 
@@ -1275,12 +1429,65 @@ async function confirmDelete() {
 
                   <template #content>
                     <div class="min-w-0">
-                      <!-- Dispatched / handed-off Task Context Quote -->
+                      <!-- Feishu-style Single-Line Dispatched / Handed-off Task Quote -->
                       <div
                         v-if="(item.source === 'dispatch' || item.source === 'handoff') && item.task"
-                        class="mb-2 pl-2.5 py-1 border-0 border-l-[3px] border-solid border-l-line-strong bg-hover/40 rounded-r-[6px] text-[12px] text-ink-2 leading-relaxed"
+                        class="mb-2"
                       >
-                        <span class="text-ink-3 fw-540">{{ item.source === 'handoff' ? '移交任务：' : '指派任务：' }}</span>{{ item.task }}
+                        <div
+                          v-if="!expandedWorkerQuotes.has(item.id)"
+                          class="flex items-center gap-2 pl-2.5 pr-2 py-[3px] border-0 border-l-[2.5px] border-solid border-l-line-strong rounded-r-[6px] text-[12px] text-ink-3 leading-relaxed transition-colors duration-130"
+                          :class="dispatchOriginRunId(item) ? 'cursor-pointer hover:bg-hover/65 hover:text-ink-2' : 'bg-hover/35'"
+                          :title="dispatchOriginRunId(item) ? '点击回跳至派发消息' : item.task"
+                          @click="dispatchOriginRunId(item) && scrollToItemStart(dispatchOriginRunId(item), true, true)"
+                        >
+                          <span class="truncate flex-1 min-w-0">
+                            <span class="text-ink-2 fw-540">{{ quoteSenderName(item) }}：</span>{{ item.task.replace(/\s+/g, " ") }}
+                          </span>
+                          <button
+                            v-if="isLongTaskQuote(item.task)"
+                            type="button"
+                            class="flex-none p-0 border-0 bg-transparent text-[11.5px] fw-530 text-mention cursor-pointer hover:underline"
+                            @click.stop="toggleWorkerQuote(item.id)"
+                          >
+                            全文
+                          </button>
+                        </div>
+
+                        <div
+                          v-else
+                          class="pl-2.5 pr-2.5 py-1.5 border-0 border-l-[2.5px] border-solid border-l-line-strong bg-hover/40 rounded-r-[7px] text-[12px]"
+                        >
+                          <div class="flex items-center justify-between gap-2 mb-1 text-[11.5px] text-ink-3">
+                            <span class="fw-540 text-ink-2">
+                              {{ quoteSenderName(item) }} 的{{ item.source === "handoff" ? "移交" : "指派" }}任务
+                            </span>
+                            <div class="flex items-center gap-2 flex-none">
+                              <button
+                                v-if="dispatchOriginRunId(item)"
+                                type="button"
+                                class="inline-flex items-center gap-0.5 p-0 border-0 bg-transparent text-[11.5px] text-ink-3 hover:text-ink cursor-pointer"
+                                @click="scrollToItemStart(dispatchOriginRunId(item), true, true)"
+                              >
+                                <span>回跳派发</span>
+                                <Icon icon="lucide:arrow-up" :width="11" :height="11" />
+                              </button>
+                              <button
+                                type="button"
+                                class="p-0 border-0 bg-transparent text-[11.5px] fw-530 text-mention cursor-pointer hover:underline"
+                                @click="toggleWorkerQuote(item.id)"
+                              >
+                                收起
+                              </button>
+                            </div>
+                          </div>
+                          <TextBlock
+                            :content="item.task"
+                            :streaming="false"
+                            class-name="xc-md-task"
+                            :config="spaceMarkdownConfig"
+                          />
+                        </div>
                       </div>
 
                       <!-- Segments: Process (click -> Bot detail dialog), Markdown Text, Plans, Dispatches, Permissions -->
@@ -1297,6 +1504,8 @@ async function confirmDelete() {
                           <TextBlock
                             :content="block.text"
                             :streaming="isRunStreaming(item) && block.isLast"
+                            :config="spaceMarkdownConfig"
+                            :space-run-id="item.id"
                           />
                         </div>
 
@@ -1311,62 +1520,17 @@ async function confirmDelete() {
                           <span class="flex-none text-[10.5px] fw-600 text-warn">等待下方确认</span>
                         </div>
 
-                        <!-- Compact Inline @Mention Relay Pills -->
-                        <div
+                        <!-- Feishu-style Lightweight Collaboration Reply Bar -->
+                        <SpaceDispatchBar
                           v-else-if="block.kind === 'dispatch'"
-                          class="mt-2 mb-1 flex items-center gap-1.5 flex-wrap"
-                        >
-                          <Tooltip
-                            v-for="(d, di) in block.dispatches"
-                            :key="d.runId || di"
-                            :mouse-enter-delay="0.25"
-                            :styles="{ container: { maxWidth: '440px' } }"
-                          >
-                            <template #title>
-                              <div class="max-h-[240px] overflow-y-auto whitespace-pre-wrap break-words leading-relaxed">
-                                {{ d.task }}{{ dispatchWorkerRun(d.runId) ? "（点击跳转至回复）" : "" }}
-                              </div>
-                            </template>
-                            <button
-                              type="button"
-                              class="inline-flex items-center gap-1.5 h-[26px] pl-1 pr-2 rounded-full border border-solid border-line bg-surface/80 text-[12px] text-ink-2 transition-colors duration-130"
-                              :class="dispatchWorkerRun(d.runId) ? 'cursor-pointer hover:bg-hover hover:border-line-strong hover:text-ink' : 'cursor-default'"
-                              @click="d.runId && dispatchWorkerRun(d.runId) && scrollToItemStart(d.runId, true)"
-                            >
-                              <span class="w-[18px] h-[18px] rounded-full bg-modal border border-solid border-line grid place-items-center overflow-hidden flex-none">
-                                <BotAvatar :avatar="botAvatarOf(d.botId)" :name="d.botName" :size="16" :halo="false" />
-                              </span>
-                              <span class="fw-580 text-ink">@{{ d.botName }}</span>
-                              <span
-                                v-if="dispatchRunState(d.runId)"
-                                class="inline-flex items-center gap-1 text-[10.5px]"
-                                :class="
-                                  dispatchRunState(d.runId) === 'running'
-                                    ? 'text-ok'
-                                    : dispatchRunState(d.runId) === 'done'
-                                      ? 'text-ink-3'
-                                      : dispatchRunState(d.runId) === 'failed'
-                                        ? 'text-err'
-                                        : 'text-ink-3'
-                                "
-                              >
-                                <i
-                                  class="w-[5px] h-[5px] rounded-full"
-                                  :class="
-                                    dispatchRunState(d.runId) === 'running'
-                                      ? 'bg-ok animate-[xc-pulse_1.2s_ease-in-out_infinite]'
-                                      : dispatchRunState(d.runId) === 'done'
-                                        ? 'bg-ok/70'
-                                        : dispatchRunState(d.runId) === 'failed'
-                                          ? 'bg-err'
-                                          : 'bg-ink-3/50'
-                                  "
-                                />
-                                <span>{{ dispatchStateLabel[dispatchRunState(d.runId)!] }}</span>
-                              </span>
-                            </button>
-                          </Tooltip>
-                        </div>
+                          :dispatches="block.dispatches"
+                          :resolve-state="dispatchRunState"
+                          :resolve-avatar="botAvatarOf"
+                          :resolve-duration="dispatchRunDuration"
+                          :has-reply="(id) => Boolean(dispatchWorkerRun(id))"
+                          @jump="(id) => scrollToItemStart(id, true, true)"
+                          @inspect="openSpaceBotInspect"
+                        />
 
                         <div
                           v-else-if="block.kind === 'notice'"
@@ -1382,6 +1546,26 @@ async function confirmDelete() {
                           {{ block.text }}
                         </div>
                       </template>
+
+                      <!-- Subtle Streaming <dispatch> Notification Cue -->
+                      <div
+                        v-if="pendingDispatchNamesOf(item) !== null"
+                        class="mt-1.5 mb-1 inline-flex items-center gap-2 text-[12px] text-ink-3"
+                      >
+                        <span class="inline-flex items-center gap-[3px] text-mention">
+                          <i class="xc-typing-dot" />
+                          <i class="xc-typing-dot" />
+                          <i class="xc-typing-dot" />
+                        </span>
+                        <span v-if="pendingDispatchNamesOf(item)!.length > 0">
+                          正在通知
+                          <span class="text-mention fw-540">
+                            {{ pendingDispatchNamesOf(item)!.map((n) => `@${n}`).join("、") }}
+                          </span>
+                          接手任务…
+                        </span>
+                        <span v-else>正在通知成员接手任务…</span>
+                      </div>
 
                       <div
                         v-if="isRunStreaming(item) && !hasRunVisibleOutput(item)"
@@ -1738,18 +1922,11 @@ async function confirmDelete() {
 
 <style scoped>
 .xc-mention-pill {
-  background: color-mix(in srgb, #6366f1 12%, transparent);
-  color: #4f46e5;
+  background: var(--mention-bg);
+  color: var(--mention-text);
   transition: background-color 0.14s var(--ease);
 }
 .xc-mention-pill:hover {
-  background: color-mix(in srgb, #6366f1 22%, transparent);
-}
-:global(:root[data-theme="dark"]) .xc-mention-pill {
-  background: color-mix(in srgb, #818cf8 16%, transparent);
-  color: #a5b4fc;
-}
-:global(:root[data-theme="dark"]) .xc-mention-pill:hover {
-  background: color-mix(in srgb, #818cf8 26%, transparent);
+  background: var(--mention-hover);
 }
 </style>

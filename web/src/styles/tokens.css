@@ -37,6 +37,11 @@
   --warn-soft: rgba(217, 119, 6, 0.12);
   --err: #dc2626;
   --err-soft: rgba(220, 38, 38, 0.1);
+  --mention-bg: rgba(79, 70, 229, 0.1);
+  --mention-hover: rgba(79, 70, 229, 0.18);
+  --mention-text: #4f46e5;
+  --doc-chip-bg: rgba(15, 23, 42, 0.045);
+  --doc-chip-hover: rgba(15, 23, 42, 0.085);
   --user-bubble: rgba(255, 255, 255, 0.78);
   --code-bg: rgba(248, 250, 252, 0.78);
   --diff-add: rgba(22, 163, 74, 0.1);
@@ -80,6 +85,11 @@
   --warn-soft: rgba(251, 191, 36, 0.14);
   --err: #f87171;
   --err-soft: rgba(248, 113, 113, 0.14);
+  --mention-bg: rgba(129, 140, 248, 0.15);
+  --mention-hover: rgba(129, 140, 248, 0.24);
+  --mention-text: #a5b4fc;
+  --doc-chip-bg: rgba(255, 255, 255, 0.06);
+  --doc-chip-hover: rgba(255, 255, 255, 0.11);
   --user-bubble: rgba(36, 42, 56, 0.72);
   --code-bg: rgba(14, 17, 24, 0.72);
   --diff-add: rgba(52, 211, 153, 0.13);

@@ -47,6 +47,11 @@ export default defineConfig({
         DEFAULT: "var(--err)",
         soft: "var(--err-soft)",
       },
+      mention: {
+        DEFAULT: "var(--mention-text)",
+        bg: "var(--mention-bg)",
+        hover: "var(--mention-hover)",
+      },
       bubble: {
         user: "var(--user-bubble)",
       },
