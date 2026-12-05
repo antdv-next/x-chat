@@ -3,6 +3,7 @@ package host
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -416,8 +417,13 @@ func (rm *RemoteManager) stopTunnel() {
 // ------------------------------------------------------------ Outbound blind relay
 
 type relayControlMsg struct {
-	Type      string `json:"type"` // accept | ping | pong
-	SessionID string `json:"sessionId,omitempty"`
+	Type       string `json:"type"` // challenge | register | registered | accept | ping | pong | error
+	SessionID  string `json:"sessionId,omitempty"`
+	Nonce      string `json:"nonce,omitempty"`
+	HostPubKey string `json:"hostPubKey,omitempty"`
+	Signature  string `json:"signature,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 func (rm *RemoteManager) startRelay(relayURL, relayToken string) {
@@ -510,6 +516,25 @@ func (rm *RemoteManager) relayLoop(ctx context.Context, base, token string) {
 			continue
 		}
 
+		// Authenticate host identity with relay challenge-response (TOFU).
+		if err := rm.authenticateRelayHost(ws); err != nil {
+			_ = ws.Close()
+			rm.mu.Lock()
+			rm.relayStatus = "error"
+			rm.relayErr = err.Error()
+			rm.mu.Unlock()
+			rm.broadcastStatus()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+
 		backoff = time.Second
 		rm.mu.Lock()
 		rm.relayStatus = "connected"
@@ -548,6 +573,46 @@ func (rm *RemoteManager) relayLoop(ctx context.Context, base, token string) {
 		close(done)
 		_ = ws.Close()
 	}
+}
+
+func (rm *RemoteManager) authenticateRelayHost(ws *websocket.Conn) error {
+	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
+	defer ws.SetReadDeadline(time.Time{})
+
+	var chRaw string
+	if err := websocket.Message.Receive(ws, &chRaw); err != nil {
+		return fmt.Errorf("读取 Relay 挑战失败: %w", err)
+	}
+	var ch relayControlMsg
+	if err := json.Unmarshal([]byte(chRaw), &ch); err != nil || ch.Type != "challenge" || ch.Nonce == "" {
+		return errors.New("Relay 握手挑战格式无效")
+	}
+	sig := ed25519.Sign(rm.hostPriv, relayHostChallengeMessage(rm.deviceID, ch.Nonce))
+	if err := sendWSJSON(ws, relayControlMsg{
+		Type:       "register",
+		HostPubKey: rm.hostPubB64,
+		Signature:  b64uEncode(sig),
+	}); err != nil {
+		return err
+	}
+	var respRaw string
+	if err := websocket.Message.Receive(ws, &respRaw); err != nil {
+		return fmt.Errorf("读取 Relay 注册结果失败: %w", err)
+	}
+	var resp relayControlMsg
+	if err := json.Unmarshal([]byte(respRaw), &resp); err != nil {
+		return errors.New("Relay 注册响应格式无效")
+	}
+	if resp.Type == "error" {
+		if resp.Message != "" {
+			return errors.New(resp.Message)
+		}
+		return errors.New("Relay 拒绝主机注册")
+	}
+	if resp.Type != "registered" {
+		return fmt.Errorf("意外的 Relay 响应类型: %s", resp.Type)
+	}
+	return nil
 }
 
 func (rm *RemoteManager) acceptRelaySession(ctx context.Context, base, token, sessionID string) {

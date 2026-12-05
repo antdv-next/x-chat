@@ -120,10 +120,10 @@ func deriveRemoteSessionKeys(myEph *ecdh.PrivateKey, peerEphRaw, transcript []by
 // e2eeCipher encrypts/decrypts framed messages with AES-256-GCM using TLS 1.3-style
 // XOR-sequence nonces and strict monotonic sequence checks to prevent replay and tampering.
 type e2eeCipher struct {
-	sendMu    sync.Mutex
-	sendAEAD  cipher.AEAD
-	sendIV    [12]byte
-	sendSeq   uint64
+	sendMu   sync.Mutex
+	sendAEAD cipher.AEAD
+	sendIV   [12]byte
+	sendSeq  uint64
 
 	recvMu   sync.Mutex
 	recvAEAD cipher.AEAD

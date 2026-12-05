@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -529,4 +530,361 @@ func TestRemoteWebhooks(t *testing.T) {
 	if n != 6 {
 		t.Fatalf("expected 6 webhook deliveries, got %d", n)
 	}
+}
+
+func TestRemoteServeAuthWhenDisabled(t *testing.T) {
+	dir := t.TempDir()
+	hub := NewHub()
+	h, err := New(Options{
+		DataDir:  dir,
+		CacheDir: filepath.Join(dir, "cache"),
+		Version:  "0.0.6-test",
+		Mode:     "web",
+		Push:     hub.Push,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { h.Close() })
+	api := NewAPI(h)
+	memFS := fstest.MapFS{"index.html": {Data: []byte("<html>ok</html>")}}
+	srv := httptest.NewServer(Handler(api, hub, memFS, "secret-tok"))
+	defer srv.Close()
+
+	// 1. Disabled + no token => 401 (must not bypass serve token gate).
+	resp, err := http.Get(srv.URL + "/api/remote/info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/remote/info when disabled, got %d", resp.StatusCode)
+	}
+
+	// 2. Disabled + valid token => 404 (remote control disabled, no host identity leak).
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/remote/info", nil)
+	req.Header.Set("Authorization", "Bearer secret-tok")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for authenticated /api/remote/info when disabled, got %d", resp.StatusCode)
+	}
+
+	// 3. Disabled => WS handshake on /api/remote/ws without token fails.
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/remote/ws"
+	client := newTestRemoteClient(t)
+	if _, _, err := client.connect(t, wsURL, "", "", nil); err == nil {
+		t.Fatal("expected WS connect to fail when remote is disabled")
+	}
+
+	// 4. Enable remote control => /api/remote/info returns 200 and pairing works via serve WS.
+	s := h.getSettings()
+	s.Remote.Enabled = true
+	s.Remote.ListenAddr = "127.0.0.1:0"
+	if _, err := api.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.Get(srv.URL + "/api/remote/info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for /api/remote/info when enabled, got %d", resp.StatusCode)
+	}
+
+	pair, err := api.RemoteStartPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := api.RemoteStatus()
+	ws, _, err := client.connect(t, wsURL, st.HostPubKey, pair.Code, func() {
+		go func() {
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if cur := api.RemoteStatus(); len(cur.PendingPairs) > 0 {
+					_ = api.RemoteApprovePair(cur.PendingPairs[0].ID)
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}()
+	})
+	if err != nil {
+		t.Fatalf("expected serve WS connect to succeed when enabled: %v", err)
+	}
+	defer ws.Close()
+
+	// 5. Disable remote control again => active serve WS drops immediately & reconnect fails.
+	s.Remote.Enabled = false
+	if _, err := api.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var dummy []byte
+	if err := websocket.Message.Receive(ws, &dummy); err == nil {
+		t.Fatal("expected active serve WS session to close when remote is disabled")
+	}
+	if _, _, err := client.connect(t, wsURL, st.HostPubKey, "", nil); err == nil {
+		t.Fatal("expected authorized client reconnect to fail after disabling remote")
+	}
+}
+
+func TestRemoteBlockedMethodsAndSettingsIsolation(t *testing.T) {
+	h, api, wsURL := newTestHostWithRemote(t)
+	s := h.getSettings()
+	s.Remote.RelayToken = "top-secret-relay-token"
+	s.Remote.Webhooks = []RemoteWebhook{{ID: "w1", Name: "Bark", Preset: "bark", URL: "https://api.day.app/secret"}}
+	if _, err := api.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	st := api.RemoteStatus()
+	pair, err := api.RemoteStartPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newTestRemoteClient(t)
+	ws, cipher, err := client.connect(t, wsURL, st.HostPubKey, pair.Code, func() {
+		go func() {
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if cur := api.RemoteStatus(); len(cur.PendingPairs) > 0 {
+					_ = api.RemoteApprovePair(cur.PendingPairs[0].ID)
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}()
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ws.Close()
+
+	callRPC := func(id, method string, args ...any) remoteWireMsg {
+		rawArgs := make([]json.RawMessage, len(args))
+		for i, a := range args {
+			b, _ := json.Marshal(a)
+			rawArgs[i] = b
+		}
+		b, _ := json.Marshal(remoteWireMsg{Kind: "rpc_req", ID: id, Method: method, Args: rawArgs})
+		if err := websocket.Message.Send(ws, cipher.Seal(b)); err != nil {
+			t.Fatal(err)
+		}
+		for {
+			_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
+			var frame []byte
+			if err := websocket.Message.Receive(ws, &frame); err != nil {
+				t.Fatal(err)
+			}
+			plain, err := cipher.Open(frame)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m remoteWireMsg
+			if err := json.Unmarshal(plain, &m); err != nil {
+				t.Fatal(err)
+			}
+			if m.Kind == "rpc_res" && m.ID == id {
+				return m
+			}
+		}
+	}
+
+	blockedCases := []string{
+		"PickFolder",
+		"OpenEditorWindow",
+		"CloseEditorWindow",
+		"FocusMainWindow",
+		"SetEditorAlwaysOnTop",
+		"SetEditorDirty",
+		"Reveal",
+		"OpenExternal",
+		"CheckUpdates",
+		"RemoteStatus",
+		"RemoteStartPair",
+		"RemoteCancelPair",
+		"RemoteApprovePair",
+		"RemoteRejectPair",
+		"RemoteRevokeClient",
+		"RemoteStartTunnel",
+		"RemoteStopTunnel",
+		"RemoteTestWebhook",
+	}
+	for _, method := range blockedCases {
+		t.Run("block_"+method, func(t *testing.T) {
+			res := callRPC("blk-"+method, method)
+			if res.Error == "" {
+				t.Fatalf("expected method %s to be blocked over remote RPC", method)
+			}
+		})
+	}
+
+	// Bootstrap over remote must not leak RelayToken or Webhooks.
+	bootRes := callRPC("boot", "Bootstrap")
+	if bootRes.Error != "" {
+		t.Fatalf("Bootstrap failed: %s", bootRes.Error)
+	}
+	bootJSON, _ := json.Marshal(bootRes.Result)
+	if strings.Contains(string(bootJSON), "top-secret-relay-token") || strings.Contains(string(bootJSON), "api.day.app/secret") {
+		t.Fatalf("remote Bootstrap leaked sensitive remote settings: %s", bootJSON)
+	}
+
+	// Remote SaveSettings can update regular settings (e.g. Theme) but cannot alter Settings.Remote.
+	evil := h.getSettings()
+	evil.Theme = "dark"
+	evil.Remote.Enabled = false
+	evil.Remote.RelayURL = "wss://attacker.invalid"
+	evil.Remote.RelayToken = "evil-token"
+	evil.Remote.CloudflaredEnabled = true
+	evil.Remote.Webhooks = nil
+	saveRes := callRPC("save", "SaveSettings", evil)
+	if saveRes.Error != "" {
+		t.Fatalf("SaveSettings failed: %s", saveRes.Error)
+	}
+	after := h.getSettings()
+	if after.Theme != "dark" {
+		t.Fatalf("expected non-remote setting Theme=dark to persist, got %q", after.Theme)
+	}
+	if !after.Remote.Enabled || after.Remote.RelayURL != "" || after.Remote.RelayToken != "top-secret-relay-token" || len(after.Remote.Webhooks) != 1 {
+		t.Fatalf("remote SaveSettings modified protected Settings.Remote: %+v", after.Remote)
+	}
+}
+
+func TestRemotePairCodeOneTimeUse(t *testing.T) {
+	_, api, wsURL := newTestHostWithRemote(t)
+	st := api.RemoteStatus()
+	pair, err := api.RemoteStartPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c1 := newTestRemoteClient(t)
+	c2 := newTestRemoteClient(t)
+
+	c1Pending := make(chan struct{})
+	c1Done := make(chan error, 1)
+	go func() {
+		ws, _, err := c1.connect(t, wsURL, st.HostPubKey, pair.Code, func() {
+			close(c1Pending)
+		})
+		if ws != nil {
+			ws.Close()
+		}
+		c1Done <- err
+	}()
+
+	select {
+	case <-c1Pending:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first client to reach pair_pending")
+	}
+
+	// Second client reusing the same pairing code must be rejected immediately.
+	if _, _, err := c2.connect(t, wsURL, st.HostPubKey, pair.Code, nil); err == nil {
+		t.Fatal("expected second client reusing one-time pair code to fail")
+	}
+	cur := api.RemoteStatus()
+	if len(cur.PendingPairs) != 1 {
+		t.Fatalf("expected exactly 1 pending pair, got %d", len(cur.PendingPairs))
+	}
+	if cur.ActivePair != nil {
+		t.Fatal("expected activePair to be cleared once consumed")
+	}
+
+	// Approve c1 cleanly so goroutine exits.
+	if err := api.RemoteApprovePair(cur.PendingPairs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-c1Done; err != nil {
+		t.Fatalf("expected first client pairing to succeed after approval: %v", err)
+	}
+}
+
+func TestRemoteRelayTOFUAntiHijack(t *testing.T) {
+	// Open relay (no shared token): TOFU Ed25519 challenge-response must stop deviceId hijacking.
+	relay := NewRelayServer("")
+	relaySrv := httptest.NewServer(relay.Handler())
+	defer relaySrv.Close()
+	relayWSBase := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
+
+	h, api, _ := newTestHostWithRemote(t)
+	s := h.getSettings()
+	s.Remote.RelayURL = relayWSBase
+	if _, err := api.SaveSettings(s); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if api.RemoteStatus().RelayStatus == "connected" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	st := api.RemoteStatus()
+	if st.RelayStatus != "connected" {
+		t.Fatalf("legitimate host did not connect to relay: %+v", st)
+	}
+
+	// Attacker tries to register the exact same deviceId using a different Ed25519 key.
+	attackerPub, attackerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attackerWS, err := dialWSWithToken(relayWSBase+"/relay/host?deviceId="+st.DeviceID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attackerWS.Close()
+
+	var chRaw string
+	if err := websocket.Message.Receive(attackerWS, &chRaw); err != nil {
+		t.Fatalf("attacker did not receive challenge: %v", err)
+	}
+	var ch relayControlMsg
+	if err := json.Unmarshal([]byte(chRaw), &ch); err != nil || ch.Type != "challenge" {
+		t.Fatalf("unexpected challenge msg: %s", chRaw)
+	}
+	sig := ed25519.Sign(attackerPriv, relayHostChallengeMessage(st.DeviceID, ch.Nonce))
+	if err := sendWSJSON(attackerWS, relayControlMsg{
+		Type:       "register",
+		HostPubKey: b64uEncode(attackerPub),
+		Signature:  b64uEncode(sig),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var respRaw string
+	if err := websocket.Message.Receive(attackerWS, &respRaw); err != nil {
+		t.Fatalf("expected error response to attacker: %v", err)
+	}
+	var resp relayControlMsg
+	if err := json.Unmarshal([]byte(respRaw), &resp); err != nil || resp.Type != "error" || resp.Code != "device_id_conflict" {
+		t.Fatalf("expected device_id_conflict rejection, got: %s", respRaw)
+	}
+
+	// Legitimate host must still be registered and reachable through the relay.
+	pair, err := api.RemoteStartPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := newTestRemoteClient(t)
+	clientWS, _, err := client.connect(t, relayWSBase+"/relay/client/"+st.DeviceID, st.HostPubKey, pair.Code, func() {
+		go func() {
+			dl := time.Now().Add(2 * time.Second)
+			for time.Now().Before(dl) {
+				if cur := api.RemoteStatus(); len(cur.PendingPairs) > 0 {
+					_ = api.RemoteApprovePair(cur.PendingPairs[0].ID)
+					return
+				}
+				time.Sleep(15 * time.Millisecond)
+			}
+		}()
+	})
+	if err != nil {
+		t.Fatalf("legitimate host became unreachable after hijack attempt: %v", err)
+	}
+	clientWS.Close()
 }

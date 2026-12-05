@@ -90,6 +90,14 @@ func Handler(api *API, hub *Hub, frontend fs.FS, token string) http.Handler {
 
 	mux.HandleFunc("GET /api/workspace/file", serveWorkspaceFile)
 	mux.HandleFunc("GET /api/space/artifact/{space}/{session}/{artifact}", api.serveSpaceArtifact)
+	// When remote control is disabled, authenticated /api/remote/* requests get 404
+	// instead of falling through to the SPA index.html fallback.
+	disabledRemote := func(w http.ResponseWriter, r *http.Request) {
+		httpError(w, http.StatusNotFound, "remote control disabled")
+	}
+	mux.HandleFunc("GET /api/remote/", disabledRemote)
+	mux.HandleFunc("OPTIONS /api/remote/", disabledRemote)
+	mux.HandleFunc("POST /api/remote/", disabledRemote)
 
 	// Remote E2EE endpoints perform their own mutual Ed25519 + X25519 authentication,
 	// so they bypass the legacy serve-mode cookie/bearer gate.
@@ -149,7 +157,8 @@ func Handler(api *API, hub *Hub, frontend fs.FS, token string) http.Handler {
 
 	withRemote := func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/api/remote/") {
+			if strings.HasPrefix(r.URL.Path, "/api/remote/") &&
+				api != nil && api.h != nil && api.h.remote != nil && api.h.remote.IsEnabled() {
 				remoteMux.ServeHTTP(w, r)
 				return
 			}

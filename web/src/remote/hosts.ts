@@ -15,9 +15,33 @@ import {
 const HOSTS_STORAGE_KEY = "x-chat.remoteHosts.v1";
 const ACTIVE_HOST_KEY = "x-chat.activeRemoteHost.v1";
 
+function safeStorageGet(key: string): string | null {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorageSet(key: string, val: string) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.setItem(key, val);
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
+function safeStorageRemove(key: string) {
+  try {
+    if (typeof localStorage !== "undefined") localStorage.removeItem(key);
+  } catch {
+    /* ignore */
+  }
+}
+
 function loadSavedHosts(): SavedRemoteHost[] {
   try {
-    const raw = localStorage.getItem(HOSTS_STORAGE_KEY);
+    const raw = safeStorageGet(HOSTS_STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? (parsed as SavedRemoteHost[]) : [];
@@ -27,11 +51,7 @@ function loadSavedHosts(): SavedRemoteHost[] {
 }
 
 function persistSavedHosts(hosts: SavedRemoteHost[]) {
-  try {
-    localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(hosts));
-  } catch {
-    /* ignore storage quota errors */
-  }
+  safeStorageSet(HOSTS_STORAGE_KEY, JSON.stringify(hosts));
 }
 
 function captureInitialURLParams(): {
@@ -59,7 +79,7 @@ const initialParams = captureInitialURLParams();
 
 export const remoteState = reactive({
   hosts: loadSavedHosts() as SavedRemoteHost[],
-  activeHostId: (localStorage.getItem(ACTIVE_HOST_KEY) || null) as string | null,
+  activeHostId: (safeStorageGet(ACTIVE_HOST_KEY) || null) as string | null,
   connStatus: "idle" as RemoteConnState,
   connRoute: "",
   connError: "",
@@ -159,7 +179,7 @@ export function disconnectRemote() {
   remoteState.connStatus = "idle";
   remoteState.connRoute = "";
   remoteState.connError = "";
-  localStorage.removeItem(ACTIVE_HOST_KEY);
+  safeStorageRemove(ACTIVE_HOST_KEY);
 }
 
 export async function connectSavedHost(deviceId: string): Promise<SavedRemoteHost> {
@@ -175,7 +195,7 @@ export async function connectSavedHost(deviceId: string): Promise<SavedRemoteHos
 
   remoteState.activeHostId = host.deviceId;
   remoteState.connError = "";
-  localStorage.setItem(ACTIVE_HOST_KEY, host.deviceId);
+  safeStorageSet(ACTIVE_HOST_KEY, host.deviceId);
 
   const conn = new RemoteConnection({
     endpoints: host.endpoints,
@@ -261,7 +281,7 @@ export async function pairWithRemotePayload(payload: RemotePairPayload): Promise
     };
     upsertHost(saved);
     remoteState.activeHostId = saved.deviceId;
-    localStorage.setItem(ACTIVE_HOST_KEY, saved.deviceId);
+    safeStorageSet(ACTIVE_HOST_KEY, saved.deviceId);
     remoteState.pendingURLPair = null;
     return saved;
   } catch (e) {
@@ -269,7 +289,7 @@ export async function pairWithRemotePayload(payload: RemotePairPayload): Promise
       conn.close();
       activeConn = null;
       remoteState.activeHostId = null;
-      localStorage.removeItem(ACTIVE_HOST_KEY);
+      safeStorageRemove(ACTIVE_HOST_KEY);
     }
     throw e;
   }
@@ -335,14 +355,14 @@ export async function pairWithManualEndpoint(
     };
     upsertHost(saved);
     remoteState.activeHostId = saved.deviceId;
-    localStorage.setItem(ACTIVE_HOST_KEY, saved.deviceId);
+    safeStorageSet(ACTIVE_HOST_KEY, saved.deviceId);
     return saved;
   } catch (e) {
     if (activeConn === conn) {
       conn.close();
       activeConn = null;
       remoteState.activeHostId = null;
-      localStorage.removeItem(ACTIVE_HOST_KEY);
+      safeStorageRemove(ACTIVE_HOST_KEY);
     }
     throw e;
   }

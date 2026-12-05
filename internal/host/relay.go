@@ -1,6 +1,7 @@
 package host
 
 import (
+	"crypto/ed25519"
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
@@ -54,18 +55,20 @@ type relayPendingSlot struct {
 type RelayServer struct {
 	token string
 
-	mu      sync.Mutex
-	hosts   map[string]*relayHostConn
-	pending map[string]*relayPendingSlot
+	mu            sync.Mutex
+	hosts         map[string]*relayHostConn
+	devicePubKeys map[string]string // TOFU: deviceId -> base64url Ed25519 hostPubKey
+	pending       map[string]*relayPendingSlot
 }
 
 // NewRelayServer creates a new blind relay handler. When token is non-empty,
 // every host and client connection must carry it via Bearer header or ?token=.
 func NewRelayServer(token string) *RelayServer {
 	return &RelayServer{
-		token:   strings.TrimSpace(token),
-		hosts:   map[string]*relayHostConn{},
-		pending: map[string]*relayPendingSlot{},
+		token:         strings.TrimSpace(token),
+		hosts:         map[string]*relayHostConn{},
+		devicePubKeys: map[string]string{},
+		pending:       map[string]*relayPendingSlot{},
 	}
 }
 
@@ -113,19 +116,66 @@ func (rs *RelayServer) wsServer(fn func(*websocket.Conn)) http.Handler {
 	})
 }
 
+func relayHostChallengeMessage(deviceID, nonce string) []byte {
+	return []byte("relay-host:" + deviceID + ":" + nonce)
+}
+
 func (rs *RelayServer) handleHost(ws *websocket.Conn) {
 	defer ws.Close()
 	deviceID := strings.TrimSpace(ws.Request().URL.Query().Get("deviceId"))
 	if deviceID == "" {
 		return
 	}
+
+	// Challenge-response Ed25519 TOFU: prevents an unauthenticated peer on an
+	// open relay from hijacking an already-registered deviceId.
+	nonceRaw, err := randomBytes(16)
+	if err != nil {
+		return
+	}
+	nonce := b64uEncode(nonceRaw)
+	if err := sendWSJSON(ws, relayControlMsg{Type: "challenge", Nonce: nonce}); err != nil {
+		return
+	}
+	_ = ws.SetReadDeadline(time.Now().Add(10 * time.Second))
+	var regRaw string
+	if err := websocket.Message.Receive(ws, &regRaw); err != nil {
+		return
+	}
+	_ = ws.SetReadDeadline(time.Time{})
+
+	var reg relayControlMsg
+	if err := json.Unmarshal([]byte(regRaw), &reg); err != nil || reg.Type != "register" {
+		_ = sendWSJSON(ws, relayControlMsg{Type: "error", Code: "bad_register", Message: "missing register response"})
+		return
+	}
+	pubRaw, err := b64uDecode(reg.HostPubKey)
+	sigRaw, sigErr := b64uDecode(reg.Signature)
+	if err != nil || sigErr != nil ||
+		len(pubRaw) != ed25519.PublicKeySize ||
+		len(sigRaw) != ed25519.SignatureSize ||
+		!ed25519.Verify(ed25519.PublicKey(pubRaw), relayHostChallengeMessage(deviceID, nonce), sigRaw) {
+		_ = sendWSJSON(ws, relayControlMsg{Type: "error", Code: "bad_signature", Message: "invalid host challenge signature"})
+		return
+	}
+	pubB64 := b64uEncode(pubRaw)
+
 	hc := &relayHostConn{ws: ws}
 	rs.mu.Lock()
+	if pinned, ok := rs.devicePubKeys[deviceID]; ok && pinned != pubB64 {
+		rs.mu.Unlock()
+		_ = sendWSJSON(ws, relayControlMsg{Type: "error", Code: "device_id_conflict", Message: "deviceId already bound to another host key"})
+		return
+	}
+	rs.devicePubKeys[deviceID] = pubB64
 	old := rs.hosts[deviceID]
 	rs.hosts[deviceID] = hc
 	rs.mu.Unlock()
 	if old != nil && old.ws != ws {
 		_ = old.ws.Close()
+	}
+	if err := hc.sendJSON(relayControlMsg{Type: "registered"}); err != nil {
+		return
 	}
 
 	defer func() {

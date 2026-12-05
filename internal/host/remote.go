@@ -107,28 +107,28 @@ type RemoteManager struct {
 	hostPubB64 string
 	hostFP     string
 
-	mu            sync.Mutex
-	enabled       bool
-	running       bool
-	lastErr       string
-	listenAddr    string
-	actualAddr    string
-	srv           *http.Server
-	authorized    map[string]*AuthorizedClient // keyed by base64url pubKey
-	pendingPairs  map[string]*pendingPairEntry
-	activePair    *activePairEntry
-	sessions      map[string]*remoteSession
-	calls         map[string]method
-	tunnelStatus  string // off | starting | running | error
-	tunnelURL     string
-	tunnelErr     string
-	tunnelCmd     *exec.Cmd
-	tunnelCancel  context.CancelFunc
-	relayStatus   string // off | connecting | connected | error
-	relayErr      string
-	relayCancel   context.CancelFunc
-	relayConfig   string
-	closed        bool
+	mu           sync.Mutex
+	enabled      bool
+	running      bool
+	lastErr      string
+	listenAddr   string
+	actualAddr   string
+	srv          *http.Server
+	authorized   map[string]*AuthorizedClient // keyed by base64url pubKey
+	pendingPairs map[string]*pendingPairEntry
+	activePair   *activePairEntry
+	sessions     map[string]*remoteSession
+	calls        map[string]method
+	tunnelStatus string // off | starting | running | error
+	tunnelURL    string
+	tunnelErr    string
+	tunnelCmd    *exec.Cmd
+	tunnelCancel context.CancelFunc
+	relayStatus  string // off | connecting | connected | error
+	relayErr     string
+	relayCancel  context.CancelFunc
+	relayConfig  string
+	closed       bool
 }
 
 func newRemoteManager(h *Host) *RemoteManager {
@@ -230,6 +230,14 @@ func (rm *RemoteManager) deviceName() string {
 	return "x-chat-" + rm.deviceID[:6]
 }
 
+// IsEnabled reports whether remote control is currently enabled and the manager is open.
+func (rm *RemoteManager) IsEnabled() bool {
+	rm.mu.Lock()
+	enabled := rm.enabled && !rm.closed
+	rm.mu.Unlock()
+	return enabled
+}
+
 // ApplySettings reconciles the listener, cloudflared tunnel, and outbound relay
 // with the current Settings.Remote configuration.
 func (rm *RemoteManager) ApplySettings(s RemoteSettings) {
@@ -244,7 +252,6 @@ func (rm *RemoteManager) ApplySettings(s RemoteSettings) {
 		wantAddr = defaultRemoteListenAddr
 	}
 	needRestartListener := s.Enabled && (!rm.running || rm.listenAddr != wantAddr)
-	needStopListener := !s.Enabled && rm.running
 	wantRelay := ""
 	if s.Enabled && strings.TrimSpace(s.RelayURL) != "" {
 		wantRelay = strings.TrimSpace(s.RelayURL) + "\x00" + strings.TrimSpace(s.RelayToken)
@@ -252,9 +259,19 @@ func (rm *RemoteManager) ApplySettings(s RemoteSettings) {
 	relayChanged := wantRelay != rm.relayConfig
 	wantTunnel := s.Enabled && s.CloudflaredEnabled
 	hasTunnel := rm.tunnelStatus == "starting" || rm.tunnelStatus == "running"
+	if !s.Enabled {
+		rm.activePair = nil
+		for _, p := range rm.pendingPairs {
+			select {
+			case p.ch <- false:
+			default:
+			}
+		}
+		rm.pendingPairs = map[string]*pendingPairEntry{}
+	}
 	rm.mu.Unlock()
 
-	if needStopListener {
+	if !s.Enabled {
 		rm.stopListener()
 		rm.stopTunnel()
 		rm.stopRelay()
@@ -379,6 +396,10 @@ func (rm *RemoteManager) MountRoutes(mux *http.ServeMux) {
 }
 
 func (rm *RemoteManager) handleInfo(w http.ResponseWriter, r *http.Request) {
+	if !rm.IsEnabled() {
+		httpError(w, http.StatusNotFound, "remote control disabled")
+		return
+	}
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "GET, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
@@ -689,6 +710,7 @@ type remoteWireMsg struct {
 }
 
 // remoteBlockedMethods cannot be invoked by remote clients for safety and UX clarity.
+// All `Remote*` methods are also blocked unconditionally in handleRemoteRPC.
 var remoteBlockedMethods = map[string]string{
 	"PickFolder":           "远程模式下请使用目录浏览器选择工作目录",
 	"OpenEditorWindow":     "独立代码窗口仅在本地桌面端可用",
@@ -699,11 +721,6 @@ var remoteBlockedMethods = map[string]string{
 	"Reveal":               "打开本地文件管理器仅在本地桌面端可用",
 	"OpenExternal":         "打开本地浏览器仅在本地桌面端可用",
 	"CheckUpdates":         "应用更新仅在本地桌面端可用",
-	"RemoteStartPair":      "配对管理仅允许在本地桌面端操作",
-	"RemoteCancelPair":     "配对管理仅允许在本地桌面端操作",
-	"RemoteApprovePair":    "设备审批仅允许在本地桌面端操作",
-	"RemoteRejectPair":     "设备审批仅允许在本地桌面端操作",
-	"RemoteRevokeClient":   "吊销设备仅允许在本地桌面端操作",
 }
 
 func sendWSJSON(ws *websocket.Conn, v any) error {
@@ -717,6 +734,11 @@ func sendWSJSON(ws *websocket.Conn, v any) error {
 func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string) {
 	defer ws.Close()
 	ws.MaxPayloadBytes = 32 << 20
+
+	if !rm.IsEnabled() {
+		_ = sendWSJSON(ws, remoteHandshakeNotice{Type: "error", Code: "disabled", Message: "远程控制未开启"})
+		return
+	}
 
 	// 1. Read client_hello (bounded deadline).
 	_ = ws.SetReadDeadline(time.Now().Add(15 * time.Second))
@@ -827,7 +849,7 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 		cancelFunc: sessCancel,
 	}
 	rm.mu.Lock()
-	if rm.closed {
+	if rm.closed || !rm.enabled {
 		rm.mu.Unlock()
 		sessCancel()
 		return
@@ -918,6 +940,9 @@ func (rm *RemoteManager) checkOrAwaitAuthorization(
 		return false
 	}
 
+	// Consume the one-time pairing code immediately so no bystander can reuse it
+	// to enqueue a competing approval request while the first device waits.
+	rm.activePair = nil
 	reqID := newID()
 	entry := &pendingPairEntry{
 		info: PendingPair{
@@ -961,6 +986,11 @@ func (rm *RemoteManager) checkOrAwaitAuthorization(
 }
 
 func (rm *RemoteManager) handleRemoteRPC(ctx context.Context, sess *remoteSession, msg remoteWireMsg) {
+	if strings.HasPrefix(msg.Method, "Remote") {
+		b, _ := json.Marshal(remoteWireMsg{Kind: "rpc_res", ID: msg.ID, Error: "远程控制与设备管理仅允许在本地桌面端操作"})
+		sess.enqueue(ctx, b, false)
+		return
+	}
 	if reason, blocked := remoteBlockedMethods[msg.Method]; blocked {
 		b, _ := json.Marshal(remoteWireMsg{Kind: "rpc_res", ID: msg.ID, Error: reason})
 		sess.enqueue(ctx, b, false)
@@ -972,11 +1002,44 @@ func (rm *RemoteManager) handleRemoteRPC(ctx context.Context, sess *remoteSessio
 		sess.enqueue(ctx, b, false)
 		return
 	}
-	out, err := m.call(ctx, msg.Args)
+	args := msg.Args
+	// Remote callers cannot alter Settings.Remote (relay, tunnel, webhooks, listenAddr, enabled).
+	if msg.Method == "SaveSettings" && len(args) > 0 {
+		var incoming Settings
+		if err := json.Unmarshal(args[0], &incoming); err != nil {
+			b, _ := json.Marshal(remoteWireMsg{Kind: "rpc_res", ID: msg.ID, Error: fmt.Sprintf("argument 1: %v", err)})
+			sess.enqueue(ctx, b, false)
+			return
+		}
+		incoming.Remote = rm.h.getSettings().Remote
+		sanitized, err := json.Marshal(incoming)
+		if err != nil {
+			b, _ := json.Marshal(remoteWireMsg{Kind: "rpc_res", ID: msg.ID, Error: err.Error()})
+			sess.enqueue(ctx, b, false)
+			return
+		}
+		args = append([]json.RawMessage{sanitized}, args[1:]...)
+	}
+	out, err := m.call(ctx, args)
 	res := remoteWireMsg{Kind: "rpc_res", ID: msg.ID}
 	if err != nil {
 		res.Error = err.Error()
 	} else {
+		// Never leak remote management secrets (relay token, webhook URLs/secrets)
+		// back over remote Bootstrap / SaveSettings responses.
+		if bOut, ok := out.(Bootstrap); ok {
+			bOut.Settings.Remote = RemoteSettings{
+				Enabled:    bOut.Settings.Remote.Enabled,
+				DeviceName: bOut.Settings.Remote.DeviceName,
+			}
+			out = bOut
+		} else if sOut, ok := out.(Settings); ok {
+			sOut.Remote = RemoteSettings{
+				Enabled:    sOut.Remote.Enabled,
+				DeviceName: sOut.Remote.DeviceName,
+			}
+			out = sOut
+		}
 		res.Result = out
 	}
 	b, merr := json.Marshal(res)

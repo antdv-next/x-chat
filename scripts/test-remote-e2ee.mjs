@@ -79,7 +79,24 @@ async function run() {
       });
     });
 
-    // 3. Check public remote info endpoint.
+    // 3. Remote control is disabled by default: /api/remote/info must not expose host identity.
+    const disabledRes = await fetch(`${baseURL}/api/remote/info`);
+    assert.notEqual(disabledRes.status, 200, "remote info must not return 200 while disabled");
+
+    // Enable remote control on the host via local SaveSettings.
+    const localBoot = await httpRPC(baseURL, "Bootstrap");
+    await httpRPC(baseURL, "SaveSettings", [
+      {
+        ...localBoot.settings,
+        remote: {
+          ...(localBoot.settings.remote || {}),
+          enabled: true,
+          listenAddr: "127.0.0.1:0",
+          deviceName: "Interop-Host",
+        },
+      },
+    ]);
+
     const infoRes = await fetch(`${baseURL}/api/remote/info`);
     assert.equal(infoRes.status, 200);
     const info = await infoRes.json();
@@ -132,9 +149,18 @@ async function run() {
     const boot = await conn.call("Bootstrap", []);
     assert.ok(boot.version, "Bootstrap over E2EE WS returned version");
 
-    // 7. Verify desktop-only method is blocked remotely.
-    await assert.rejects(() => conn.call("PickFolder", []), /远程模式|仅本地/);
-    await assert.rejects(() => conn.call("RemoteApprovePair", ["fake"]), /仅允许在本地/);
+    // 7. Verify desktop-only and all Remote* management methods are blocked remotely.
+    for (const blocked of [
+      "PickFolder",
+      "RemoteStatus",
+      "RemoteStartPair",
+      "RemoteApprovePair",
+      "RemoteStartTunnel",
+      "RemoteStopTunnel",
+      "RemoteTestWebhook",
+    ]) {
+      await assert.rejects(() => conn.call(blocked, []), /远程模式|仅本地|仅允许在本地/);
+    }
 
     // 8. Verify encrypted workspace blob transfer.
     const fsMod = await import("node:fs");

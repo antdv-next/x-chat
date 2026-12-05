@@ -258,7 +258,14 @@ function formatTime(ms?: number): string {
       v-if="isViewingRemote"
       class="rounded-[10px] border border-solid border-line bg-hover px-3.5 py-3 text-[12.5px] text-ink-2"
     >
-      当前正在远程控制该桌面端。出于安全原因，设备配对审批与吊销仅允许在本地桌面端操作。
+      当前正在远程控制该桌面端。出于安全原因，远程控制开关、设备配对审批、隧道、Relay 与 Webhook 管理均仅允许在本地桌面端操作。
+    </div>
+
+    <div
+      v-else
+      class="rounded-[10px] border border-solid border-line bg-warn-soft px-3.5 py-2.5 text-[12px] text-ink"
+    >
+      <strong>安全提示：</strong>已批准的远程设备可执行终端命令、读写工作区文件并批准 Agent 权限，等价于<strong>完全控制本机</strong>。请仅配对你本人信任的设备，审批时务必核对双端指纹。
     </div>
 
     <!-- Master toggle & host identity -->
@@ -339,7 +346,12 @@ function formatTime(ms?: number): string {
       >
         <div class="min-w-0">
           <div class="text-[12.5px] font-medium text-ink truncate">{{ p.name }}</div>
-          <div class="text-[11px] text-ink-3 font-mono">指纹 {{ p.fingerprint }} · {{ p.remoteAddr || "remote" }}</div>
+          <div class="flex items-center gap-2 mt-1 flex-wrap">
+            <span class="px-2 py-0.5 rounded-[6px] bg-warn-soft font-mono text-[12px] font-semibold tracking-[0.06em] text-ink">
+              指纹 {{ p.fingerprint }}
+            </span>
+            <span class="text-[11px] text-ink-3 font-mono">{{ p.remoteAddr || "remote" }}</span>
+          </div>
         </div>
         <div class="flex items-center gap-1.5 flex-none">
           <Button size="small" type="primary" :disabled="isViewingRemote" @click="approvePair(p.id)">

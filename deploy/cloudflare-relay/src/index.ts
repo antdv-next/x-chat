@@ -3,6 +3,10 @@
  *
  * Protocol:
  * - Desktop host opens control WS:  GET /relay/host?deviceId=<id>
+ *   - Relay sends `{ type: "challenge", nonce }`
+ *   - Host signs `relay-host:<deviceId>:<nonce>` with Ed25519 and replies `{ type: "register", hostPubKey, signature }`
+ *   - Relay verifies signature and enforces TOFU binding (deviceId -> hostPubKey) so other peers cannot hijack deviceId
+ *   - Relay sends `{ type: "registered" }`
  * - Remote client opens data WS:    GET /relay/client/<deviceId>
  * - Relay tells host `{ type: "accept", sessionId }` on control WS
  * - Desktop host opens data WS:     GET /relay/accept/<sessionId>
@@ -13,6 +17,23 @@
 export interface Env {
   RELAY_HUB: DurableObjectNamespace;
   RELAY_TOKEN?: string;
+}
+
+const te = new TextEncoder();
+
+function b64uEncode(bytes: Uint8Array): string {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function b64uDecode(str: string): Uint8Array {
+  const s = str.trim().replace(/-/g, "+").replace(/_/g, "/");
+  const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+  const bin = atob(s + pad);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
 }
 
 function checkToken(req: Request, env: Env): boolean {
@@ -54,8 +75,27 @@ interface PendingClient {
 }
 
 export class RelayHub implements DurableObject {
+  private ctx: DurableObjectState;
   private hosts = new Map<string, WebSocket>();
+  private devicePubKeys = new Map<string, string>();
   private pending = new Map<string, PendingClient>();
+
+  constructor(ctx: DurableObjectState) {
+    this.ctx = ctx;
+  }
+
+  private async getPinnedPubKey(deviceId: string): Promise<string | undefined> {
+    const cached = this.devicePubKeys.get(deviceId);
+    if (cached) return cached;
+    const stored = await this.ctx.storage.get<string>(`tofu:${deviceId}`);
+    if (stored) this.devicePubKeys.set(deviceId, stored);
+    return stored;
+  }
+
+  private async pinPubKey(deviceId: string, pubB64: string): Promise<void> {
+    this.devicePubKeys.set(deviceId, pubB64);
+    await this.ctx.storage.put(`tofu:${deviceId}`, pubB64);
+  }
 
   async fetch(req: Request): Promise<Response> {
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -72,19 +112,7 @@ export class RelayHub implements DurableObject {
         server.close(1008, "missing deviceId");
         return new Response(null, { status: 101, webSocket: client });
       }
-      const prev = this.hosts.get(deviceId);
-      if (prev && prev !== server) {
-        try {
-          prev.close(1000, "replaced");
-        } catch {}
-      }
-      this.hosts.set(deviceId, server);
-      server.addEventListener("close", () => {
-        if (this.hosts.get(deviceId) === server) this.hosts.delete(deviceId);
-      });
-      server.addEventListener("error", () => {
-        if (this.hosts.get(deviceId) === server) this.hosts.delete(deviceId);
-      });
+      this.handleHostAuth(deviceId, server);
       return new Response(null, { status: 101, webSocket: client });
     }
 
@@ -141,6 +169,88 @@ export class RelayHub implements DurableObject {
 
     server.close(1008, "not found");
     return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private handleHostAuth(deviceId: string, server: WebSocket) {
+    const nonceBytes = new Uint8Array(16);
+    crypto.getRandomValues(nonceBytes);
+    const nonce = b64uEncode(nonceBytes);
+    let authed = false;
+
+    const authTimer = setTimeout(() => {
+      if (!authed) {
+        try {
+          server.send(JSON.stringify({ type: "error", code: "auth_timeout", message: "challenge timeout" }));
+          server.close(1008, "auth_timeout");
+        } catch {}
+      }
+    }, 10_000);
+
+    server.send(JSON.stringify({ type: "challenge", nonce }));
+
+    const onMessage = async (ev: MessageEvent) => {
+      if (authed) return;
+      clearTimeout(authTimer);
+      try {
+        const msg = JSON.parse(typeof ev.data === "string" ? ev.data : "") as {
+          type?: string;
+          hostPubKey?: string;
+          signature?: string;
+        };
+        if (msg.type !== "register" || !msg.hostPubKey || !msg.signature) {
+          server.send(JSON.stringify({ type: "error", code: "bad_register", message: "missing register response" }));
+          server.close(1008, "bad_register");
+          return;
+        }
+        const pubRaw = b64uDecode(msg.hostPubKey);
+        const sigRaw = b64uDecode(msg.signature);
+        if (pubRaw.byteLength !== 32 || sigRaw.byteLength !== 64) {
+          server.send(JSON.stringify({ type: "error", code: "bad_signature", message: "invalid host key or signature" }));
+          server.close(1008, "bad_signature");
+          return;
+        }
+        const key = await crypto.subtle.importKey("raw", pubRaw, "Ed25519", false, ["verify"]);
+        const ok = await crypto.subtle.verify("Ed25519", key, sigRaw, te.encode(`relay-host:${deviceId}:${nonce}`));
+        if (!ok) {
+          server.send(JSON.stringify({ type: "error", code: "bad_signature", message: "invalid host challenge signature" }));
+          server.close(1008, "bad_signature");
+          return;
+        }
+        const pubB64 = b64uEncode(pubRaw);
+        const pinned = await this.getPinnedPubKey(deviceId);
+        if (pinned && pinned !== pubB64) {
+          server.send(JSON.stringify({ type: "error", code: "device_id_conflict", message: "deviceId already bound to another host key" }));
+          server.close(1008, "device_id_conflict");
+          return;
+        }
+        if (!pinned) await this.pinPubKey(deviceId, pubB64);
+
+        authed = true;
+        const prev = this.hosts.get(deviceId);
+        if (prev && prev !== server) {
+          try {
+            prev.close(1000, "replaced");
+          } catch {}
+        }
+        this.hosts.set(deviceId, server);
+        server.send(JSON.stringify({ type: "registered" }));
+      } catch {
+        try {
+          server.send(JSON.stringify({ type: "error", code: "bad_register", message: "register failed" }));
+          server.close(1008, "bad_register");
+        } catch {}
+      }
+    };
+
+    server.addEventListener("message", (ev) => {
+      void onMessage(ev);
+    });
+    const cleanup = () => {
+      clearTimeout(authTimer);
+      if (this.hosts.get(deviceId) === server) this.hosts.delete(deviceId);
+    };
+    server.addEventListener("close", cleanup);
+    server.addEventListener("error", cleanup);
   }
 
   private pipe(a: WebSocket, b: WebSocket) {

@@ -350,7 +350,10 @@ onBeforeUnmount(() => {
                   </div>
                   <div class="text-[12px] text-ink-2">
                     <div class="font-medium text-ink truncate">{{ p.name }}</div>
-                    <div class="text-[11px] font-mono text-ink-3 mt-0.5">指纹 {{ p.fingerprint }}</div>
+                    <div class="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] bg-warn-soft font-mono text-[12.5px] font-semibold tracking-[0.06em] text-ink">
+                      指纹 {{ p.fingerprint }}
+                    </div>
+                    <div class="text-[11px] text-ink-3 mt-1">请与手机端显示的指纹核对一致后再批准</div>
                   </div>
                   <div class="flex items-center justify-end gap-1.5">
                     <Button size="small" danger @click="rejectPendingPair(p.id)">
