@@ -2,22 +2,32 @@
 import { App as AntApp, ConfigProvider, message } from "antdv-next";
 import { XProvider } from "@antdv-next/x";
 import { XProProvider, zhCN as xProZhCN } from "@antdv-next/x-pro";
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import AppSidebar from "./components/AppSidebar.vue";
-import BotsDialog from "./components/BotsDialog.vue";
-import BotWelcome from "./components/BotWelcome.vue";
 import ChatView from "./components/ChatView.vue";
 import NewChat from "./components/NewChat.vue";
-import SettingsDialog from "./components/SettingsDialog.vue";
-import SpaceDialog from "./components/SpaceDialog.vue";
-import SpaceView from "./components/SpaceView.vue";
-import SpaceWelcome from "./components/SpaceWelcome.vue";
-import FloatingCodeWindow from "./components/FloatingCodeWindow.vue";
-import WorkspacePanel from "./components/WorkspacePanel.vue";
 import { api, inApp } from "./api";
 import { activeWorkspaceCwd, dispose, init, initEditorWindow, isDark, newConversation, openWorkspaceFile, openWorkspaceSearch, store, themeBackground } from "./store";
 import { antdThemeFor } from "./theme";
 import { editorDisplayMode, isDetachedEditorWindow, useNativeEditorWindow } from "./workspaceEditor";
+
+const BotsDialog = defineAsyncComponent(() => import("./components/BotsDialog.vue"));
+const BotWelcome = defineAsyncComponent(() => import("./components/BotWelcome.vue"));
+const SettingsDialog = defineAsyncComponent(() => import("./components/SettingsDialog.vue"));
+const SpaceDialog = defineAsyncComponent(() => import("./components/SpaceDialog.vue"));
+const SpaceView = defineAsyncComponent(() => import("./components/SpaceView.vue"));
+const SpaceWelcome = defineAsyncComponent(() => import("./components/SpaceWelcome.vue"));
+const FloatingCodeWindow = defineAsyncComponent(() => import("./components/FloatingCodeWindow.vue"));
+const WorkspacePanel = defineAsyncComponent(() => import("./components/WorkspacePanel.vue"));
+
+const settingsMounted = ref(store.settingsOpen);
+const botsMounted = ref(store.botsOpen);
+const spaceDialogMounted = ref(store.spaceDialogOpen);
+const workspaceMounted = ref(store.workspaceOpen);
+watch(() => store.settingsOpen, (open) => { if (open) settingsMounted.value = true; });
+watch(() => store.botsOpen, (open) => { if (open) botsMounted.value = true; });
+watch(() => store.spaceDialogOpen, (open) => { if (open) spaceDialogMounted.value = true; });
+watch(() => store.workspaceOpen, (open) => { if (open) workspaceMounted.value = true; });
 
 const theme = computed(() => antdThemeFor(isDark.value, themeBackground.value === "solid"));
 const textAreaConfig = { changeOnComposing: true };
@@ -232,14 +242,15 @@ onBeforeUnmount(() => {
                     </template>
                   </div>
                   <WorkspacePanel
+                    v-if="workspaceMounted"
                     :open="store.workspaceOpen"
                     :cwd="activeWorkspaceCwd"
                     @close="store.workspaceOpen = false"
                   />
                 </main>
-                <SettingsDialog v-model:open="store.settingsOpen" />
-                <BotsDialog v-model:open="store.botsOpen" />
-                <SpaceDialog v-model:open="store.spaceDialogOpen" />
+                <SettingsDialog v-if="settingsMounted" v-model:open="store.settingsOpen" />
+                <BotsDialog v-if="botsMounted" v-model:open="store.botsOpen" />
+                <SpaceDialog v-if="spaceDialogMounted" v-model:open="store.spaceDialogOpen" />
                 <FloatingCodeWindow v-if="editorDisplayMode === 'floating' && !useNativeEditorWindow" />
               </template>
             </template>
