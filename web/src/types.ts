@@ -322,6 +322,109 @@ export interface Settings {
   agents: Record<string, AgentOverride>;
   customAgents: CustomAgent[] | null;
   bots?: Bot[] | null;
+  remote?: RemoteSettings;
+}
+
+export type RemoteWebhookPreset = "bark" | "ntfy" | "feishu" | "dingtalk" | "wecom" | "telegram" | "custom";
+
+export interface RemoteWebhook {
+  id: string;
+  name: string;
+  preset: RemoteWebhookPreset;
+  url: string;
+  secret?: string;
+  enabled: boolean;
+  onNeedYou: boolean;
+  onTurnDone: boolean;
+  includeDetails?: boolean;
+}
+
+export interface RemoteSettings {
+  enabled: boolean;
+  deviceName?: string;
+  listenAddr?: string;
+  customUrl?: string;
+  relayUrl?: string;
+  relayToken?: string;
+  cloudflaredEnabled?: boolean;
+  webAppUrl?: string;
+  webhooks?: RemoteWebhook[];
+}
+
+export type RemoteEndpointKind = "lan" | "tailscale" | "cloudflared" | "custom" | "relay";
+
+export interface RemoteEndpoint {
+  kind: RemoteEndpointKind;
+  label: string;
+  url: string;
+  priority: number;
+}
+
+export interface AuthorizedClient {
+  pubKey: string;
+  fingerprint: string;
+  name: string;
+  pairedAt: number;
+  lastSeenAt?: number;
+  online?: boolean;
+}
+
+export interface PendingPair {
+  id: string;
+  pubKey: string;
+  fingerprint: string;
+  name: string;
+  remoteAddr?: string;
+  createdAt: number;
+}
+
+export interface ActivePairSession {
+  code: string;
+  expiresAt: number;
+  payload: string;
+  shareUrl?: string;
+}
+
+export interface RemoteStatus {
+  enabled: boolean;
+  running: boolean;
+  error?: string;
+  deviceId: string;
+  deviceName: string;
+  hostPubKey: string;
+  fingerprint: string;
+  listenAddr?: string;
+  endpoints: RemoteEndpoint[];
+  tunnelStatus?: "off" | "starting" | "running" | "error";
+  tunnelUrl?: string;
+  tunnelError?: string;
+  cloudflaredFound: boolean;
+  tailscaleFound: boolean;
+  relayStatus?: "off" | "connecting" | "connected" | "error";
+  relayError?: string;
+  connectedClients: number;
+  authorizedClients: AuthorizedClient[];
+  pendingPairs: PendingPair[];
+  activePair?: ActivePairSession | null;
+}
+
+export interface SavedRemoteHost {
+  deviceId: string;
+  deviceName: string;
+  hostPubKey: string;
+  fingerprint: string;
+  endpoints: RemoteEndpoint[];
+  addedAt: number;
+  lastConnectedAt?: number;
+}
+
+export interface RemotePairPayload {
+  v: number;
+  deviceId: string;
+  deviceName: string;
+  hostPubKey: string;
+  pairCode: string;
+  endpoints: RemoteEndpoint[];
 }
 
 export interface AgentInfo {
@@ -649,7 +752,8 @@ export type Push =
   | { kind: "space_session_removed"; spaceId: string; sessionId: string }
   | { kind: "space_removed"; spaceId: string }
   | { kind: "editor_open"; editorOpen: EditorOpenRequest }
-  | { kind: "editor_sync"; editorSync: EditorSyncEvent };
+  | { kind: "editor_sync"; editorSync: EditorSyncEvent }
+  | { kind: "remote_status"; remoteStatus: RemoteStatus };
 
 export type AgentUpdateChannel = "mise" | "npm" | "bun" | "pnpm" | "brew" | "native" | "unknown";
 

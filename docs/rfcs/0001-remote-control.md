@@ -1,6 +1,6 @@
 # RFC 0001: 零服务器远程控制（多桌面端 · Web/PWA · E2EE）
 
-- **状态**: Draft
+- **状态**: Implemented (v1)
 - **日期**: 2026-12-05
 - **相关模块**: `main.go`, `internal/host/`, `web/src/api.ts`
 

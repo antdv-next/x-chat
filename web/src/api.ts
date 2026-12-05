@@ -1,7 +1,15 @@
 // The page's way to the Go host: mygo bindings inside the desktop app,
-// HTTP + server-sent events in a browser (x-chat serve).
+// HTTP + server-sent events in a browser (x-chat serve), or E2EE WebSocket
+// when controlling a remote desktop host.
 import { call as mygoCall, isMyGo, on as mygoOn } from "mygo-runtime";
+import {
+  fetchEncryptedWorkspaceBlobURL,
+  getActiveRemoteConnection,
+  isRemoteActive,
+  subscribeRemotePush,
+} from "./remote/hosts";
 import type {
+  ActivePairSession,
   AgentInfo,
   AgentUpdateChannel,
   AgentUpdateOptions,
@@ -19,6 +27,8 @@ import type {
   LiveState,
   Meta,
   Push,
+  RemoteStatus,
+  RemoteWebhook,
   Settings,
   SkillInfo,
   Space,
@@ -48,6 +58,8 @@ export function spaceArtifactUrl(spaceId: string, sessionId: string, artifactId:
 }
 
 async function request<T>(method: string, args: unknown[], signal?: AbortSignal): Promise<T> {
+  const remoteConn = getActiveRemoteConnection();
+  if (remoteConn) return remoteConn.call<T>(method, args, signal);
   if (inApp) return mygoCall<T>(`Host.${method}`, ...args);
   const res = await fetch(`api/call/${method}`, {
     method: "POST",
@@ -152,7 +164,18 @@ export const api = {
   workspaceReadFile: (cwd: string, relPath: string) => call<string>("WorkspaceReadFile", cwd, relPath),
   workspaceWriteFile: (cwd: string, relPath: string, content: string) =>
     call<void>("WorkspaceWriteFile", cwd, relPath, content),
-  workspaceFileInfo: (cwd: string, relPath: string) => call<WorkspaceFileInfo>("WorkspaceFileInfo", cwd, relPath),
+  workspaceFileInfo: async (cwd: string, relPath: string): Promise<WorkspaceFileInfo> => {
+    const info = await call<WorkspaceFileInfo>("WorkspaceFileInfo", cwd, relPath);
+    if (isRemoteActive() && info.size <= 16 * 1024 * 1024) {
+      try {
+        const blobUrl = await fetchEncryptedWorkspaceBlobURL(cwd, relPath, info.modTime);
+        return { ...info, url: blobUrl };
+      } catch {
+        return info;
+      }
+    }
+    return info;
+  },
   workspaceCreate: (cwd: string, relPath: string, isDir: boolean) =>
     call<void>("WorkspaceCreate", cwd, relPath, isDir),
   workspaceRename: (cwd: string, oldRelPath: string, newRelPath: string) =>
@@ -175,10 +198,20 @@ export const api = {
   termWrite: (id: string, data: string) => call<void>("TermWrite", id, data),
   termResize: (id: string, cols: number, rows: number) => call<void>("TermResize", id, cols, rows),
   termClose: (id: string) => call<void>("TermClose", id),
+  remoteStatus: () => call<RemoteStatus>("RemoteStatus"),
+  remoteStartPair: () => call<ActivePairSession>("RemoteStartPair"),
+  remoteCancelPair: () => call<void>("RemoteCancelPair"),
+  remoteApprovePair: (id: string) => call<void>("RemoteApprovePair", id),
+  remoteRejectPair: (id: string) => call<void>("RemoteRejectPair", id),
+  remoteRevokeClient: (pubKey: string) => call<void>("RemoteRevokeClient", pubKey),
+  remoteStartTunnel: () => call<RemoteStatus>("RemoteStartTunnel"),
+  remoteStopTunnel: () => call<RemoteStatus>("RemoteStopTunnel"),
+  remoteTestWebhook: (w: RemoteWebhook) => call<void>("RemoteTestWebhook", w),
 };
 
 /** Subscribes to the host's pushes. `onReconnect` runs after a dropped stream comes back. */
 export function subscribe(listener: (p: Push) => void, onReconnect: () => void): () => void {
+  if (isRemoteActive()) return subscribeRemotePush(listener, onReconnect);
   if (inApp) return mygoOn<Push>("push", listener);
   let source: EventSource | null = null;
   let closed = false;
