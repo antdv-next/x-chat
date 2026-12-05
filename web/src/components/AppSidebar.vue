@@ -54,6 +54,7 @@ import { stateForLiveStatus } from "../botAvatar";
 import type { Meta, Space, SpaceSession } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import RemoteHostSwitcher from "./RemoteHostSwitcher.vue";
 import SpaceAvatarStack, { type SpaceStackAvatar } from "./SpaceAvatarStack.vue";
 
 addCollection(rawLucide as unknown as IconifyJSON);
@@ -1425,6 +1426,8 @@ async function confirmDeleteSpaceSession() {
         </button>
       </Tooltip>
     </div>
+
+    <RemoteHostSwitcher />
 
     <!-- ==================== MODE 1: CHAT ==================== -->
     <template v-if="store.navMode === 'chat'">

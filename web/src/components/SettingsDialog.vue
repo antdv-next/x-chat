@@ -4,6 +4,7 @@ import {
   AppstoreOutlined,
   BgColorsOutlined,
   CloseOutlined,
+  CloudServerOutlined,
   DeleteOutlined,
   EditOutlined,
   PlusOutlined,
@@ -17,6 +18,7 @@ import { sendTestNotification } from "../notify";
 import { onAgentUpdate, refreshAgents, saveSettings, store } from "../store";
 import type { AgentUpdateChannel, AgentUpdateReport, AgentUpdateResult, CustomAgent, Settings } from "../types";
 import ProviderIcon from "./ProviderIcon.vue";
+import RemoteSettingsPane from "./RemoteSettingsPane.vue";
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ "update:open": [boolean] }>();
@@ -647,6 +649,7 @@ const navGroups = [
   {
     label: "应用",
     items: [
+      { key: "remote", label: "远程控制", desc: "零服务器端到端加密远程访问、扫码配对与手机审批通知", icon: CloudServerOutlined },
       { key: "appearance", label: "外观主题", desc: "切换浅色、深色模式与窗口背景质感", icon: BgColorsOutlined },
       { key: "general", label: "偏好设置", desc: "会话分组、快捷键、桌面通知与运行环境", icon: SettingOutlined },
     ],
@@ -709,6 +712,16 @@ const activeNav = computed(() => {
               >
                 {{ failedCount }}
               </span>
+              <span
+                v-else-if="item.key === 'remote' && (store.remoteStatus?.pendingPairs?.length ?? 0) > 0"
+                class="px-1.5 h-[17px] rounded-full bg-warn-soft text-warn text-[10.5px] font-mono inline-flex items-center justify-center flex-none"
+              >
+                {{ store.remoteStatus?.pendingPairs?.length }}
+              </span>
+              <span
+                v-else-if="item.key === 'remote' && store.remoteStatus?.running"
+                class="w-[7px] h-[7px] rounded-full bg-ok flex-none"
+              />
             </button>
           </div>
         </nav>
@@ -1487,6 +1500,8 @@ const activeNav = computed(() => {
               </div>
             </div>
           </div>
+
+          <RemoteSettingsPane v-else-if="tab === 'remote' && local" :local="local" />
         </div>
 
         <footer class="flex-none px-5 py-3 border-0 border-t border-solid border-line flex items-center justify-end gap-2 bg-modal">

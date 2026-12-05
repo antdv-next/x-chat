@@ -2,6 +2,12 @@
 import { computed, markRaw, reactive, ref, watch } from "vue";
 import { api, inApp, subscribe } from "./api";
 import {
+  connectSavedHost,
+  disconnectRemote,
+  isRemoteActive,
+  remoteState,
+} from "./remote/hosts";
+import {
   editorDisplayMode,
   emitEditorFileSaved,
   handleIncomingEditorOpen,
@@ -34,6 +40,7 @@ import type {
   LiveState,
   Meta,
   Push,
+  RemoteStatus,
   Settings,
   Space,
   SpaceInput,
@@ -154,6 +161,10 @@ export const store = reactive({
   agentUpdateLogsById: {} as Record<string, string[]>,
   /** Live preview override while editing theme settings before saving. */
   themePreview: null as { theme?: Settings["theme"]; themeBackground?: "acrylic" | "solid" } | null,
+  /** Live remote-control status of the local desktop host. */
+  remoteStatus: null as RemoteStatus | null,
+  /** True when opened as a standalone static web/PWA client with no local host connected yet. */
+  remoteStandby: false,
 });
 
 function captureModels(agentId: string | undefined, configOptions: ConfigOption[] | undefined) {
@@ -766,6 +777,9 @@ function onPush(p: Push) {
       }
       return;
     }
+    case "remote_status":
+      store.remoteStatus = p.remoteStatus;
+      return;
   }
 }
 
@@ -856,22 +870,118 @@ export async function initEditorWindow() {
   }
 }
 
-export async function init() {
-  initNotifications();
+function resetHostStateForSwitch() {
+  store.ready = false;
+  store.bootError = "";
+  store.remoteStandby = false;
+  store.boot = null;
+  store.metas = {};
+  store.transcripts = {};
+  store.lives = {};
+  store.spaces = {};
+  store.spaceTranscripts = {};
+  store.spaceMembers = {};
+  store.activeId = null;
+  store.activeSpaceId = null;
+  store.activeSpaceSessionId = null;
+  store.turnOutcome = {};
+  store.spaceOutcome = {};
+}
+
+async function bootCurrentTransport(targetConvId = "") {
   clearPushSubscription();
   const unsub = subscribe(onPush, () => void reload().catch(() => {}));
   (globalThis as Record<PropertyKey, unknown>)[PUSH_UNSUB_KEY] = unsub;
+  await reload();
+  await migrateLegacyArchives();
+  if (targetConvId && store.metas[targetConvId]) {
+    store.navMode = "chat";
+    await select(targetConvId);
+  } else if (store.navMode === "chat") {
+    const last = localStorage.getItem("x-chat.active");
+    if (last && store.metas[last] && !store.metas[last].botId) await select(last);
+  }
+  store.ready = true;
+  store.remoteStandby = false;
+  if (store.agents.length === 0) setTimeout(() => void refreshAgents(), 1500);
+  if (!isRemoteActive()) {
+    void refreshRemoteStatus();
+  }
+}
+
+export async function refreshRemoteStatus() {
+  if (isRemoteActive()) return;
   try {
-    await reload();
-    await migrateLegacyArchives();
-    if (store.navMode === "chat") {
-      const last = localStorage.getItem("x-chat.active");
-      if (last && store.metas[last] && !store.metas[last].botId) await select(last);
+    store.remoteStatus = await api.remoteStatus();
+  } catch {
+    /* ignore if host is not ready */
+  }
+}
+
+export async function switchToRemoteHost(deviceId: string | null, targetConvId = "") {
+  resetHostStateForSwitch();
+  try {
+    if (deviceId) {
+      await connectSavedHost(deviceId);
+    } else {
+      disconnectRemote();
     }
-    store.ready = true;
-    // The agent catalog arrives with the sidecar; probe again once it's warm.
-    if (store.agents.length === 0) setTimeout(() => void refreshAgents(), 1500);
+    await bootCurrentTransport(targetConvId);
   } catch (e) {
+    if (!inApp && !deviceId) {
+      store.remoteStandby = true;
+      store.bootError = "";
+    } else {
+      store.bootError = e instanceof Error ? e.message : String(e);
+    }
+  }
+}
+
+export async function completeRemotePairing() {
+  resetHostStateForSwitch();
+  try {
+    await bootCurrentTransport();
+  } catch (e) {
+    store.bootError = e instanceof Error ? e.message : String(e);
+  }
+}
+
+export async function init() {
+  initNotifications();
+  const deepHost = remoteState.deepLinkHostId;
+  const deepConv = remoteState.deepLinkConvId;
+  remoteState.deepLinkHostId = "";
+  remoteState.deepLinkConvId = "";
+
+  // When opened as a browser/PWA client, reconnect to the target or last active remote desktop if configured.
+  if (!inApp) {
+    const candidateHost = deepHost || remoteState.activeHostId;
+    if (candidateHost && remoteState.hosts.some((h) => h.deviceId === candidateHost)) {
+      try {
+        await connectSavedHost(candidateHost);
+        await bootCurrentTransport(deepConv);
+        return;
+      } catch (e) {
+        store.remoteStandby = true;
+        store.bootError = e instanceof Error ? e.message : String(e);
+        return;
+      }
+    }
+    if (remoteState.pendingURLPair) {
+      store.remoteStandby = true;
+      return;
+    }
+  }
+
+  try {
+    await bootCurrentTransport(deepConv);
+  } catch (e) {
+    if (!inApp) {
+      // Static web/PWA deployment with no same-origin Go backend: enter clean remote host picker.
+      store.remoteStandby = true;
+      store.bootError = "";
+      return;
+    }
     store.bootError = e instanceof Error ? e.message : String(e);
   }
 }

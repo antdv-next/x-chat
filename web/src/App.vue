@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { App as AntApp, ConfigProvider, message } from "antdv-next";
+import { CheckOutlined, CloseOutlined, DesktopOutlined, PlusOutlined, SafetyCertificateOutlined } from "@antdv-next/icons";
+import { App as AntApp, Button, ConfigProvider, message } from "antdv-next";
 import { XProvider } from "@antdv-next/x";
 import { XProProvider, zhCN as xProZhCN } from "@antdv-next/x-pro";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
@@ -7,12 +8,27 @@ import AppSidebar from "./components/AppSidebar.vue";
 import ChatView from "./components/ChatView.vue";
 import NewChat from "./components/NewChat.vue";
 import { api, inApp } from "./api";
-import { activeWorkspaceCwd, dispose, init, initEditorWindow, isDark, newConversation, openWorkspaceFile, openWorkspaceSearch, store, themeBackground } from "./store";
+import { remoteState } from "./remote/hosts";
+import {
+  activeWorkspaceCwd,
+  dispose,
+  init,
+  initEditorWindow,
+  isDark,
+  newConversation,
+  openWorkspaceFile,
+  openWorkspaceSearch,
+  refreshRemoteStatus,
+  store,
+  switchToRemoteHost,
+  themeBackground,
+} from "./store";
 import { antdThemeFor } from "./theme";
 import { editorDisplayMode, isDetachedEditorWindow, useNativeEditorWindow } from "./workspaceEditor";
 
 const BotsDialog = defineAsyncComponent(() => import("./components/BotsDialog.vue"));
 const BotWelcome = defineAsyncComponent(() => import("./components/BotWelcome.vue"));
+const PairHostModal = defineAsyncComponent(() => import("./components/PairHostModal.vue"));
 const SettingsDialog = defineAsyncComponent(() => import("./components/SettingsDialog.vue"));
 const SpaceDialog = defineAsyncComponent(() => import("./components/SpaceDialog.vue"));
 const SpaceView = defineAsyncComponent(() => import("./components/SpaceView.vue"));
@@ -28,6 +44,26 @@ watch(() => store.settingsOpen, (open) => { if (open) settingsMounted.value = tr
 watch(() => store.botsOpen, (open) => { if (open) botsMounted.value = true; });
 watch(() => store.spaceDialogOpen, (open) => { if (open) spaceDialogMounted.value = true; });
 watch(() => store.workspaceOpen, (open) => { if (open) workspaceMounted.value = true; });
+
+async function approvePendingPair(id: string) {
+  try {
+    await api.remoteApprovePair(id);
+    message.success("已批准远程设备配对");
+    await refreshRemoteStatus();
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function rejectPendingPair(id: string) {
+  try {
+    await api.remoteRejectPair(id);
+    message.info("已拒绝配对请求");
+    await refreshRemoteStatus();
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
 
 const theme = computed(() => antdThemeFor(isDark.value, themeBackground.value === "solid"));
 const textAreaConfig = { changeOnComposing: true };
@@ -201,7 +237,46 @@ onBeforeUnmount(() => {
                 />
               </div>
 
-              <div v-if="!store.ready" class="flex-1 relative z-1 grid place-content-center justify-items-center gap-3">
+              <div v-if="!store.ready && store.remoteStandby" class="flex-1 relative z-1 grid place-content-center justify-items-center px-4">
+                <div class="w-full max-w-[420px] rounded-[16px] bg-modal border border-solid border-line shadow-card p-6 flex flex-col gap-4">
+                  <div class="flex items-center gap-2.5">
+                    <div class="w-9 h-9 rounded-[10px] grid place-items-center bg-hover border border-solid border-line text-ink">
+                      <SafetyCertificateOutlined class="text-[18px]" />
+                    </div>
+                    <div>
+                      <div class="text-[15px] font-semibold text-ink">x-chat 远程控制工作台</div>
+                      <div class="text-[12px] text-ink-3">端到端加密（X25519 + AES-256-GCM），零中心服务器</div>
+                    </div>
+                  </div>
+
+                  <p v-if="store.bootError" class="m-0 rounded-[8px] bg-err-soft text-err px-3 py-2 text-[12px]">
+                    {{ store.bootError }}
+                  </p>
+
+                  <div v-if="remoteState.hosts.length > 0" class="flex flex-col gap-2">
+                    <div class="text-[11.5px] text-ink-3">选择已配对的桌面端：</div>
+                    <button
+                      v-for="h in remoteState.hosts"
+                      :key="h.deviceId"
+                      type="button"
+                      class="w-full rounded-[10px] border border-solid border-line bg-hover hover:bg-active px-3.5 py-2.5 flex items-center gap-2.5 text-left cursor-pointer transition-colors"
+                      @click="switchToRemoteHost(h.deviceId)"
+                    >
+                      <DesktopOutlined class="text-[15px] text-ink flex-none" />
+                      <div class="min-w-0 flex-1">
+                        <div class="text-[13px] font-medium text-ink truncate">{{ h.deviceName }}</div>
+                        <div class="text-[11px] font-mono text-ink-3 truncate">指纹 {{ h.fingerprint }}</div>
+                      </div>
+                    </button>
+                  </div>
+
+                  <Button type="primary" block @click="remoteState.pairModalOpen = true">
+                    <template #icon><PlusOutlined /></template>
+                    配对新的远程桌面端
+                  </Button>
+                </div>
+              </div>
+              <div v-else-if="!store.ready" class="flex-1 relative z-1 grid place-content-center justify-items-center gap-3">
                 <div
                   class="w-[42px] h-[42px] rounded-[12px] grid place-items-center bg-surface glass border border-solid border-line-strong shadow-card text-ink animate-xc-pulse"
                   aria-hidden="true"
@@ -214,6 +289,9 @@ onBeforeUnmount(() => {
                 </div>
                 <p v-if="store.bootError" class="max-w-[460px] text-[13px] text-err text-center m-0 selectable">{{ store.bootError }}</p>
                 <p v-else class="text-ink-3 text-[13px] m-0">正在准备你的工作台…</p>
+                <Button v-if="store.bootError && !inApp" size="small" @click="remoteState.pairModalOpen = true">
+                  连接其他远程桌面端
+                </Button>
               </div>
               <template v-else>
                 <div
@@ -253,6 +331,42 @@ onBeforeUnmount(() => {
                 <SpaceDialog v-if="spaceDialogMounted" v-model:open="store.spaceDialogOpen" />
                 <FloatingCodeWindow v-if="editorDisplayMode === 'floating' && !useNativeEditorWindow" />
               </template>
+
+              <PairHostModal v-model:open="remoteState.pairModalOpen" />
+
+              <!-- Global desktop floating approval card for incoming remote pairing requests -->
+              <div
+                v-if="inApp && (store.remoteStatus?.pendingPairs?.length ?? 0) > 0"
+                class="fixed top-3 right-3 z-[1500] w-[320px] flex flex-col gap-2"
+              >
+                <div
+                  v-for="p in store.remoteStatus?.pendingPairs ?? []"
+                  :key="p.id"
+                  class="rounded-[12px] bg-modal glass border border-solid border-line-strong shadow-pop p-3 flex flex-col gap-2"
+                >
+                  <div class="flex items-center gap-2 text-[12.5px] font-semibold text-ink">
+                    <SafetyCertificateOutlined class="text-warn" />
+                    <span>新的远程设备请求配对</span>
+                  </div>
+                  <div class="text-[12px] text-ink-2">
+                    <div class="font-medium text-ink truncate">{{ p.name }}</div>
+                    <div class="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] bg-warn-soft font-mono text-[12.5px] font-semibold tracking-[0.06em] text-ink">
+                      指纹 {{ p.fingerprint }}
+                    </div>
+                    <div class="text-[11px] text-ink-3 mt-1">请与手机端显示的指纹核对一致后再批准</div>
+                  </div>
+                  <div class="flex items-center justify-end gap-1.5">
+                    <Button size="small" danger @click="rejectPendingPair(p.id)">
+                      <template #icon><CloseOutlined /></template>
+                      拒绝
+                    </Button>
+                    <Button size="small" type="primary" @click="approvePendingPair(p.id)">
+                      <template #icon><CheckOutlined /></template>
+                      批准接入
+                    </Button>
+                  </div>
+                </div>
+              </div>
             </template>
 
             <div
