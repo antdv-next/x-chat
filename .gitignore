@@ -13,3 +13,4 @@ web/src/gen/*
 apps/
 .scratch/
 designs/
+dist-remote/

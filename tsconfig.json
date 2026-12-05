@@ -13,5 +13,12 @@
     "types": ["vite/client"],
     "noUncheckedIndexedAccess": false
   },
-  "include": ["web/src/**/*.ts", "web/src/**/*.vue", "web/src/**/*.d.ts"]
+  "include": [
+    "web/src/**/*.ts",
+    "web/src/**/*.vue",
+    "web/src/**/*.d.ts",
+    "remote-web/src/**/*.ts",
+    "remote-web/src/**/*.vue",
+    "remote-web/src/**/*.d.ts"
+  ]
 }

@@ -1,0 +1,17 @@
+{
+  "name": "x-chat Remote",
+  "short_name": "x-chat Remote",
+  "description": "Zero-server E2EE remote control console for x-chat desktops.",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#0b0d13",
+  "theme_color": "#0b0d13",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
