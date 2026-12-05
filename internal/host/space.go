@@ -2701,7 +2701,18 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 	// Auto-name a default-named session from its first user message and stamp its preview immediately.
 	preview := oneLine(text, 80)
 	if preview == "" && len(extraBlocks) > 0 {
-		preview = "[图片消息]"
+		allImages := true
+		for _, b := range extraBlocks {
+			if b["type"] != "image" {
+				allImages = false
+				break
+			}
+		}
+		if allImages {
+			preview = "[图片消息]"
+		} else {
+			preview = "[附件消息]"
+		}
 	}
 	if spaceDefaultSessionNameRe.MatchString(sess.Name) {
 		if title := cleanTitle(text, 120); title != "" {

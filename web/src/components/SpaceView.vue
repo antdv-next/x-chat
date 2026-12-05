@@ -8,7 +8,7 @@ import {
   SettingOutlined,
   WarningOutlined,
 } from "@antdv-next/icons";
-import { Actions, ActionsCopy, Bubble, Sender } from "@antdv-next/x";
+import { Actions, ActionsCopy, Bubble, FileCard, Sender } from "@antdv-next/x";
 import type { ItemType as ActionItemType, SenderRef } from "@antdv-next/x";
 import type { SlotConfigType } from "@antdv-next/x/dist/sender/interface";
 import { MessageScroller } from "@antdv-next/x-pro";
@@ -91,10 +91,7 @@ const draft = computed({
 const senderRef = ref<SenderRef | null>(null);
 const senderAutoSize = { minRows: 1, maxRows: 10 };
 const sendKey = computed(() => (store.settings?.sendKey === "enter" ? "enter" : "shiftEnter"));
-const senderPlaceholder = computed(() => {
-  const chan = session.value?.name || space.value.name;
-  return `给 #${chan} 发消息，@ 提及成员`;
-});
+const senderPlaceholder = "发消息，@ 提及成员";
 const composing = ref(false);
 let lastCompositionEndAt = 0;
 
@@ -117,8 +114,10 @@ function isImeComposing(e: KeyboardEvent) {
   );
 }
 
-const attachedImages = ref<Extract<Block, { type: "image" }>[]>([]);
-const imageInput = ref<HTMLInputElement | null>(null);
+const attachedFiles = ref<Block[]>([]);
+const fileInput = ref<HTMLInputElement | null>(null);
+const draggingFiles = ref(false);
+let dragDepth = 0;
 
 // @ Mention autocomplete state (supports Space Super-Admin Leader Bot and Worker Bots)
 interface MentionTarget {
@@ -207,6 +206,12 @@ function getTextBeforeCaretInSender(): string | null {
     const node = children[i];
     if (node.nodeType === Node.TEXT_NODE) {
       acc = (node.textContent ?? "") + acc;
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      const el = node as HTMLElement;
+      if (el.tagName === "BR" || el.hasAttribute("data-slot-key") || el.querySelector("[data-slot-key]")) {
+        break;
+      }
+      acc = (el.textContent ?? "") + acc;
     } else {
       break;
     }
@@ -307,7 +312,9 @@ watch([() => space.value.id, sessionId], () => {
   following.value = true;
   mentionOpen.value = false;
   mentionRange.value = null;
-  attachedImages.value = [];
+  attachedFiles.value = [];
+  draggingFiles.value = false;
+  dragDepth = 0;
   lastEditorValue = null;
   draftSlots.value = tokenizeDraft(draft.value);
   void nextTick(() => updateScrollable());
@@ -346,20 +353,40 @@ function insertMentionName(targetName: string) {
 }
 
 function openMentionPicker() {
-  if (senderRef.value?.insert) {
-    senderRef.value.focus();
-    senderRef.value.insert("@", "cursor");
-    void nextTick(() => updateMentionTrigger(draft.value));
+  if (mentionOpen.value) {
+    mentionOpen.value = false;
+    mentionRange.value = null;
     return;
   }
-  const cur = draft.value;
-  const sep = cur && !/\s$/.test(cur) ? " " : "";
-  const next = `${cur}${sep}@`;
-  draft.value = next;
-  updateMentionTrigger(next);
-  void nextTick(() => {
-    senderRef.value?.focus({ cursor: "end" });
-  });
+  if (mentionTargets.value.length === 0) return;
+
+  const textBefore = getTextBeforeCaretInSender() ?? draft.value;
+  const alreadyAt = /(?:^|[^A-Za-z0-9_])@$/.test(textBefore);
+  const needSpace = Boolean(textBefore) && /[A-Za-z0-9_]$/.test(textBefore);
+  const toInsert = alreadyAt ? "" : needSpace ? " @" : "@";
+
+  if (senderRef.value?.insert) {
+    const root = senderRef.value.nativeElement;
+    const editable = root?.querySelector<HTMLElement>(".ProseMirror") ?? root ?? null;
+    const editorFocused = Boolean(editable && document.activeElement && editable.contains(document.activeElement));
+    if (!editorFocused) {
+      senderRef.value.focus({ cursor: "end" });
+    }
+    if (toInsert) {
+      senderRef.value.insert(toInsert, "cursor");
+    }
+  } else if (toInsert) {
+    draft.value = `${draft.value}${toInsert}`;
+    void nextTick(() => {
+      senderRef.value?.focus({ cursor: "end" });
+    });
+  }
+
+  mentionQuery.value = "";
+  mentionIndex.value = 0;
+  mentionOpen.value = true;
+  const atPos = Math.max(0, draft.value.lastIndexOf("@"));
+  mentionRange.value = { start: atPos, end: draft.value.length };
 }
 
 function onComposerKeydownCapture(e: KeyboardEvent) {
@@ -478,14 +505,14 @@ async function doSend(msgFromSender?: string) {
       ? msgFromSender
       : (senderRef.value?.getValue?.().value ?? draft.value);
   const text = raw.trim();
-  const imgs = [...attachedImages.value];
-  if (!text && imgs.length === 0) return;
+  const files = [...attachedFiles.value];
+  if (!text && files.length === 0) return;
   const blocks: Block[] = [];
   if (text) blocks.push({ type: "text", text });
-  for (const img of imgs) blocks.push(img);
+  for (const f of files) blocks.push(f);
   mentionOpen.value = false;
   mentionRange.value = null;
-  attachedImages.value = [];
+  attachedFiles.value = [];
   draft.value = "";
   senderRef.value?.clear?.();
   following.value = true;
@@ -494,7 +521,7 @@ async function doSend(msgFromSender?: string) {
   } catch (e) {
     // Restore draft if sending fails
     if (text) draft.value = text;
-    if (imgs.length) attachedImages.value = imgs;
+    if (files.length) attachedFiles.value = files;
     message.error(e instanceof Error ? e.message : String(e));
   }
 }
@@ -509,29 +536,74 @@ function onSendClick() {
   void doSend();
 }
 
-async function onImageFiles(fileList: FileList | null) {
+async function addFiles(fileList: FileList | File[] | null) {
   if (!fileList?.length) return;
-  for (const file of Array.from(fileList)) {
-    if (!file.type.startsWith("image/")) continue;
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => resolve(String(r.result));
-      r.onerror = reject;
-      r.readAsDataURL(file);
-    }).catch(() => "");
-    const comma = dataUrl.indexOf(",");
-    if (comma > 0) {
-      attachedImages.value.push({
-        type: "image",
+  const list = Array.from(fileList);
+  const added: Block[] = [];
+  for (const file of list) {
+    if (file.type.startsWith("image/") && file.size < 8 * 1024 * 1024) {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(String(r.result));
+        r.onerror = reject;
+        r.readAsDataURL(file);
+      }).catch(() => "");
+      const comma = dataUrl.indexOf(",");
+      if (comma > 0) {
+        added.push({
+          type: "image",
+          mimeType: file.type,
+          data: dataUrl.slice(comma + 1),
+          uri: `file://${file.name}`,
+        });
+      }
+    } else {
+      added.push({
+        type: "resource_link",
+        uri: `file://${file.name}`,
+        name: file.name,
         mimeType: file.type,
-        data: dataUrl.slice(comma + 1),
+        size: file.size,
       });
     }
   }
+  if (added.length > 0) {
+    attachedFiles.value = [...attachedFiles.value, ...added];
+  }
+}
+
+function onFileInputChange(e: Event) {
+  const el = e.target as HTMLInputElement;
+  const files = el.files ? Array.from(el.files) : [];
+  el.value = "";
+  if (files.length > 0) void addFiles(files);
+}
+
+function openFilePicker() {
+  fileInput.value?.click();
 }
 
 function onPasteFile(files: FileList) {
-  void onImageFiles(files);
+  void addFiles(files);
+}
+
+function onDragEnter(e: DragEvent) {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  dragDepth++;
+  draggingFiles.value = true;
+}
+
+function onDragLeave() {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) draggingFiles.value = false;
+}
+
+function onDropFiles(e: DragEvent) {
+  dragDepth = 0;
+  draggingFiles.value = false;
+  if (e.dataTransfer?.files?.length) {
+    void addFiles(e.dataTransfer.files);
+  }
 }
 
 let jumpLockUntil = 0;
@@ -1316,6 +1388,19 @@ async function confirmDelete() {
                           alt="附件图片"
                         />
                       </div>
+                      <div
+                        v-if="item.blocks.some((b) => b.type === 'resource_link')"
+                        class="flex gap-[6px] flex-wrap justify-start"
+                      >
+                        <FileCard
+                          v-for="(l, linkIdx) in item.blocks.filter((b): b is Extract<Block, { type: 'resource_link' }> => b.type === 'resource_link')"
+                          :key="linkIdx"
+                          :name="l.name"
+                          :byte="l.size"
+                          size="small"
+                          class="max-w-[240px]"
+                        />
+                      </div>
                       <div v-if="userText(item.blocks)" class="user-text whitespace-pre-wrap break-words">
                         <template v-for="(part, pi) in splitMentionParts(userText(item.blocks), item.mentions)" :key="pi">
                           <button
@@ -1751,49 +1836,64 @@ async function confirmDelete() {
 
           <!-- Two-Layer Deck Wrapper (matching Chat Composer.vue) -->
           <div
-            class="relative z-2 rounded-[20px]"
-            :class="attachedImages.length > 0 ? 'border border-solid border-line-strong bg-surface-2 glass shadow-composer' : ''"
+            class="relative z-2 rounded-[20px] transition-shadow duration-160"
+            :class="[
+              attachedFiles.length > 0 ? 'border border-solid border-line-strong bg-surface-2 glass shadow-composer' : '',
+              draggingFiles ? 'ring-2 ring-inset ring-[color-mix(in_srgb,var(--ink)_36%,transparent)]' : '',
+            ]"
+            @dragenter.prevent="onDragEnter"
+            @dragover.prevent
+            @dragleave="onDragLeave"
+            @drop.prevent="onDropFiles"
           >
-            <!-- Layer 1: Attached Images Tray -->
-            <div v-if="attachedImages.length > 0" class="flex items-center gap-[14px] px-4 py-3 bg-transparent">
+            <!-- Layer 1: Attached Files / Images Tray -->
+            <div v-if="attachedFiles.length > 0" class="flex items-center gap-[14px] px-4 py-3 bg-transparent">
               <div
                 class="xc-mini-cards-group flex items-center gap-[10px]"
-                :class="{ 'is-stacked': attachedImages.length > 1 }"
-                :style="attachedImages.length > 1 ? { '--fan-count': Math.min(attachedImages.length, 4) } : undefined"
+                :class="{ 'is-stacked': attachedFiles.length > 1 }"
+                :style="attachedFiles.length > 1 ? { '--fan-count': Math.min(attachedFiles.length, 4) } : undefined"
               >
                 <div
-                  v-for="(img, idx) in attachedImages.slice(0, 4)"
+                  v-for="(a, idx) in attachedFiles.slice(0, 4)"
                   :key="idx"
-                  class="xc-mini-card group/card w-[68px] h-[68px] p-0 rounded-[12px] border border-solid border-line-strong bg-surface-strong shadow-card flex flex-col items-center justify-center relative cursor-pointer select-none flex-none"
+                  class="xc-mini-card group/card w-[68px] h-[68px] p-0 rounded-[12px] border border-solid border-line-strong bg-surface-strong shadow-card flex flex-col items-center justify-center gap-1 relative cursor-pointer select-none flex-none"
                 >
                   <button
                     type="button"
                     class="absolute -top-[6px] -right-[6px] z-6 w-[18px] h-[18px] rounded-full bg-ink-solid text-ink-inv text-[12px] leading-none flex items-center justify-center border-0 cursor-pointer opacity-0 scale-85 transition-all duration-140 group-hover/card:opacity-100 group-hover/card:scale-100"
                     aria-label="移除"
-                    @click.stop="attachedImages.splice(idx, 1)"
+                    @click.stop="attachedFiles.splice(idx, 1)"
                   >
                     ×
                   </button>
                   <img
-                    :src="`data:${img.mimeType};base64,${img.data}`"
+                    v-if="a.type === 'image'"
+                    :src="`data:${a.mimeType};base64,${a.data}`"
                     alt="附件图片"
                     class="w-full h-full object-cover rounded-[11px] block"
                   />
+                  <template v-else>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="w-[18px] h-[18px] text-ink-2 flex-none">
+                      <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+                      <polyline points="14 2 14 8 20 8" />
+                    </svg>
+                    <span class="text-[10px] text-ink-2 max-w-[56px] truncate">{{ a.type === 'resource_link' ? a.name : '附件' }}</span>
+                  </template>
                   <span
-                    v-if="idx === 0 && attachedImages.length > 4"
+                    v-if="idx === 0 && attachedFiles.length > 4"
                     class="absolute bottom-1 right-1 text-[10px] leading-[15px] px-[5px] rounded-full bg-ink-solid text-ink-inv font-semibold font-mono"
                   >
-                    +{{ attachedImages.length - 4 }}
+                    +{{ attachedFiles.length - 4 }}
                   </span>
                 </div>
               </div>
 
-              <Tooltip title="继续添加图片" :mouse-enter-delay="0.3">
+              <Tooltip title="继续添加图片或文件" :mouse-enter-delay="0.3">
                 <button
                   type="button"
                   class="w-[68px] h-[68px] rounded-[12px] border-[1.5px] border-dashed border-line-strong bg-transparent flex items-center justify-center text-ink-3 cursor-pointer flex-none transition-all duration-160 ease-xc hover:border-ink-solid hover:bg-surface hover:text-ink active:scale-[0.96]"
-                  aria-label="添加图片"
-                  @click="imageInput?.click()"
+                  aria-label="添加附件"
+                  @click="openFilePicker"
                 >
                   <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M16 5h6" />
@@ -1809,7 +1909,7 @@ async function confirmDelete() {
             <!-- Layer 2: Main Sender Card -->
             <div
               class="relative z-2 border border-solid border-line-strong glass rounded-[18px] transition-all duration-180 ease-xc overflow-hidden focus-within:bg-surface-strong focus-within:border-[color-mix(in_srgb,var(--ink)_28%,var(--border-strong))] focus-within:shadow-[var(--shadow-composer),0_0_0_3px_var(--accent-soft)]"
-              :class="attachedImages.length > 0 ? 'mx-[-1px] mb-[-1px] bg-surface-strong shadow-[0_-2px_12px_rgba(0,0,0,0.1),var(--glass-rim)]' : 'bg-surface shadow-composer'"
+              :class="attachedFiles.length > 0 ? 'mx-[-1px] mb-[-1px] bg-surface-strong shadow-[0_-2px_12px_rgba(0,0,0,0.1),var(--glass-rim)]' : 'bg-surface shadow-composer'"
               @keydown.capture="onComposerKeydownCapture"
               @keyup="onComposerSelectionChange"
               @mouseup="onComposerSelectionChange()"
@@ -1832,12 +1932,12 @@ async function confirmDelete() {
               <template #suffix><span class="hidden" /></template>
               <template #footer>
                 <div class="flex items-center gap-[6px] min-h-8 min-w-0">
-                  <Tooltip title="添加图片附件（支持粘贴）" :mouse-enter-delay="0.3">
+                  <Tooltip title="添加图片或文件（支持拖拽 / 粘贴）" :mouse-enter-delay="0.3">
                     <button
                       type="button"
                       class="inline-grid place-items-center w-7 h-7 border border-solid border-transparent rounded-[8px] bg-transparent text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line hover:text-ink p-0 flex-none"
-                      aria-label="添加图片附件"
-                      @click="imageInput?.click()"
+                      aria-label="添加附件"
+                      @click.stop="openFilePicker"
                     >
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="w-[15px] h-[15px] flex-none">
                         <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
@@ -1849,24 +1949,17 @@ async function confirmDelete() {
                       type="button"
                       class="inline-grid place-items-center w-7 h-7 border border-solid border-transparent rounded-[8px] bg-transparent text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line hover:text-ink p-0 flex-none"
                       aria-label="提及协作成员"
-                      @click="openMentionPicker"
+                      @mousedown.prevent.stop="openMentionPicker"
+                      @mouseup.stop
                     >
                       <Icon icon="lucide:at-sign" :width="15" :height="15" />
                     </button>
                   </Tooltip>
-                  <input
-                    ref="imageInput"
-                    type="file"
-                    accept="image/*"
-                    multiple
-                    hidden
-                    @change="(e) => { const el = e.target as HTMLInputElement; void onImageFiles(el.files); el.value = ''; }"
-                  />
 
                   <span class="flex-1" />
 
                   <div class="inline-flex items-center gap-[5px] flex-none">
-                    <Tooltip v-if="anyRunning && !draft.trim() && attachedImages.length === 0" title="停止全部正在运行的成员" :mouse-enter-delay="0.3">
+                    <Tooltip v-if="anyRunning && !draft.trim() && attachedFiles.length === 0" title="停止全部正在运行的成员" :mouse-enter-delay="0.3">
                       <button
                         type="button"
                         class="w-[30px] h-[30px] rounded-full border-0 p-0 bg-ink-solid text-ink-inv inline-grid place-items-center cursor-pointer flex-none transition-all duration-140 ease-xc hover:scale-[1.04] active:scale-[0.96]"
@@ -1881,7 +1974,7 @@ async function confirmDelete() {
                         type="button"
                         class="w-[30px] h-[30px] rounded-full border-0 p-0 bg-ink-solid text-ink-inv inline-grid place-items-center cursor-pointer flex-none transition-all duration-140 ease-xc hover:not-disabled:scale-[1.04] active:not-disabled:scale-[0.96] disabled:bg-hover disabled:text-ink-3 disabled:cursor-not-allowed disabled:opacity-65"
                         aria-label="发送"
-                        :disabled="!draft.trim() && attachedImages.length === 0"
+                        :disabled="!draft.trim() && attachedFiles.length === 0"
                         @click="onSendClick"
                       >
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="w-[14px] h-[14px]">
@@ -1900,6 +1993,8 @@ async function confirmDelete() {
         </div>
       </div>
     </div>
+
+    <input ref="fileInput" type="file" multiple hidden @change="onFileInputChange" />
 
     <Modal
       :open="deleteOpen"
