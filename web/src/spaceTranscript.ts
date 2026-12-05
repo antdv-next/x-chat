@@ -125,7 +125,12 @@ const rawEventFingerprints = new WeakMap<Map<string, SpaceEvent>, Map<string, st
 export function putCanonicalEvent(target: Map<string, SpaceEvent>, event: SpaceEvent): boolean {
   const key = spaceEventKey(event);
   const previous = target.get(key);
-  if (previous && event.seq !== undefined && previous.seq !== undefined && event.seq < previous.seq) return false;
+  if (previous && event.seq !== undefined && previous.seq !== undefined) {
+    if (event.seq < previous.seq) return false;
+    // A raw frame that arrives with the seq of an already folded delta is the
+    // last frame of that fold; replacing the folded text would lose the rest.
+    if (event.seq === previous.seq && isStreamingDelta(event) && isStreamingDelta(previous)) return false;
+  }
   let fingerprints = rawEventFingerprints.get(target);
   if (!fingerprints) rawEventFingerprints.set(target, (fingerprints = new Map()));
   const fingerprint = JSON.stringify(event);
@@ -163,6 +168,10 @@ export function putCanonicalEvent(target: Map<string, SpaceEvent>, event: SpaceE
   // they are never appended as another transcript entry.
   target.set(key, event);
   return true;
+}
+
+function isStreamingDelta(event: SpaceEvent): boolean {
+  return event.type === "message_delta" || event.type === "thought_delta";
 }
 
 function asV2(detail: SpaceDetail): boolean {

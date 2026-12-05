@@ -897,12 +897,7 @@ func writeSpaceMigrationAtomicReader(filePath string, write func(io.Writer) erro
 		return err
 	}
 	cleanup = false
-	dir, err := os.Open(parent)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return syncDir(parent)
 }
 
 func validateSpaceMigrationEventRefs(root string, event Event) error {
@@ -1138,12 +1133,7 @@ func appendSpaceMigrationJournal(filename string, record spaceMigrationJournalRe
 	if err := file.Close(); err != nil {
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(filename))
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return syncDir(filepath.Dir(filename))
 }
 
 func readSpaceMigrationJournalEvents(filename string) ([]Event, error) {

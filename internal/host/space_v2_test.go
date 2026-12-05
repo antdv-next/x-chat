@@ -525,8 +525,8 @@ func TestSpaceV2ToolDetailAndArtifactRange(t *testing.T) {
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing nosniff header: %q", rec.Header().Get("X-Content-Type-Options"))
 	}
-	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'none'") {
-		t.Fatalf("missing restrictive CSP header: %q", rec.Header().Get("Content-Security-Policy"))
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sandbox") || !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("missing restrictive CSP header: %q", csp)
 	}
 }
 

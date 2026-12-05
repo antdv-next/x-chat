@@ -88,8 +88,10 @@ describe("space transcript sharding", () => {
 
     const canonical = new Map<string, SpaceEvent>();
     putCanonicalEvent(canonical, delta(1, "hello"));
+    // Same seq means the frame is already part of the folded delta; replacing
+    // it would drop the earlier text.
     putCanonicalEvent(canonical, delta(1, "hello world"));
-    expect((canonical.get("text-run-1") as Extract<SpaceEvent, { type: "message_delta" }>)?.text).toBe("hello world");
+    expect((canonical.get("text-run-1") as Extract<SpaceEvent, { type: "message_delta" }>)?.text).toBe("hello");
   });
 
   it("resumes from the persisted cursor and treats resetRequired as a fresh open", async () => {
@@ -355,5 +357,18 @@ describe("space transcript permission resolution", () => {
       toolCall: { toolCallId: "call-1", title: "write" },
       resolved: { optionId: "allow", auto: false },
     });
+  });
+});
+
+describe("space transcript equal-seq frames", () => {
+  it("still accepts a folded permission snapshot with an equal seq", () => {
+    const canonical = new Map<string, SpaceEvent>();
+    const request: SpaceEvent = {
+      type: "permission_request", eventId: "permission-event", seq: 3, runId: "run-1", botId: "worker",
+      requestId: "perm-1", options: [],
+    };
+    putCanonicalEvent(canonical, request);
+    putCanonicalEvent(canonical, { ...request, resolved: { optionId: "allow", auto: false } });
+    expect(canonical.get("permission-event")).toMatchObject({ resolved: { optionId: "allow", auto: false } });
   });
 });
