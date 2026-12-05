@@ -18,7 +18,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -101,9 +100,6 @@ type Host struct {
 	botMu      sync.Mutex
 	botRunning map[string]string
 	botRuns    map[string]botRunState
-	botStarted time.Time
-	botStop    chan struct{}
-	botDone    chan struct{}
 }
 
 type live struct {
@@ -138,7 +134,6 @@ func New(opts Options) (*Host, error) {
 		installs:      map[string]context.CancelFunc{},
 		botRunning:    map[string]string{},
 		botRuns:       map[string]botRunState{},
-		botStarted:    time.Now(),
 	}
 	// Resolve the login environment and warm the sidecar up in the
 	// background, so the first conversation doesn't wait for either.
@@ -1187,5 +1182,3 @@ func (h *Host) MarkEditorClosed() {
 }
 
 func logf(format string, args ...any) { log.Printf("x-chat: "+format, args...) }
-
-var _ = runtime.GOOS

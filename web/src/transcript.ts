@@ -44,11 +44,146 @@ export interface Transcript {
   version: number;
 }
 
+type SegmentContainer = { segments: Segment[] };
+type ToolsSegment = Extract<Segment, { kind: "tools" }>;
+type CallLoc = { seg: ToolsSegment; index: number };
+
 let seq = 0;
 const sid = () => `s${++seq}`;
 
+// O(1) lookup caches keyed by container/transcript (WeakMap keeps exported
+// shapes unchanged and avoids memory leaks when transcripts are discarded).
+const callIndexCache = new WeakMap<SegmentContainer, Map<string, CallLoc>>();
+const planIndexCache = new WeakMap<SegmentContainer, Extract<Segment, { kind: "plan" }>>();
+const userTurnIdCache = new WeakMap<Transcript, Set<string>>();
+
 export function emptyTranscript(): Transcript {
   return { turns: [], version: 0 };
+}
+
+function getCallIndex(container: SegmentContainer): Map<string, CallLoc> {
+  let map = callIndexCache.get(container);
+  if (!map) {
+    map = new Map();
+    callIndexCache.set(container, map);
+  }
+  return map;
+}
+
+function closeThought(container: SegmentContainer, t: number): void {
+  const last = container.segments[container.segments.length - 1];
+  if (last?.kind === "thought" && !last.endedAt) last.endedAt = t;
+}
+
+function findCall(container: SegmentContainer, id: string): CallLoc | null {
+  if (id) {
+    const cached = callIndexCache.get(container)?.get(id);
+    if (cached && cached.seg.calls[cached.index]?.toolCallId === id) {
+      return cached;
+    }
+  }
+  for (let i = container.segments.length - 1; i >= 0; i--) {
+    const seg = container.segments[i];
+    if (seg.kind !== "tools") continue;
+    const index = seg.calls.findIndex((c) => c.toolCallId === id);
+    if (index >= 0) {
+      const loc = { seg, index };
+      if (id) getCallIndex(container).set(id, loc);
+      return loc;
+    }
+  }
+  return null;
+}
+
+// Shared segment reducers used by both single-chat Turns and Space BotRuns so
+// live pushes and compacted archive replays always produce identical segments.
+function appendThought(container: SegmentContainer, text: string, t: number): void {
+  const last = container.segments[container.segments.length - 1];
+  if (last?.kind === "thought" && !last.endedAt) last.text += text;
+  else container.segments.push({ kind: "thought", id: sid(), text, startedAt: t });
+}
+
+function appendText(container: SegmentContainer, text: string, t: number): void {
+  closeThought(container, t);
+  const last = container.segments[container.segments.length - 1];
+  if (last?.kind === "text") last.text += text;
+  else container.segments.push({ kind: "text", id: sid(), text });
+}
+
+function upsertToolCall(container: SegmentContainer, toolCall: ToolCall, t: number): void {
+  const id = toolCall.toolCallId;
+  const found = id ? findCall(container, id) : null;
+  if (found) {
+    // Updating an existing tool call must NOT close an active trailing thought:
+    // host compaction folds tool_call_update into the original tool_call entry,
+    // so closing thought here would diverge between live stream and reload.
+    found.seg.calls[found.index] = { ...found.seg.calls[found.index], ...toolCall };
+    return;
+  }
+  closeThought(container, t);
+  const last = container.segments[container.segments.length - 1];
+  if (last?.kind === "tools") {
+    const index = last.calls.length;
+    last.calls.push({ ...toolCall });
+    if (id) getCallIndex(container).set(id, { seg: last, index });
+  } else {
+    const seg: ToolsSegment = { kind: "tools", id: sid(), calls: [{ ...toolCall }] };
+    container.segments.push(seg);
+    if (id) getCallIndex(container).set(id, { seg, index: 0 });
+  }
+}
+
+function upsertPlan(container: SegmentContainer, entries: PlanEntry[], t: number): void {
+  const cached = planIndexCache.get(container);
+  if (cached) {
+    cached.entries = entries;
+    return;
+  }
+  const existing = container.segments.find((s): s is Extract<Segment, { kind: "plan" }> => s.kind === "plan");
+  if (existing) {
+    planIndexCache.set(container, existing);
+    existing.entries = entries;
+    return;
+  }
+  closeThought(container, t);
+  const seg: Extract<Segment, { kind: "plan" }> = { kind: "plan", id: sid(), entries };
+  container.segments.push(seg);
+  planIndexCache.set(container, seg);
+}
+
+function appendPermission(
+  container: SegmentContainer,
+  e: {
+    requestId: string;
+    toolCall?: ToolCall;
+    options: PermissionOption[];
+    resolved?: { optionId: string | null; auto?: boolean };
+  },
+  t: number,
+): void {
+  closeThought(container, t);
+  container.segments.push({
+    kind: "permission",
+    id: sid(),
+    requestId: e.requestId,
+    toolCall: e.toolCall,
+    options: e.options,
+    resolved: e.resolved,
+  });
+}
+
+function finalizeSegments(container: SegmentContainer, stopReason: string, t: number): void {
+  closeThought(container, t);
+  for (const seg of container.segments) {
+    if (seg.kind === "permission" && !seg.resolved) seg.resolved = { optionId: null };
+    if (seg.kind === "tools") {
+      for (const c of seg.calls) {
+        if (c.status === "pending" || c.status === "in_progress") {
+          c.status = stopReason === "end_turn" ? "completed" : "failed";
+        }
+      }
+    }
+  }
 }
 
 function currentTurn(tr: Transcript, t: number): Turn {
@@ -68,21 +203,6 @@ function currentTurn(tr: Transcript, t: number): Turn {
   return turn;
 }
 
-function closeThought(turn: Turn, t: number) {
-  const last = turn.segments[turn.segments.length - 1];
-  if (last?.kind === "thought" && !last.endedAt) last.endedAt = t;
-}
-
-function findCall(turn: Turn, id: string): { seg: Extract<Segment, { kind: "tools" }>; index: number } | null {
-  for (let i = turn.segments.length - 1; i >= 0; i--) {
-    const seg = turn.segments[i];
-    if (seg.kind !== "tools") continue;
-    const index = seg.calls.findIndex((c) => c.toolCallId === id);
-    if (index >= 0) return { seg, index };
-  }
-  return null;
-}
-
 export function apply(tr: Transcript, events: HostEvent[]): void {
   for (const e of events) applyOne(tr, e);
   tr.version++;
@@ -92,7 +212,15 @@ function applyOne(tr: Transcript, e: HostEvent): void {
   const t = e.t ?? Date.now();
   switch (e.type) {
     case "user_message": {
-      if (e.id && tr.turns.some((turn) => turn.id === e.id)) return;
+      if (e.id) {
+        let ids = userTurnIdCache.get(tr);
+        if (!ids) {
+          ids = new Set(tr.turns.map((turn) => turn.id));
+          userTurnIdCache.set(tr, ids);
+        }
+        if (ids.has(e.id)) return;
+        ids.add(e.id);
+      }
       const prev = tr.turns[tr.turns.length - 1];
       if (prev && !prev.end) {
         closeThought(prev, t);
@@ -109,64 +237,31 @@ function applyOne(tr: Transcript, e: HostEvent): void {
       });
       return;
     }
-    case "thought_delta": {
-      const turn = currentTurn(tr, t);
-      const last = turn.segments[turn.segments.length - 1];
-      if (last?.kind === "thought" && !last.endedAt) last.text += e.text;
-      else turn.segments.push({ kind: "thought", id: sid(), text: e.text, startedAt: t });
+    case "thought_delta":
+      appendThought(currentTurn(tr, t), e.text, t);
       return;
-    }
-    case "message_delta": {
-      const turn = currentTurn(tr, t);
-      closeThought(turn, t);
-      const last = turn.segments[turn.segments.length - 1];
-      if (last?.kind === "text") last.text += e.text;
-      else turn.segments.push({ kind: "text", id: sid(), text: e.text });
+    case "message_delta":
+      appendText(currentTurn(tr, t), e.text, t);
       return;
-    }
     case "tool_call":
-    case "tool_call_update": {
-      const turn = currentTurn(tr, t);
-      closeThought(turn, t);
-      const found = findCall(turn, e.toolCall.toolCallId);
-      if (found) {
-        found.seg.calls[found.index] = { ...found.seg.calls[found.index], ...e.toolCall };
-        return;
-      }
-      const last = turn.segments[turn.segments.length - 1];
-      if (last?.kind === "tools") last.calls.push({ ...e.toolCall });
-      else turn.segments.push({ kind: "tools", id: sid(), calls: [{ ...e.toolCall }] });
+    case "tool_call_update":
+      upsertToolCall(currentTurn(tr, t), e.toolCall, t);
       return;
-    }
-    case "plan": {
-      const turn = currentTurn(tr, t);
-      const existing = turn.segments.find((s) => s.kind === "plan");
-      if (existing && existing.kind === "plan") existing.entries = e.entries;
-      else {
-        closeThought(turn, t);
-        turn.segments.push({ kind: "plan", id: sid(), entries: e.entries });
-      }
+    case "plan":
+      upsertPlan(currentTurn(tr, t), e.entries, t);
       return;
-    }
-    case "permission_request": {
-      const turn = currentTurn(tr, t);
-      closeThought(turn, t);
-      turn.segments.push({
-        kind: "permission",
-        id: sid(),
-        requestId: e.requestId,
-        toolCall: e.toolCall,
-        options: e.options,
-        resolved: e.resolved,
-      });
+    case "permission_request":
+      appendPermission(currentTurn(tr, t), e, t);
       return;
-    }
     case "permission_resolved": {
       for (let i = tr.turns.length - 1; i >= 0; i--) {
-        const seg = tr.turns[i].segments.find((s) => s.kind === "permission" && s.requestId === e.requestId);
-        if (seg && seg.kind === "permission") {
-          seg.resolved = { optionId: e.optionId, auto: e.auto };
-          return;
+        const segs = tr.turns[i].segments;
+        for (let j = segs.length - 1; j >= 0; j--) {
+          const seg = segs[j];
+          if (seg.kind === "permission" && seg.requestId === e.requestId) {
+            seg.resolved = { optionId: e.optionId, auto: e.auto };
+            return;
+          }
         }
       }
       return;
@@ -186,13 +281,11 @@ function applyOne(tr: Transcript, e: HostEvent): void {
         agentId: e.agentId,
         agentName: e.agentName,
       };
+      const lastSeg = turn?.segments[turn.segments.length - 1];
+      if (lastSeg?.kind === "notice" && lastSeg.text === e.text) return;
       if (turn && !turn.end) {
-        const lastSeg = turn.segments[turn.segments.length - 1];
-        if (lastSeg?.kind === "notice" && lastSeg.text === e.text) return;
         turn.segments.push(seg);
       } else {
-        const lastSeg = turn?.segments[turn.segments.length - 1];
-        if (lastSeg?.kind === "notice" && lastSeg.text === e.text) return;
         tr.turns.push({
           id: sid(),
           user: null,
@@ -209,14 +302,7 @@ function applyOne(tr: Transcript, e: HostEvent): void {
       const last = tr.turns[tr.turns.length - 1];
       if (last?.end) return; // a repeated end for a turn already closed
       const turn = currentTurn(tr, t);
-      closeThought(turn, t);
-      // An unanswered permission request can't be answered any more.
-      for (const seg of turn.segments) {
-        if (seg.kind === "permission" && !seg.resolved) seg.resolved = { optionId: null };
-        if (seg.kind === "tools")
-          for (const c of seg.calls)
-            if (c.status === "pending" || c.status === "in_progress") c.status = e.stopReason === "end_turn" ? "completed" : "failed";
-      }
+      finalizeSegments(turn, e.stopReason, t);
       turn.end = { stopReason: e.stopReason, error: e.error, durationMs: e.durationMs, t };
       return;
     }
@@ -282,23 +368,50 @@ export type SpaceItem =
       t: number;
     };
 
+type SpaceBotRun = Extract<SpaceItem, { kind: "bot_run" }>;
+
 export interface SpaceTranscript {
   items: SpaceItem[];
   version: number;
+}
+
+interface SpaceIndex {
+  userIds: Set<string>;
+  byRunId: Map<string, SpaceBotRun>;
+  lastByBot: Map<string, SpaceBotRun>;
+}
+
+const spaceIndexCache = new WeakMap<SpaceTranscript, SpaceIndex>();
+
+function getSpaceIndex(tr: SpaceTranscript): SpaceIndex {
+  let idx = spaceIndexCache.get(tr);
+  if (!idx) {
+    idx = { userIds: new Set(), byRunId: new Map(), lastByBot: new Map() };
+    for (const it of tr.items) {
+      if (it.kind === "user") idx.userIds.add(it.id);
+      else if (it.kind === "bot_run") {
+        idx.byRunId.set(it.id, it);
+        idx.lastByBot.set(it.botId, it);
+      }
+    }
+    spaceIndexCache.set(tr, idx);
+  }
+  return idx;
 }
 
 export function emptySpaceTranscript(): SpaceTranscript {
   return { items: [], version: 0 };
 }
 
-function findBotRun(tr: SpaceTranscript, runId?: string, botId?: string): Extract<SpaceItem, { kind: "bot_run" }> | null {
+function findBotRun(tr: SpaceTranscript, runId?: string, botId?: string): SpaceBotRun | null {
+  const idx = getSpaceIndex(tr);
   if (runId) {
-    for (let i = tr.items.length - 1; i >= 0; i--) {
-      const it = tr.items[i];
-      if (it.kind === "bot_run" && it.id === runId) return it;
-    }
+    const hit = idx.byRunId.get(runId);
+    if (hit) return hit;
   }
   if (botId) {
+    const last = idx.lastByBot.get(botId);
+    if (last && !last.end) return last;
     for (let i = tr.items.length - 1; i >= 0; i--) {
       const it = tr.items[i];
       if (it.kind === "bot_run" && it.botId === botId && !it.end) return it;
@@ -312,29 +425,12 @@ function findBotRun(tr: SpaceTranscript, runId?: string, botId?: string): Extrac
 // a runId (or with none matching an open run). Attach them to the bot's most
 // recent run — live push and archive replay share this path, so late output
 // stays visible in both instead of silently disappearing.
-function findBotRunForStream(tr: SpaceTranscript, runId?: string, botId?: string): Extract<SpaceItem, { kind: "bot_run" }> | null {
+function findBotRunForStream(tr: SpaceTranscript, runId?: string, botId?: string): SpaceBotRun | null {
   const run = findBotRun(tr, runId, botId);
   if (run) return run;
   if (botId) {
-    for (let i = tr.items.length - 1; i >= 0; i--) {
-      const it = tr.items[i];
-      if (it.kind === "bot_run" && it.botId === botId) return it;
-    }
-  }
-  return null;
-}
-
-function closeRunThought(run: Extract<SpaceItem, { kind: "bot_run" }>, t: number) {
-  const last = run.segments[run.segments.length - 1];
-  if (last?.kind === "thought" && !last.endedAt) last.endedAt = t;
-}
-
-function findRunCall(run: Extract<SpaceItem, { kind: "bot_run" }>, callId: string) {
-  for (let i = run.segments.length - 1; i >= 0; i--) {
-    const seg = run.segments[i];
-    if (seg.kind !== "tools") continue;
-    const index = seg.calls.findIndex((c) => c.toolCallId === callId);
-    if (index >= 0) return { seg, index };
+    const last = getSpaceIndex(tr).lastByBot.get(botId);
+    if (last) return last;
   }
   return null;
 }
@@ -346,22 +442,18 @@ export function applySpace(tr: SpaceTranscript, events: SpaceEvent[]): void {
 
 function applySpaceOne(tr: SpaceTranscript, e: SpaceEvent): void {
   const t = e.t ?? Date.now();
+  const idx = getSpaceIndex(tr);
   switch (e.type) {
     case "user_message": {
-      if (e.id && tr.items.some((it) => it.kind === "user" && it.id === e.id)) return;
-      tr.items.push({
-        kind: "user",
-        id: e.id || sid(),
-        blocks: e.blocks,
-        mentions: e.mentions,
-        t,
-      });
+      if (e.id && idx.userIds.has(e.id)) return;
+      const id = e.id || sid();
+      idx.userIds.add(id);
+      tr.items.push({ kind: "user", id, blocks: e.blocks, mentions: e.mentions, t });
       return;
     }
     case "bot_run_start": {
-      const existing = findBotRun(tr, e.runId);
-      if (existing) return;
-      tr.items.push({
+      if (e.runId && idx.byRunId.has(e.runId)) return;
+      const run: SpaceBotRun = {
         kind: "bot_run",
         id: e.runId || sid(),
         botId: e.botId,
@@ -375,56 +467,39 @@ function applySpaceOne(tr: SpaceTranscript, e: SpaceEvent): void {
         segments: [],
         startedAt: t,
         end: null,
-      });
+      };
+      tr.items.push(run);
+      // Re-read the pushed item so reactive Vue Proxies are indexed consistently.
+      const stored = tr.items[tr.items.length - 1] as SpaceBotRun;
+      idx.byRunId.set(stored.id, stored);
+      idx.lastByBot.set(stored.botId, stored);
       return;
     }
     case "thought_delta": {
       const run = findBotRunForStream(tr, e.runId, e.botId);
-      if (!run) return;
-      const last = run.segments[run.segments.length - 1];
-      if (last?.kind === "thought" && !last.endedAt) last.text += e.text;
-      else run.segments.push({ kind: "thought", id: sid(), text: e.text, startedAt: t });
+      if (run) appendThought(run, e.text, t);
       return;
     }
     case "message_delta": {
       const run = findBotRunForStream(tr, e.runId, e.botId);
-      if (!run) return;
-      closeRunThought(run, t);
-      const last = run.segments[run.segments.length - 1];
-      if (last?.kind === "text") last.text += e.text;
-      else run.segments.push({ kind: "text", id: sid(), text: e.text });
+      if (run) appendText(run, e.text, t);
       return;
     }
     case "tool_call":
     case "tool_call_update": {
       const run = findBotRunForStream(tr, e.runId, e.botId);
-      if (!run) return;
-      closeRunThought(run, t);
-      const found = findRunCall(run, e.toolCall.toolCallId);
-      if (found) {
-        found.seg.calls[found.index] = { ...found.seg.calls[found.index], ...e.toolCall };
-        return;
-      }
-      const last = run.segments[run.segments.length - 1];
-      if (last?.kind === "tools") last.calls.push({ ...e.toolCall });
-      else run.segments.push({ kind: "tools", id: sid(), calls: [{ ...e.toolCall }] });
+      if (run) upsertToolCall(run, e.toolCall, t);
       return;
     }
     case "plan": {
       const run = findBotRunForStream(tr, e.runId, e.botId);
-      if (!run) return;
-      const existing = run.segments.find((s) => s.kind === "plan");
-      if (existing && existing.kind === "plan") existing.entries = e.entries;
-      else {
-        closeRunThought(run, t);
-        run.segments.push({ kind: "plan", id: sid(), entries: e.entries });
-      }
+      if (run) upsertPlan(run, e.entries, t);
       return;
     }
     case "space_dispatch": {
       const run = findBotRunForStream(tr, e.runId, e.botId);
       if (!run) return;
-      closeRunThought(run, t);
+      closeThought(run, t);
       run.segments.push({
         kind: "dispatch",
         id: sid(),
@@ -435,37 +510,28 @@ function applySpaceOne(tr: SpaceTranscript, e: SpaceEvent): void {
     }
     case "permission_request": {
       const run = findBotRunForStream(tr, e.runId, e.botId);
-      if (!run) return;
-      closeRunThought(run, t);
-      run.segments.push({
-        kind: "permission",
-        id: sid(),
-        requestId: e.requestId,
-        toolCall: e.toolCall,
-        options: e.options,
-        resolved: e.resolved,
-      });
+      if (run) appendPermission(run, e, t);
       return;
     }
     case "permission_resolved": {
       for (let i = tr.items.length - 1; i >= 0; i--) {
         const it = tr.items[i];
         if (it.kind !== "bot_run") continue;
-        const seg = it.segments.find((s) => s.kind === "permission" && s.requestId === e.requestId);
-        if (seg && seg.kind === "permission") {
-          seg.resolved = { optionId: e.optionId, auto: e.auto };
-          return;
+        const segs = it.segments;
+        for (let j = segs.length - 1; j >= 0; j--) {
+          const seg = segs[j];
+          if (seg.kind === "permission" && seg.requestId === e.requestId) {
+            seg.resolved = { optionId: e.optionId, auto: e.auto };
+            return;
+          }
         }
       }
       return;
     }
     case "agent_error": {
       const run = findBotRun(tr, e.runId, e.botId);
-      if (run) {
-        run.segments.push({ kind: "notice", id: sid(), level: "error", text: e.message });
-      } else {
-        tr.items.push({ kind: "notice", id: sid(), level: "error", text: e.message, t });
-      }
+      if (run) run.segments.push({ kind: "notice", id: sid(), level: "error", text: e.message });
+      else tr.items.push({ kind: "notice", id: sid(), level: "error", text: e.message, t });
       return;
     }
     case "notice": {
@@ -477,17 +543,7 @@ function applySpaceOne(tr: SpaceTranscript, e: SpaceEvent): void {
     case "bot_run_end": {
       const run = findBotRun(tr, e.runId, e.botId);
       if (!run || run.end) return;
-      closeRunThought(run, t);
-      for (const seg of run.segments) {
-        if (seg.kind === "permission" && !seg.resolved) seg.resolved = { optionId: null };
-        if (seg.kind === "tools") {
-          for (const c of seg.calls) {
-            if (c.status === "pending" || c.status === "in_progress") {
-              c.status = e.stopReason === "end_turn" ? "completed" : "failed";
-            }
-          }
-        }
-      }
+      finalizeSegments(run, e.stopReason, t);
       run.end = { stopReason: e.stopReason, error: e.error, durationMs: e.durationMs, t };
       return;
     }
@@ -503,6 +559,11 @@ const DISPATCH_FENCE = "```";
 // Explicit set to mirror Go's isDispatchSpace: full-width and no-break spaces
 // are common in Chinese agent output.
 const DISPATCH_SPACE_RE = /[ \t\r\n\u00a0\u3000]/;
+const DISPATCH_TRIM_RE = /^[ \t\r\n\u00a0\u3000]+|[ \t\r\n\u00a0\u3000]+$/g;
+
+function trimDispatchSpace(s: string): string {
+  return s.replace(DISPATCH_TRIM_RE, "");
+}
 
 function dispatchAtLineStart(text: string, i: number): boolean {
   for (; i > 0; i--) {
@@ -531,8 +592,10 @@ function dispatchPayloadEnd(text: string, from: number): number {
   return end < 0 ? 0 : end;
 }
 
+// Mirrors internal/host/space.go jsonValueEnd: tracks matching bracket types so
+// mismatched delimiters such as "{]" are rejected.
 function jsonValueEnd(text: string, from: number): number {
-  let depth = 0;
+  const stack: string[] = [];
   let inString = false;
   let escaped = false;
   for (let i = from; i < text.length; i++) {
@@ -544,11 +607,12 @@ function jsonValueEnd(text: string, from: number): number {
       continue;
     }
     if (c === '"') inString = true;
-    else if (c === "{" || c === "[") depth++;
+    else if (c === "{") stack.push("}");
+    else if (c === "[") stack.push("]");
     else if (c === "}" || c === "]") {
-      depth--;
-      if (depth === 0) return i + 1;
-      if (depth < 0) return -1;
+      if (stack.length === 0 || stack[stack.length - 1] !== c) return -1;
+      stack.pop();
+      if (stack.length === 0) return i + 1;
     }
   }
   return -1;
@@ -580,7 +644,9 @@ interface SpaceDispatchBlock {
 // Mirrors internal/host/space.go spaceDispatchBlocks. A block needs a leading
 // JSON payload; literal "<dispatch>" text inside that payload cannot split it.
 function spaceDispatchBlocks(text: string): SpaceDispatchBlock[] {
+  if (text.indexOf("<") === -1) return [];
   const opens = Array.from(text.matchAll(DISPATCH_OPEN_TAG_RE), (m) => m.index ?? 0);
+  if (opens.length === 0) return [];
   const blocks: SpaceDispatchBlock[] = [];
   let consumed = 0;
   for (let i = 0; i < opens.length; i++) {
@@ -627,12 +693,12 @@ function spaceDispatchBlocks(text: string): SpaceDispatchBlock[] {
 }
 
 function looksLikeDispatchPayload(raw: string): boolean {
-  let s = raw.trim();
+  let s = trimDispatchSpace(raw);
   if (s.startsWith(DISPATCH_FENCE)) {
-    s = s.slice(DISPATCH_FENCE.length).trim();
-    if (s.slice(0, 4).toLowerCase() === "json") s = s.slice(4).trim();
+    s = trimDispatchSpace(s.slice(DISPATCH_FENCE.length));
+    if (s.slice(0, 4).toLowerCase() === "json") s = trimDispatchSpace(s.slice(4));
   }
-  if (s.endsWith(DISPATCH_FENCE)) s = s.slice(0, -DISPATCH_FENCE.length).trim();
+  if (s.endsWith(DISPATCH_FENCE)) s = trimDispatchSpace(s.slice(0, -DISPATCH_FENCE.length));
   return s.startsWith("[") || s.startsWith("{");
 }
 
@@ -658,8 +724,13 @@ const DISPATCH_TO_VALUE_RE = /"to"\s*:\s*"((?:[^"\\]|\\.)+)"/g;
  * `<dispatch>` tag at the tail whose JSON payload has not started arriving yet.
  */
 export function stripStreamingSpaceDispatch(text: string): string {
-  const stripped = stripSpaceDispatchBlocks(text);
-  return stripped.replace(STREAMING_TRAILING_OPEN_RE, "").trim();
+  if (text.indexOf("<") === -1) return text.trim();
+  let cur = stripSpaceDispatchBlocks(text);
+  for (;;) {
+    const next = cur.replace(STREAMING_TRAILING_OPEN_RE, "").trim();
+    if (next === cur) return cur;
+    cur = next;
+  }
 }
 
 /**
@@ -668,6 +739,7 @@ export function stripStreamingSpaceDispatch(text: string): string {
  * `"to"` targets already streamed so the UI can show a subtle notification cue.
  */
 export function extractPendingSpaceDispatch(text: string): string[] | null {
+  if (text.indexOf("<") === -1) return null;
   const blocks = spaceDispatchBlocks(text);
   let slice = "";
   if (blocks.length > 0) {

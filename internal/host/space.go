@@ -105,15 +105,18 @@ func splitSpaceRunKey(runKey string) (spaceID, sessionID string) {
 type spaceStore struct {
 	dir string
 
+	flushMu  sync.Mutex
 	mu       sync.Mutex
 	spaces   map[string]*Space
 	sessions map[string][]*SpaceSession             // spaceID -> sessions (creation order)
 	events   map[string][]Event                     // runKey -> events
+	streams  map[string]*streamCompactState         // runKey -> O(1) streaming compactor
 	seqs     map[string]int64                       // runKey -> last seq
 	states   map[string]map[string]SpaceMemberState // runKey -> botID -> member state
 	dirty    map[string]bool                        // "\x00index", "ev:<runKey>", "st:<runKey>", "ss:<spaceID>"
 	gone     map[string]bool
 	timer    *time.Timer
+	timerGen uint64
 }
 
 func openSpaceStore(dir string) (*spaceStore, error) {
@@ -125,6 +128,7 @@ func openSpaceStore(dir string) (*spaceStore, error) {
 		spaces:   map[string]*Space{},
 		sessions: map[string][]*SpaceSession{},
 		events:   map[string][]Event{},
+		streams:  map[string]*streamCompactState{},
 		seqs:     map[string]int64{},
 		states:   map[string]map[string]SpaceMemberState{},
 		dirty:    map[string]bool{},
@@ -310,6 +314,8 @@ func (s *spaceStore) update(id string, fn func(sp *Space)) (Space, bool) {
 }
 
 func (s *spaceStore) remove(id string) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	delete(s.spaces, id)
 	delete(s.sessions, id)
@@ -317,6 +323,11 @@ func (s *spaceStore) remove(id string) {
 	for runKey := range s.events {
 		if strings.HasPrefix(runKey, spaceID) {
 			delete(s.events, runKey)
+		}
+	}
+	for runKey := range s.streams {
+		if strings.HasPrefix(runKey, spaceID) {
+			delete(s.streams, runKey)
 		}
 	}
 	for runKey := range s.seqs {
@@ -366,10 +377,27 @@ func (s *spaceStore) loadEventsLocked(runKey string) []Event {
 	return ev
 }
 
+func (s *spaceStore) streamStateLocked(runKey string) *streamCompactState {
+	st := s.streams[runKey]
+	if st == nil {
+		st = newStreamCompactState()
+		s.streams[runKey] = st
+	}
+	return st
+}
+
+func (s *spaceStore) materializeLocked(runKey string) []Event {
+	ev := s.loadEventsLocked(runKey)
+	if st := s.streams[runKey]; st != nil {
+		st.materialize(ev)
+	}
+	return ev
+}
+
 func (s *spaceStore) transcript(runKey string) []Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Event(nil), s.loadEventsLocked(runKey)...)
+	return append([]Event(nil), s.materializeLocked(runKey)...)
 }
 
 func (s *spaceStore) latestSeq(runKey string) int64 {
@@ -387,12 +415,13 @@ func (s *spaceStore) append(runKey string, events ...Event) []Event {
 		return nil
 	}
 	ev := s.loadEventsLocked(runKey)
+	st := s.streamStateLocked(runKey)
 	stamped := make([]Event, 0, len(events))
 	for _, e := range events {
 		cp := cloneEvent(e)
 		s.seqs[runKey]++
 		cp["seq"] = s.seqs[runKey]
-		ev = compactSpaceEvent(ev, cp)
+		ev = st.compact(ev, cp, true)
 		stamped = append(stamped, cp)
 	}
 	s.events[runKey] = ev
@@ -486,6 +515,8 @@ func (s *spaceStore) archiveSession(spaceID, sessionID string, archived bool) (S
 }
 
 func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	ss := s.loadSessionsLocked(spaceID)
 	if len(ss) <= 1 {
@@ -506,6 +537,7 @@ func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
 	s.sessions[spaceID] = append(ss[:idx], ss[idx+1:]...)
 	runKey := spaceRunKey(spaceID, sessionID)
 	delete(s.events, runKey)
+	delete(s.streams, runKey)
 	delete(s.seqs, runKey)
 	delete(s.states, runKey)
 	delete(s.dirty, "ev:"+runKey)
@@ -601,16 +633,41 @@ func (s *spaceStore) setMemberState(spaceID, sessionID, botID string, fn func(*S
 }
 
 func (s *spaceStore) schedule() {
+	s.scheduleDelay(flushDelay)
+}
+
+func (s *spaceStore) scheduleDelay(delay time.Duration) {
 	if s.timer != nil {
 		return
 	}
-	s.timer = time.AfterFunc(400*time.Millisecond, s.flush)
+	s.timerGen++
+	gen := s.timerGen
+	s.timer = time.AfterFunc(delay, func() { s.flushPending(gen) })
 }
 
 func (s *spaceStore) flush() {
+	s.flushPending(0)
+}
+
+func (s *spaceStore) flushPending(gen uint64) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
-	s.timer = nil
-	jobs := map[string][]byte{}
+	if gen != 0 && (s.timer == nil || gen != s.timerGen) {
+		s.mu.Unlock()
+		return
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	type spaceFlushJob struct {
+		key   string
+		path  string
+		value any
+		raw   bool // compact JSON (no indent) for transcripts
+	}
+	jobs := make([]spaceFlushJob, 0, len(s.dirty))
 	for key := range s.dirty {
 		if key == "\x00index" {
 			list := make([]*Space, 0, len(s.spaces))
@@ -623,39 +680,74 @@ func (s *spaceStore) flush() {
 				list = append(list, &cp)
 			}
 			sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
-			b, _ := json.MarshalIndent(list, "", "  ")
-			jobs[filepath.Join(s.dir, "spaces_index.json")] = b
+			jobs = append(jobs, spaceFlushJob{key: key, path: filepath.Join(s.dir, "spaces_index.json"), value: list})
 			continue
 		}
-		if strings.HasPrefix(key, "ss:") {
-			id := strings.TrimPrefix(key, "ss:")
+		if id, ok := strings.CutPrefix(key, "ss:"); ok {
 			if ss, ok := s.sessions[id]; ok {
-				b, _ := json.MarshalIndent(ss, "", "  ")
-				jobs[s.sessionsPath(id)] = b
+				cp := make([]SpaceSession, len(ss))
+				for i, x := range ss {
+					cp[i] = *x
+				}
+				jobs = append(jobs, spaceFlushJob{key: key, path: s.sessionsPath(id), value: cp})
 			}
 			continue
 		}
-		if strings.HasPrefix(key, "ev:") {
-			runKey := strings.TrimPrefix(key, "ev:")
-			if ev, ok := s.events[runKey]; ok {
-				b, _ := json.Marshal(ev)
-				jobs[s.transcriptPath(runKey)] = b
+		if runKey, ok := strings.CutPrefix(key, "ev:"); ok {
+			if _, ok := s.events[runKey]; ok {
+				ev := s.materializeLocked(runKey)
+				jobs = append(jobs, spaceFlushJob{key: key, path: s.transcriptPath(runKey), value: append([]Event(nil), ev...), raw: true})
 			}
 			continue
 		}
-		if strings.HasPrefix(key, "st:") {
-			runKey := strings.TrimPrefix(key, "st:")
+		if runKey, ok := strings.CutPrefix(key, "st:"); ok {
 			if st, ok := s.states[runKey]; ok {
-				b, _ := json.MarshalIndent(st, "", "  ")
-				jobs[s.statePath(runKey)] = b
+				cp := make(map[string]SpaceMemberState, len(st))
+				for k, v := range st {
+					cp[k] = v
+				}
+				jobs = append(jobs, spaceFlushJob{key: key, path: s.statePath(runKey), value: cp})
 			}
 		}
 	}
-	s.dirty = map[string]bool{}
+	clear(s.dirty)
 	s.mu.Unlock()
-	for path, b := range jobs {
-		_ = os.MkdirAll(filepath.Dir(path), 0o755)
-		_ = writeAtomic(path, b)
+
+	var failed []string
+	var failures []error
+	for _, job := range jobs {
+		var (
+			b   []byte
+			err error
+		)
+		if job.raw {
+			b, err = json.Marshal(job.value)
+		} else {
+			b, err = json.MarshalIndent(job.value, "", "  ")
+		}
+		if err != nil {
+			failed = append(failed, job.key)
+			failures = append(failures, err)
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(job.path), 0o755); err != nil {
+			failed = append(failed, job.key)
+			failures = append(failures, err)
+			continue
+		}
+		if err := writeAtomic(job.path, b); err != nil {
+			failed = append(failed, job.key)
+			failures = append(failures, err)
+		}
+	}
+	if len(failed) > 0 {
+		s.mu.Lock()
+		for _, k := range failed {
+			s.dirty[k] = true
+		}
+		s.scheduleDelay(flushRetryDelay)
+		s.mu.Unlock()
+		logf("保存协作空间失败，将重试: %v", errors.Join(failures...))
 	}
 }
 
@@ -695,83 +787,10 @@ func eventSeq(e Event) int64 {
 // compactSpaceEvent folds streaming noise within the same runId so concurrent
 // bots never interleave or overwrite each other's deltas or tool calls.
 func compactSpaceEvent(ev []Event, e Event) []Event {
-	t, _ := e["type"].(string)
-	runID, _ := e["runId"].(string)
-	switch t {
-	case "mode_update", "commands_update", "config_update", "raw", "usage":
-		return ev
-	case "message_delta", "thought_delta":
-		// Merge with the last event ONLY if it has the same type and runId.
-		if n := len(ev); n > 0 {
-			last := ev[n-1]
-			lastRun, _ := last["runId"].(string)
-			if last["type"] == t && lastRun == runID {
-				a, _ := last["text"].(string)
-				b, _ := e["text"].(string)
-				merged := cloneEvent(last)
-				merged["text"] = a + b
-				merged["seq"] = e["seq"]
-				ev[n-1] = merged
-				return ev
-			}
-		}
-	case "tool_call_update", "tool_call":
-		call, _ := e["toolCall"].(map[string]any)
-		id, _ := call["toolCallId"].(string)
-		for i := len(ev) - 1; i >= 0; i-- {
-			if ev[i]["type"] == "bot_run_start" && ev[i]["runId"] == runID {
-				break
-			}
-			if ev[i]["type"] != "tool_call" {
-				continue
-			}
-			if r, _ := ev[i]["runId"].(string); r != runID {
-				continue
-			}
-			prev, _ := ev[i]["toolCall"].(map[string]any)
-			if prev["toolCallId"] != id {
-				continue
-			}
-			merged := map[string]any{}
-			for k, v := range prev {
-				merged[k] = v
-			}
-			for k, v := range call {
-				merged[k] = v
-			}
-			next := cloneEvent(ev[i])
-			next["toolCall"] = merged
-			next["seq"] = e["seq"]
-			ev[i] = next
-			return ev
-		}
-		if t == "tool_call_update" {
-			next := cloneEvent(e)
-			next["type"] = "tool_call"
-			return append(ev, next)
-		}
-	case "plan":
-		for i := len(ev) - 1; i >= 0; i-- {
-			if ev[i]["type"] == "bot_run_start" && ev[i]["runId"] == runID {
-				break
-			}
-			if ev[i]["type"] == "plan" && ev[i]["runId"] == runID {
-				ev[i] = e
-				return ev
-			}
-		}
-	case "permission_resolved":
-		for i := len(ev) - 1; i >= 0; i-- {
-			if ev[i]["type"] == "permission_request" && ev[i]["requestId"] == e["requestId"] {
-				next := cloneEvent(ev[i])
-				next["resolved"] = map[string]any{"optionId": e["optionId"], "auto": e["auto"]}
-				ev[i] = next
-				return ev
-			}
-		}
-		return ev
-	}
-	return append(ev, e)
+	st := streamCompactState{tailIdx: -1, mutableIdx: -1}
+	ev = st.compact(ev, e, true)
+	st.materialize(ev)
+	return ev
 }
 
 // ------------------------------------------------------------ runtime state
@@ -1758,9 +1777,49 @@ type spaceMentionHit struct {
 	mention spaceMention
 }
 
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasPrefixFoldASCII(s, lowerNeedle string) bool {
+	if len(s) < len(lowerNeedle) {
+		return false
+	}
+	for i := 0; i < len(lowerNeedle); i++ {
+		if asciiLowerByte(s[i]) != lowerNeedle[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// lowerSpaceString lower-cases s rune by rune with unicode.ToLower so candidate
+// matching agrees with lowerSpaceText even for runes like 'İ' where
+// strings.ToLower emits a multi-rune decomposition.
+func lowerSpaceString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
 // lowerSpaceText lower-cases text rune by rune and returns, for every byte
 // offset in the lower-cased string, the byte offset of its source rune in text.
-// strings.ToLower can change byte lengths ("Ⱥ" → "ⱥ"), so hits matched in the
+// unicode.ToLower can change byte lengths ("Ⱥ" → "ⱥ"), so hits matched in the
 // lower-cased string must be mapped back before they slice the original text.
 func lowerSpaceText(text string) (string, []int) {
 	var b strings.Builder
@@ -1778,80 +1837,114 @@ func lowerSpaceText(text string) (string, []int) {
 	return b.String(), append(offsets, len(text))
 }
 
+func isMentionWordLeft(b byte) bool {
+	b = asciiLowerByte(b)
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isMentionWordRight(b byte) bool {
+	b = asciiLowerByte(b)
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
 func findSpaceMentions(text string, members []Bot) []spaceMentionHit {
-	if !strings.Contains(text, "@") || len(members) == 0 {
+	firstAt := strings.IndexByte(text, '@')
+	if firstAt < 0 || len(members) == 0 {
 		return nil
 	}
+
 	// Sort longest name first so "@前端架构师" wins over "@前端".
 	sorted := append([]Bot(nil), members...)
 	sort.Slice(sorted, func(i, j int) bool {
-		return len([]rune(sorted[i].Name)) > len([]rune(sorted[j].Name))
+		return utf8.RuneCountInString(sorted[i].Name) > utf8.RuneCountInString(sorted[j].Name)
 	})
 
-	lowerText, offsets := lowerSpaceText(text)
-	consumed := make([]bool, len(lowerText))
-	seen := map[string]bool{}
+	type span struct{ start, end int }
+	overlaps := func(spans []span, start, end int) bool {
+		for _, sp := range spans {
+			if start < sp.end && sp.start < end {
+				return true
+			}
+		}
+		return false
+	}
+
+	ascii := isASCIIString(text)
+	searchText := text
+	var offsets []int
+	if !ascii {
+		searchText, offsets = lowerSpaceText(text)
+	}
+
+	// Collect '@' byte offsets once via SIMD IndexByte instead of scanning the
+	// entire text 2*len(members) times.
+	var atPositions [16]int
+	ats := atPositions[:0]
+	for pos := strings.IndexByte(searchText, '@'); pos >= 0; {
+		ats = append(ats, pos)
+		next := strings.IndexByte(searchText[pos+1:], '@')
+		if next < 0 {
+			break
+		}
+		pos += 1 + next
+	}
+
+	var used []span
+	seen := make(map[string]bool, len(sorted))
 	var hits []spaceMentionHit
 
 	for _, b := range sorted {
 		if seen[b.ID] {
 			continue
 		}
-		candidates := []string{strings.ToLower(strings.TrimSpace(b.Name)), strings.ToLower(b.ID)}
+		candidates := [2]string{lowerSpaceString(strings.TrimSpace(b.Name)), lowerSpaceString(b.ID)}
 		for _, cand := range candidates {
 			if cand == "" {
 				continue
 			}
-			needle := "@" + cand
-			idx := 0
-			for {
-				pos := strings.Index(lowerText[idx:], needle)
-				if pos < 0 {
-					break
+			candASCII := ascii && isASCIIString(cand)
+			if ascii && !candASCII {
+				continue
+			}
+			for _, abs := range ats {
+				end := abs + 1 + len(cand)
+				if end > len(searchText) {
+					continue
 				}
-				abs := idx + pos
-				end := abs + len(needle)
-				overlap := false
-				for k := abs; k < end; k++ {
-					if consumed[k] {
-						overlap = true
-						break
-					}
+				if abs > 0 && isMentionWordLeft(searchText[abs-1]) {
+					continue
 				}
-				// Ensure '@' is at start or preceded by whitespace/punctuation (not email like foo@bar).
-				validLeft := abs == 0
-				if !validLeft {
-					prev := lowerText[abs-1]
-					validLeft = !((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_')
+				if end < len(searchText) && isMentionWordRight(searchText[end]) {
+					continue
 				}
-				validRight := end >= len(lowerText)
-				if !validRight {
-					next := lowerText[end]
-					validRight = !((next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') || next == '_' || next == '-')
+				var matched bool
+				if candASCII {
+					matched = hasPrefixFoldASCII(searchText[abs+1:], cand)
+				} else {
+					matched = strings.HasPrefix(searchText[abs+1:], cand)
 				}
-				if !overlap && validLeft && validRight {
-					for k := abs; k < end; k++ {
-						consumed[k] = true
-					}
-					seen[b.ID] = true
-					hits = append(hits, spaceMentionHit{
-						pos: abs,
-						mention: spaceMention{
-							BotID:   b.ID,
-							BotName: b.Name,
-						},
-					})
-					break
+				if !matched || overlaps(used, abs, end) {
+					continue
 				}
-				idx = abs + len(needle)
+				used = append(used, span{start: abs, end: end})
+				seen[b.ID] = true
+				origPos := abs
+				if offsets != nil {
+					origPos = offsets[abs]
+				}
+				hits = append(hits, spaceMentionHit{
+					pos: origPos,
+					mention: spaceMention{
+						BotID:   b.ID,
+						BotName: b.Name,
+					},
+				})
+				break
 			}
 			if seen[b.ID] {
 				break
 			}
 		}
-	}
-	for i := range hits {
-		hits[i].pos = offsets[hits[i].pos]
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
 	return hits
@@ -1887,10 +1980,29 @@ type spaceDispatchItem struct {
 	Task string `json:"task"`
 }
 
-var (
-	dispatchOpenRe  = regexp.MustCompile(`(?i)<dispatch>`)
-	dispatchCloseRe = regexp.MustCompile(`(?i)</dispatch>`)
+const (
+	dispatchOpenTag  = "<dispatch>"
+	dispatchCloseTag = "</dispatch>"
 )
+
+func indexASCIITag(text, lowerTag string) int {
+	n := len(lowerTag)
+	for off := 0; off+n <= len(text); {
+		rel := strings.IndexByte(text[off:], '<')
+		if rel < 0 {
+			return -1
+		}
+		pos := off + rel
+		if pos+n > len(text) {
+			return -1
+		}
+		if hasPrefixFoldASCII(text[pos:], lowerTag) {
+			return pos
+		}
+		off = pos + 1
+	}
+	return -1
+}
 
 type spaceDispatchBlock struct {
 	start        int
@@ -1906,33 +2018,50 @@ type spaceDispatchBlock struct {
 // stays untouched. Scanning is positional, so a literal "<dispatch>" inside a
 // JSON task string cannot split the surrounding block.
 func spaceDispatchBlocks(text string) []spaceDispatchBlock {
-	opens := dispatchOpenRe.FindAllStringIndex(text, -1)
+	first := indexASCIITag(text, dispatchOpenTag)
+	if first < 0 {
+		return nil
+	}
+	var opensBuf [8]int
+	opens := append(opensBuf[:0], first)
+	for off := first + len(dispatchOpenTag); off+len(dispatchOpenTag) <= len(text); {
+		rel := indexASCIITag(text[off:], dispatchOpenTag)
+		if rel < 0 {
+			break
+		}
+		pos := off + rel
+		opens = append(opens, pos)
+		off = pos + len(dispatchOpenTag)
+	}
+
 	blocks := make([]spaceDispatchBlock, 0, len(opens))
 	consumed := 0
-	for i, open := range opens {
-		if open[0] < consumed {
+	for i, start := range opens {
+		if start < consumed {
 			continue
 		}
-		contentStart, jsonEnd := dispatchPayloadSpan(text, open[1])
+		tagEnd := start + len(dispatchOpenTag)
+		contentStart, jsonEnd := dispatchPayloadSpan(text, tagEnd)
 		if jsonEnd > 0 {
 			after := skipDispatchSuffix(text, jsonEnd)
 			limit, trailingOpen := nextDispatchOpen(opens, i+1, after, len(text))
-			if closeMatch := dispatchCloseRe.FindStringIndex(text[after:limit]); closeMatch != nil {
+			if closePos := indexASCIITag(text[after:limit], dispatchCloseTag); closePos >= 0 {
 				contentEnd := jsonEnd
-				if closeMatch[0] != 0 {
+				if closePos != 0 {
 					// Extra content between the payload and the closing tag would
 					// be silently dropped; keep it in the payload so it reports
 					// as malformed instead.
-					contentEnd = after + closeMatch[0]
+					contentEnd = after + closePos
 				}
+				end := after + closePos + len(dispatchCloseTag)
 				blocks = append(blocks, spaceDispatchBlock{
-					start:        open[0],
+					start:        start,
 					contentStart: contentStart,
 					contentEnd:   contentEnd,
-					end:          after + closeMatch[1],
+					end:          end,
 					closed:       true,
 				})
-				consumed = after + closeMatch[1]
+				consumed = end
 				continue
 			}
 			// No closing tag. Back-to-back blocks are recovered when only
@@ -1945,11 +2074,11 @@ func spaceDispatchBlocks(text string) []spaceDispatchBlock {
 				if rest != limit {
 					continue
 				}
-			} else if rest != len(text) && !dispatchAtLineStart(text, open[0]) {
+			} else if rest != len(text) && !dispatchAtLineStart(text, start) {
 				continue
 			}
 			blocks = append(blocks, spaceDispatchBlock{
-				start:        open[0],
+				start:        start,
 				contentStart: contentStart,
 				contentEnd:   jsonEnd,
 				end:          after,
@@ -1960,25 +2089,26 @@ func spaceDispatchBlocks(text string) []spaceDispatchBlock {
 		// Payload is not a balanced JSON value: keep closed-block detection for
 		// malformed payloads, and recover a trailing JSON-looking block so the
 		// host can warn instead of silently dropping it.
-		limit, _ := nextDispatchOpen(opens, i+1, open[1], len(text))
-		if closeMatch := dispatchCloseRe.FindStringIndex(text[open[1]:limit]); closeMatch != nil {
+		limit, _ := nextDispatchOpen(opens, i+1, tagEnd, len(text))
+		if closePos := indexASCIITag(text[tagEnd:limit], dispatchCloseTag); closePos >= 0 {
+			end := tagEnd + closePos + len(dispatchCloseTag)
 			blocks = append(blocks, spaceDispatchBlock{
-				start:        open[0],
-				contentStart: open[1],
-				contentEnd:   open[1] + closeMatch[0],
-				end:          open[1] + closeMatch[1],
+				start:        start,
+				contentStart: tagEnd,
+				contentEnd:   tagEnd + closePos,
+				end:          end,
 				closed:       true,
 			})
-			consumed = open[1] + closeMatch[1]
+			consumed = end
 			continue
 		}
 		// Recover only a line-leading truncated payload; an inline mention such
 		// as "不要输出 <dispatch>{示例 而是直接回复" is prose and must keep its
 		// trailing text.
-		if i == len(opens)-1 && dispatchAtLineStart(text, open[0]) && looksLikeDispatchPayload(text[open[1]:]) {
+		if i == len(opens)-1 && dispatchAtLineStart(text, start) && looksLikeDispatchPayload(text[tagEnd:]) {
 			blocks = append(blocks, spaceDispatchBlock{
-				start:        open[0],
-				contentStart: open[1],
+				start:        start,
+				contentStart: tagEnd,
 				contentEnd:   len(text),
 				end:          len(text),
 			})
@@ -2057,10 +2187,12 @@ func skipDispatchSpace(text string, i int) int {
 }
 
 // jsonValueEnd returns the index just past the balanced JSON object/array that
-// starts at i, or -1 when the brackets never balance. Only string escapes and
-// bracket depth are tracked; json.Unmarshal still validates the payload.
+// starts at i, or -1 when the brackets never balance or mismatch (e.g. "{]").
+// String escapes and matching delimiter types are tracked; json.Unmarshal still
+// validates the full JSON grammar.
 func jsonValueEnd(text string, i int) int {
-	depth := 0
+	var stackBuf [32]byte
+	stack := stackBuf[:0]
 	inString := false
 	escaped := false
 	for ; i < len(text); i++ {
@@ -2079,15 +2211,17 @@ func jsonValueEnd(text string, i int) int {
 		switch c {
 		case '"':
 			inString = true
-		case '{', '[':
-			depth++
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
 		case '}', ']':
-			depth--
-			if depth == 0 {
-				return i + 1
-			}
-			if depth < 0 {
+			if len(stack) == 0 || stack[len(stack)-1] != c {
 				return -1
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i + 1
 			}
 		}
 	}
@@ -2096,25 +2230,29 @@ func jsonValueEnd(text string, i int) int {
 
 // nextDispatchOpen returns the first opening tag at or after at. When there is
 // none, limit is end and trailingOpen is false.
-func nextDispatchOpen(opens [][]int, from, at, end int) (limit int, trailingOpen bool) {
-	for _, open := range opens[from:] {
-		if open[0] >= at {
-			return open[0], true
+func nextDispatchOpen(opens []int, from, at, end int) (limit int, trailingOpen bool) {
+	for _, pos := range opens[from:] {
+		if pos >= at {
+			return pos, true
 		}
 	}
 	return end, false
 }
 
+func trimDispatchSpace(s string) string {
+	return strings.TrimFunc(s, isDispatchSpace)
+}
+
 func normalizeDispatchBlock(raw string) string {
-	raw = strings.TrimSpace(raw)
+	raw = trimDispatchSpace(raw)
 	if strings.HasPrefix(raw, "```") {
-		raw = strings.TrimSpace(raw[3:])
+		raw = trimDispatchSpace(raw[3:])
 		if len(raw) >= 4 && strings.EqualFold(raw[:4], "json") {
-			raw = strings.TrimSpace(raw[4:])
+			raw = trimDispatchSpace(raw[4:])
 		}
 	}
 	if strings.HasSuffix(raw, "```") {
-		raw = strings.TrimSpace(raw[:len(raw)-3])
+		raw = trimDispatchSpace(raw[:len(raw)-3])
 	}
 	return raw
 }
@@ -2196,10 +2334,16 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 	return out, diag
 }
 
+func trimOuterSpace(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\ufeff'
+	})
+}
+
 func stripSpaceDispatchBlocks(text string) string {
 	blocks := spaceDispatchBlocks(text)
 	if len(blocks) == 0 {
-		return strings.TrimSpace(text)
+		return trimOuterSpace(text)
 	}
 	var cleaned strings.Builder
 	last := 0
@@ -2211,7 +2355,7 @@ func stripSpaceDispatchBlocks(text string) string {
 		last = block.end
 	}
 	cleaned.WriteString(text[last:])
-	return strings.TrimSpace(cleaned.String())
+	return trimOuterSpace(cleaned.String())
 }
 
 // ------------------------------------------------------------ prompt & lazy hash sync
@@ -2223,7 +2367,6 @@ func extractRecentSpaceDigest(events []Event, afterSeq, beforeSeq int64, maxItem
 	}
 	// Group final bot text by runId for events after afterSeq (and strictly before beforeSeq if > 0).
 	botTexts := map[string]*strings.Builder{}
-	botNames := map[string]string{}
 	var order []struct {
 		kind  string
 		key   string
@@ -2243,12 +2386,23 @@ func extractRecentSpaceDigest(events []Event, afterSeq, beforeSeq int64, maxItem
 		t, _ := e["type"].(string)
 		switch t {
 		case "user_message":
-			blocks, _ := e["blocks"].([]any)
 			var txt strings.Builder
-			for _, raw := range blocks {
-				if bm, ok := raw.(map[string]any); ok && bm["type"] == "text" {
+			appendBlockText := func(bm map[string]any) {
+				if bm["type"] == "text" {
 					if s, _ := bm["text"].(string); s != "" {
 						txt.WriteString(s)
+					}
+				}
+			}
+			switch blocks := e["blocks"].(type) {
+			case []Block:
+				for _, bm := range blocks {
+					appendBlockText(bm)
+				}
+			case []any:
+				for _, raw := range blocks {
+					if bm, ok := raw.(map[string]any); ok {
+						appendBlockText(bm)
 					}
 				}
 			}
@@ -2263,7 +2417,6 @@ func extractRecentSpaceDigest(events []Event, afterSeq, beforeSeq int64, maxItem
 			bname, _ := e["botName"].(string)
 			if rid != "" && !seenRun[rid] {
 				seenRun[rid] = true
-				botNames[rid] = bname
 				botTexts[rid] = &strings.Builder{}
 				order = append(order, struct {
 					kind, key, text, label string
@@ -2654,6 +2807,18 @@ func (h *Host) closeSpaceMemberSession(spaceID, sessionID, botID string) {
 
 var spaceDefaultSessionNameRe = regexp.MustCompile(`^会话 \d+$`)
 
+func spaceAttachmentFallbackPreview(extraBlocks []Block) string {
+	if len(extraBlocks) == 0 {
+		return ""
+	}
+	for _, b := range extraBlocks {
+		if b["type"] != "image" {
+			return "[附件消息]"
+		}
+	}
+	return "[图片消息]"
+}
+
 func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, blocks []Block) error {
 	sp, ok := h.spaces.get(spaceID)
 	if !ok {
@@ -2700,19 +2865,8 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 
 	// Auto-name a default-named session from its first user message and stamp its preview immediately.
 	preview := oneLine(text, 80)
-	if preview == "" && len(extraBlocks) > 0 {
-		allImages := true
-		for _, b := range extraBlocks {
-			if b["type"] != "image" {
-				allImages = false
-				break
-			}
-		}
-		if allImages {
-			preview = "[图片消息]"
-		} else {
-			preview = "[附件消息]"
-		}
+	if preview == "" {
+		preview = spaceAttachmentFallbackPreview(extraBlocks)
 	}
 	if spaceDefaultSessionNameRe.MatchString(sess.Name) {
 		if title := cleanTitle(text, 120); title != "" {

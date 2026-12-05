@@ -19,7 +19,8 @@ import { existsSync, statSync } from "node:fs";
 import { createServer } from "node:http";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
-import { version } from "../../package.json";
+import pkg from "../../package.json" with { type: "json" };
+const { version } = pkg;
 import {
   AcpAgentAdapter,
   AcpSession,
@@ -146,6 +147,14 @@ function spaceBridgeToken(key: string): string {
     spaceBridgeTokens.set(token, key);
   }
   return token;
+}
+
+function releaseSpaceBridgeToken(key: string): void {
+  const token = spaceBridgeKeyTokens.get(key);
+  if (token) {
+    spaceBridgeKeyTokens.delete(key);
+    spaceBridgeTokens.delete(token);
+  }
 }
 
 /**
@@ -472,21 +481,28 @@ function isExistingDir(dir: string): boolean {
  * `npx -y pi-acp@0.0.5` or a custom agent that runs the same bridge is fixed
  * too. Within a directory the native exe wins; otherwise PATH order decides.
  */
-function fixPiAcpCommand(agent: AgentLaunch, env: Record<string, string>): void {
-  if (process.platform !== "win32") return;
+export function fixPiAcpCommand(
+  agent: AgentLaunch,
+  env: Record<string, string>,
+  opts: { platform?: NodeJS.Platform; pathDelimiter?: string } = {},
+): void {
+  const platform = opts.platform ?? process.platform;
+  if (platform !== "win32") return;
   if (env.PI_ACP_PI_COMMAND) return;
   const runner = basename(agent.command).toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, "");
   if (runner !== "npx") return;
   if (!/(^|[\s/\\])pi-acp(@[^\s]+)?(\s|$)/.test((agent.args ?? []).join(" "))) return;
-  const pathKey = Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path") ??
+    Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
+  const sep = opts.pathDelimiter ?? delimiter;
   const dirs = (env[pathKey] ?? process.env[pathKey] ?? "")
-    .split(delimiter)
+    .split(sep)
     .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
     .filter(Boolean);
   for (const dir of dirs) {
     // A relative PATH entry would resolve against the sidecar's cwd, making
     // the executed binary depend on where x-chat was launched from. Skip it.
-    if (!isAbsolute(dir)) continue;
+    if (!isAbsolute(dir) && !/^[a-zA-Z]:[\\/]/.test(dir) && !dir.startsWith("\\\\")) continue;
     for (const name of ["pi.exe", "pi.cmd", "pi.bat"]) {
       const candidate = join(dir, name);
       try {
@@ -765,6 +781,7 @@ function pump(live: Live): void {
     flush(live);
     if (lives.get(live.key) === live) {
       lives.delete(live.key);
+      releaseSpaceBridgeToken(live.key);
       release(live.agentKey);
     }
     notify("closed", { key: live.key, ...(failure ? { error: failure } : {}) });
@@ -782,6 +799,7 @@ function release(agentKey: string): void {
     const current = adapters.get(agentKey);
     if (current === entry && entry.users <= 0) {
       adapters.delete(agentKey);
+      agentTurnTails.delete(agentKey);
       void entry.adapter.dispose().catch(() => {});
     }
   }, 5 * 60_000).unref();
@@ -794,7 +812,7 @@ function liveOf(params: Record<string, unknown> | undefined): Live {
   return live;
 }
 
-function configOptionValue(options: unknown[] | undefined, configId: string): string | undefined {
+export function configOptionValue(options: unknown[] | undefined, configId: string): string | undefined {
   if (!options) return undefined;
   for (const raw of options) {
     if (!raw || typeof raw !== "object" || !("id" in raw) || raw.id !== configId) continue;
@@ -813,16 +831,17 @@ function configOptionValue(options: unknown[] | undefined, configId: string): st
  * `before` is the value when the request started: re-selecting the active value
  * is a no-op, and an error there is real even though the values match.
  */
-async function appliedConfigOptions(
-  live: Live,
+export async function appliedConfigOptions(
+  live: Pick<Live, "lastConfigOptions">,
   configId: string,
   value: unknown,
   before: string,
+  waitMs = 300,
 ): Promise<unknown[] | undefined> {
   const want = value == null ? "" : String(value);
   if (want === "" || want === before) return undefined;
   if (configOptionValue(live.lastConfigOptions, configId) === want) return live.lastConfigOptions;
-  const deadline = Date.now() + 300;
+  const deadline = Date.now() + waitMs;
   while (Date.now() < deadline) {
     const { promise, resolve } = Promise.withResolvers<void>();
     setTimeout(resolve, 25);
@@ -1117,8 +1136,12 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
   async close(params) {
     const key = String(params?.key ?? "");
     const live = lives.get(key);
-    if (!live) return { ok: true };
+    if (!live) {
+      releaseSpaceBridgeToken(key);
+      return { ok: true };
+    }
     lives.delete(key);
+    releaseSpaceBridgeToken(key);
     disarmWatchdog(live);
     await live.session.dispose().catch(() => {});
     release(live.agentKey);
@@ -1155,6 +1178,7 @@ function forceCancel(live: Live, reason?: string): void {
   });
   if (lives.get(live.key) === live) {
     lives.delete(live.key);
+    releaseSpaceBridgeToken(live.key);
     void live.session.dispose().catch(() => {});
     // A forced cancel means the agent ignored session/cancel and is likely wedged.
     // Bump the launch generation and dispose immediately if no other session shares it,
@@ -1165,6 +1189,7 @@ function forceCancel(live: Live, reason?: string): void {
       bumpGenerationBase(entry.baseKey);
       if (entry.users <= 0) {
         adapters.delete(live.agentKey);
+        agentTurnTails.delete(live.agentKey);
         void entry.adapter.dispose().catch(() => {});
       }
     }
@@ -1178,13 +1203,16 @@ async function disposeAll(): Promise<void> {
     await live.session.dispose().catch(() => {});
   }
   lives.clear();
+  spaceBridgeTokens.clear();
+  spaceBridgeKeyTokens.clear();
+  agentTurnTails.clear();
   for (const { adapter } of adapters.values()) await adapter.dispose().catch(() => {});
   adapters.clear();
 }
 
 // Agents like CodeBuddy resolve session/prompt with stopReason "refusal"
 // instead of rejecting JSON-RPC, attaching the readable reason in _meta.
-function promptErrorOf(result: unknown): string | undefined {
+export function promptErrorOf(result: unknown): string | undefined {
   if (!result || typeof result !== "object") return undefined;
   const meta = (result as { _meta?: Record<string, unknown> })._meta;
   if (!meta || typeof meta !== "object") return undefined;
@@ -1196,14 +1224,14 @@ function promptErrorOf(result: unknown): string | undefined {
 }
 
 /** Keep error frames bounded: some agents put a whole HTTP body or stack in `details`. */
-const MAX_ERROR_TEXT = 1200;
+export const MAX_ERROR_TEXT = 1200;
 
 /**
  * Preserve the JSON-RPC error code. Callers need it to tell "the agent applied
  * the change but answered -32603" apart from a genuine failure; matching on the
  * message text breaks as soon as an agent localizes or wraps it.
  */
-function errorCode(error: unknown): string {
+export function errorCode(error: unknown): string {
   if (error && typeof error === "object" && "code" in error) {
     const code = (error as { code?: unknown }).code;
     if (typeof code === "number") return code === -32603 ? "internal_error" : String(code);
@@ -1212,7 +1240,7 @@ function errorCode(error: unknown): string {
   return "unknown";
 }
 
-function errorFrame(id: number, error: unknown) {
+export function errorFrame(id: number, error: unknown) {
   if (error instanceof AdapterError) return { id, error: { message: error.message, code: error.code } };
   const message = error instanceof Error ? error.message : String(error);
   // ACP agents answer thrown handlers with a generic JSON-RPC "Internal error";
@@ -1380,5 +1408,7 @@ async function serve(): Promise<void> {
   notify("ready", { version, node: process.version });
 }
 
-if (process.argv.includes("--space-mcp")) runSpaceMcp();
-else void serve();
+if (!process.env.XCHAT_SIDECAR_TEST_IMPORT) {
+  if (process.argv.includes("--space-mcp")) runSpaceMcp();
+  else void serve();
+}

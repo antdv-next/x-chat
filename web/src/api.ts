@@ -1,6 +1,6 @@
 // The page's way to the Go host: mygo bindings inside the desktop app,
 // HTTP + server-sent events in a browser (x-chat serve).
-import { call as mygoCall, isMyGo, on as mygoOn, onFileDrop } from "mygo-runtime";
+import { call as mygoCall, isMyGo, on as mygoOn } from "mygo-runtime";
 import type {
   AgentInfo,
   AgentUpdateChannel,
@@ -188,10 +188,4 @@ export function subscribe(listener: (p: Push) => void, onReconnect: () => void):
     closed = true;
     source?.close();
   };
-}
-
-/** File paths dropped on the window (desktop only; browsers don't tell paths). */
-export function onDroppedPaths(listener: (paths: string[]) => void): () => void {
-  if (!inApp) return () => {};
-  return onFileDrop(({ paths }) => listener(paths));
 }

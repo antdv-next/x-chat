@@ -14,7 +14,7 @@ import (
 
 // store keeps conversations on disk: index.json lists their metadata and
 // conversations/<id>.json holds each transcript. Writes are atomic
-// (temp file + rename) and transcripts are written at most every 400ms
+// (unique temp file + rename) and transcripts are written at most every 400ms
 // while an agent streams.
 type store struct {
 	dir string
@@ -23,6 +23,7 @@ type store struct {
 	mu      sync.Mutex
 	metas   map[string]*Meta
 	events  map[string][]Event // loaded transcripts
+	streams map[string]*streamCompactState
 	dirty   map[string]bool
 	/** Conversations deleted here, so a merge with the file doesn't bring them back. */
 	gone            map[string]bool
@@ -40,7 +41,14 @@ func openStore(dir string) (*store, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "conversations"), 0o755); err != nil {
 		return nil, err
 	}
-	s := &store{dir: dir, metas: map[string]*Meta{}, events: map[string][]Event{}, dirty: map[string]bool{}, gone: map[string]bool{}}
+	s := &store{
+		dir:     dir,
+		metas:   map[string]*Meta{},
+		events:  map[string][]Event{},
+		streams: map[string]*streamCompactState{},
+		dirty:   map[string]bool{},
+		gone:    map[string]bool{},
+	}
 	b, err := os.ReadFile(filepath.Join(dir, "index.json"))
 	if err == nil {
 		var list []*Meta
@@ -167,6 +175,7 @@ func (s *store) create(m Meta) {
 	cp := m
 	s.metas[m.ID] = &cp
 	s.events[m.ID] = []Event{}
+	delete(s.streams, m.ID)
 	s.dirty[indexKey] = true
 	s.dirty[m.ID] = true
 	s.schedule(flushDelay)
@@ -178,6 +187,7 @@ func (s *store) remove(id string) {
 	s.mu.Lock()
 	delete(s.metas, id)
 	delete(s.events, id)
+	delete(s.streams, id)
 	delete(s.dirty, id)
 	s.gone[id] = true
 	s.dirty[indexKey] = true
@@ -193,10 +203,31 @@ func (s *store) path(id string) string {
 	return filepath.Join(s.dir, "conversations", id+".json")
 }
 
+func newStreamCompactState() *streamCompactState {
+	return &streamCompactState{tailIdx: -1, mutableIdx: -1}
+}
+
+func (s *store) streamStateLocked(id string) *streamCompactState {
+	st := s.streams[id]
+	if st == nil {
+		st = newStreamCompactState()
+		s.streams[id] = st
+	}
+	return st
+}
+
+func (s *store) materializeLocked(id string) []Event {
+	ev := s.loadLocked(id)
+	if st := s.streams[id]; st != nil {
+		st.materialize(ev)
+	}
+	return ev
+}
+
 func (s *store) transcript(id string) []Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Event(nil), s.loadLocked(id)...)
+	return append([]Event(nil), s.materializeLocked(id)...)
 }
 
 func (s *store) loadLocked(id string) []Event {
@@ -215,7 +246,7 @@ func (s *store) loadLocked(id string) []Event {
 }
 
 // append adds events to a transcript, folding streaming noise into the
-// entries it updates (see compact).
+// entries it updates in amortized O(1) per delta (see streamCompactState).
 func (s *store) append(id string, events ...Event) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -223,8 +254,9 @@ func (s *store) append(id string, events ...Event) {
 		return
 	}
 	ev := s.loadLocked(id)
+	st := s.streamStateLocked(id)
 	for _, e := range events {
-		ev = compact(ev, e)
+		ev = st.compact(ev, e, false)
 	}
 	s.events[id] = ev
 	s.dirty[id] = true
@@ -256,16 +288,46 @@ func (s *store) flushPending(generation uint64) {
 		s.timer.Stop()
 		s.timer = nil
 	}
-	jobs := make(map[string][]byte, len(s.dirty))
+	type flushSnapshot struct {
+		events []Event
+		index  bool
+	}
+	snaps := make(map[string]flushSnapshot, len(s.dirty))
+	var indexList []*Meta
+	needIndex := false
+	for id := range s.dirty {
+		if id == indexKey {
+			needIndex = true
+			continue
+		}
+		ev := s.materializeLocked(id)
+		snaps[id] = flushSnapshot{events: append([]Event(nil), ev...)}
+	}
+	if needIndex {
+		// Merge any unseen entries written by another instance under lock,
+		// then copy Meta values so JSON encoding can run lock-free.
+		s.mergeDiskIndexLocked()
+		indexList = make([]*Meta, 0, len(s.metas))
+		for _, m := range s.metas {
+			cp := *m
+			indexList = append(indexList, &cp)
+		}
+		snaps[indexKey] = flushSnapshot{index: true}
+	}
+	clear(s.dirty)
+	s.mu.Unlock()
+
+	jobs := make(map[string][]byte, len(snaps))
 	failed := make(map[string]bool)
 	var failures []error
-	for id := range s.dirty {
+	for id, snap := range snaps {
 		var data []byte
 		var err error
-		if id == indexKey {
-			data, err = s.marshalIndexLocked()
+		if snap.index {
+			sort.Slice(indexList, func(i, j int) bool { return indexList[i].UpdatedAt > indexList[j].UpdatedAt })
+			data, err = json.MarshalIndent(indexList, "", " ")
 		} else {
-			data, err = json.Marshal(s.events[id])
+			data, err = json.Marshal(snap.events)
 		}
 		if err != nil {
 			failed[id] = true
@@ -274,8 +336,6 @@ func (s *store) flushPending(generation uint64) {
 		}
 		jobs[id] = data
 	}
-	clear(s.dirty)
-	s.mu.Unlock()
 	for id, data := range jobs {
 		path := s.path(id)
 		if err := writeAtomic(path, data); err != nil {
@@ -295,7 +355,7 @@ func (s *store) flushPending(generation uint64) {
 	logf("保存会话失败，将重试: %v", errors.Join(failures...))
 }
 
-func (s *store) marshalIndexLocked() ([]byte, error) {
+func (s *store) mergeDiskIndexLocked() {
 	// Another instance (or an older one still shutting down) may have
 	// written conversations this process never saw: keep them.
 	if data, err := os.ReadFile(s.path(indexKey)); err == nil {
@@ -312,83 +372,241 @@ func (s *store) marshalIndexLocked() ([]byte, error) {
 			}
 		}
 	}
-	list := make([]*Meta, 0, len(s.metas))
-	for _, meta := range s.metas {
-		list = append(list, meta)
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].UpdatedAt > list[j].UpdatedAt })
-	return json.MarshalIndent(list, "", " ")
 }
 
+// writeAtomic writes b to a unique sibling temp file and atomically renames it
+// over path, preventing concurrent writers or multiple instances from racing on
+// a shared ".tmp" filename.
 func writeAtomic(path string, b []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	_ = os.Chmod(tmp, 0o644)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
-// compact appends e to a transcript, merging it into what it updates within
-// the current turn: adjacent text deltas join, tool call updates fold into
-// their call, a plan replaces the previous plan, a resolved permission marks
-// its request. Session-level state (modes, commands, config) isn't kept.
-func compact(ev []Event, e Event) []Event {
+// streamCompactState accelerates transcript compaction from O(N^2) to amortized
+// O(1) per streaming delta and tool update while preserving exact compacted
+// output and immutable Event snapshots for concurrent readers/flushers.
+type streamCompactState struct {
+	tailType   string
+	tailRunID  string
+	tailIdx    int
+	tailBuf    strings.Builder
+	tailSeq    any
+	tailDirty  bool
+	mutableIdx int // only ev[mutableIdx] may be mutated in-place; -1 after any snapshot
+	toolIdx    map[string]int
+}
+
+func (st *streamCompactState) materialize(ev []Event) {
+	if st.tailDirty {
+		if st.tailIdx >= 0 && st.tailIdx < len(ev) && ev[st.tailIdx]["type"] == st.tailType {
+			merged := cloneEvent(ev[st.tailIdx])
+			merged["text"] = st.tailBuf.String()
+			if st.tailSeq != nil {
+				merged["seq"] = st.tailSeq
+			}
+			ev[st.tailIdx] = merged
+		}
+		st.tailDirty = false
+	}
+	st.mutableIdx = -1
+}
+
+func (st *streamCompactState) resetTail() {
+	st.tailType = ""
+	st.tailRunID = ""
+	st.tailIdx = -1
+	st.tailSeq = nil
+	st.tailDirty = false
+	st.tailBuf.Reset()
+}
+
+func (st *streamCompactState) compact(ev []Event, e Event, scopedByRun bool) []Event {
 	t, _ := e["type"].(string)
+	runID := ""
+	if scopedByRun {
+		runID, _ = e["runId"].(string)
+	}
 	switch t {
 	case "mode_update", "commands_update", "config_update", "raw", "usage":
 		return ev
+
 	case "message_delta", "thought_delta":
+		txt, _ := e["text"].(string)
 		if n := len(ev); n > 0 {
-			if last := ev[n-1]; last["type"] == t {
+			last := ev[n-1]
+			lastRun := ""
+			if scopedByRun {
+				lastRun, _ = last["runId"].(string)
+			}
+			if last["type"] == t && lastRun == runID {
+				if st.tailType == t && st.tailRunID == runID && st.tailIdx == n-1 {
+					st.tailBuf.WriteString(txt)
+					if scopedByRun {
+						st.tailSeq = e["seq"]
+					}
+					st.tailDirty = true
+					return ev
+				}
 				a, _ := last["text"].(string)
-				b, _ := e["text"].(string)
-				merged := cloneEvent(last)
-				merged["text"] = a + b
-				ev[n-1] = merged
+				st.tailBuf.Reset()
+				st.tailBuf.Grow(len(a) + len(txt))
+				st.tailBuf.WriteString(a)
+				st.tailBuf.WriteString(txt)
+				st.tailType = t
+				st.tailRunID = runID
+				st.tailIdx = n - 1
+				if scopedByRun {
+					st.tailSeq = e["seq"]
+				} else {
+					st.tailSeq = nil
+				}
+				st.tailDirty = true
 				return ev
 			}
 		}
+		st.materialize(ev)
+		ev = append(ev, e)
+		st.tailBuf.Reset()
+		st.tailBuf.WriteString(txt)
+		st.tailType = t
+		st.tailRunID = runID
+		st.tailIdx = len(ev) - 1
+		if scopedByRun {
+			st.tailSeq = e["seq"]
+		} else {
+			st.tailSeq = nil
+		}
+		st.tailDirty = false
+		return ev
+
 	case "tool_call_update", "tool_call":
 		call, _ := e["toolCall"].(map[string]any)
 		id, _ := call["toolCallId"].(string)
-		for i := len(ev) - 1; i >= 0; i-- {
-			if ev[i]["type"] == "user_message" {
-				break
+		if id != "" {
+			key := id
+			if scopedByRun {
+				key = runID + "\x00" + id
 			}
-			if ev[i]["type"] != "tool_call" {
-				continue
+			idx := -1
+			if st.toolIdx != nil {
+				if cand, ok := st.toolIdx[key]; ok && cand >= 0 && cand < len(ev) && ev[cand]["type"] == "tool_call" {
+					prev, _ := ev[cand]["toolCall"].(map[string]any)
+					prevRun := ""
+					if scopedByRun {
+						prevRun, _ = ev[cand]["runId"].(string)
+					}
+					if prevRun == runID && prev["toolCallId"] == id {
+						idx = cand
+					}
+				}
 			}
-			prev, _ := ev[i]["toolCall"].(map[string]any)
-			if prev["toolCallId"] != id {
-				continue
+			if idx < 0 {
+				idx = findToolCallBackward(ev, id, runID, scopedByRun)
 			}
-			merged := map[string]any{}
-			for k, v := range prev {
-				merged[k] = v
-			}
-			for k, v := range call {
-				merged[k] = v
-			}
-			next := cloneEvent(ev[i])
-			next["toolCall"] = merged
-			ev[i] = next
-			return ev
-		}
-		if t == "tool_call_update" {
-			next := cloneEvent(e)
-			next["type"] = "tool_call"
-			return append(ev, next)
-		}
-	case "plan":
-		for i := len(ev) - 1; i >= 0; i-- {
-			if ev[i]["type"] == "user_message" {
-				break
-			}
-			if ev[i]["type"] == "plan" {
-				ev[i] = e
+			if idx >= 0 {
+				prev, _ := ev[idx]["toolCall"].(map[string]any)
+				if st.mutableIdx == idx && prev != nil {
+					for k, v := range call {
+						prev[k] = v
+					}
+				} else {
+					merged := make(map[string]any, len(prev)+len(call))
+					for k, v := range prev {
+						merged[k] = v
+					}
+					for k, v := range call {
+						merged[k] = v
+					}
+					next := cloneEvent(ev[idx])
+					next["toolCall"] = merged
+					ev[idx] = next
+					st.mutableIdx = idx
+				}
+				if st.toolIdx == nil {
+					st.toolIdx = map[string]int{}
+				}
+				st.toolIdx[key] = idx
 				return ev
 			}
 		}
+		st.materialize(ev)
+		st.resetTail()
+		added := cloneEvent(e)
+		if t == "tool_call_update" {
+			added["type"] = "tool_call"
+		}
+		if call != nil {
+			cpCall := make(map[string]any, len(call))
+			for k, v := range call {
+				cpCall[k] = v
+			}
+			added["toolCall"] = cpCall
+		}
+		ev = append(ev, added)
+		st.mutableIdx = len(ev) - 1
+		if id != "" {
+			if st.toolIdx == nil {
+				st.toolIdx = map[string]int{}
+			}
+			key := id
+			if scopedByRun {
+				key = runID + "\x00" + id
+			}
+			st.toolIdx[key] = len(ev) - 1
+		}
+		return ev
+
+	case "plan":
+		for i := len(ev) - 1; i >= 0; i-- {
+			if scopedByRun {
+				if ev[i]["type"] == "bot_run_start" && ev[i]["runId"] == runID {
+					break
+				}
+				if ev[i]["type"] == "plan" && ev[i]["runId"] == runID {
+					next := cloneEvent(e)
+					if prevSeq, ok := ev[i]["seq"]; ok {
+						next["seq"] = prevSeq
+					}
+					ev[i] = next
+					return ev
+				}
+			} else {
+				if ev[i]["type"] == "user_message" || ev[i]["type"] == "turn_end" {
+					break
+				}
+				if ev[i]["type"] == "plan" {
+					ev[i] = e
+					return ev
+				}
+			}
+		}
+		st.materialize(ev)
+		st.resetTail()
+		return append(ev, e)
+
 	case "permission_resolved":
 		for i := len(ev) - 1; i >= 0; i-- {
 			if ev[i]["type"] == "permission_request" && ev[i]["requestId"] == e["requestId"] {
@@ -399,8 +617,60 @@ func compact(ev []Event, e Event) []Event {
 			}
 		}
 		return ev
+
+	case "user_message", "turn_end":
+		st.materialize(ev)
+		st.resetTail()
+		if !scopedByRun && st.toolIdx != nil {
+			clear(st.toolIdx)
+		}
+		return append(ev, e)
+
+	default:
+		st.materialize(ev)
+		st.resetTail()
+		return append(ev, e)
 	}
-	return append(ev, e)
+}
+
+func findToolCallBackward(ev []Event, id, runID string, scopedByRun bool) int {
+	for i := len(ev) - 1; i >= 0; i-- {
+		et := ev[i]["type"]
+		if scopedByRun {
+			if et == "bot_run_start" && ev[i]["runId"] == runID {
+				break
+			}
+			if et != "tool_call" {
+				continue
+			}
+			if r, _ := ev[i]["runId"].(string); r != runID {
+				continue
+			}
+		} else {
+			if et == "user_message" || et == "turn_end" {
+				break
+			}
+			if et != "tool_call" {
+				continue
+			}
+		}
+		prev, _ := ev[i]["toolCall"].(map[string]any)
+		if prev["toolCallId"] == id {
+			return i
+		}
+	}
+	return -1
+}
+
+// compact appends e to a transcript, merging it into what it updates within
+// the current turn: adjacent text deltas join, tool call updates fold into
+// their call, a plan replaces the previous plan, a resolved permission marks
+// its request. Session-level state (modes, commands, config) isn't kept.
+func compact(ev []Event, e Event) []Event {
+	st := streamCompactState{tailIdx: -1, mutableIdx: -1}
+	ev = st.compact(ev, e, false)
+	st.materialize(ev)
+	return ev
 }
 
 func cloneEvent(e Event) Event {

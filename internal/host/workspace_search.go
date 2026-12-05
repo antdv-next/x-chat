@@ -5,13 +5,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -45,7 +49,71 @@ func utf16Len(s string) int {
 	return n
 }
 
-func compileSearchMatcher(query string, opts WorkspaceSearchOptions) (*regexp.Regexp, error) {
+type searchMatcher struct {
+	// Fast literal modes avoid Go's NFA regexp engine completely.
+	literalCS   []byte         // non-nil for case-sensitive plain literal
+	literalCI   []byte         // non-nil for ASCII case-insensitive plain literal (lowercased)
+	anchorIdx   int            // rarest byte offset in literalCI for SIMD prefiltering
+	re          *regexp.Regexp // fallback for regex, whole-word, or non-ASCII case-insensitive
+	needleBytes int
+}
+
+// Approximate ASCII byte frequency rank in source code (lower = rarer),
+// matching the memmem/ripgrep rare-byte prefilter heuristic.
+var asciiFreqRank = func() [128]uint8 {
+	var r [128]uint8
+	for i := range r {
+		r[i] = 20 // punctuation / digits are relatively rare
+	}
+	common := " etaoinshrdlcumwfgypbvkjxqz"
+	for i := 0; i < len(common); i++ {
+		c := common[i]
+		rank := uint8(100 - i*3)
+		r[c] = rank
+		if c >= 'a' && c <= 'z' {
+			r[c-('a'-'A')] = rank
+		}
+	}
+	r['\n'] = 95
+	r['\t'] = 80
+	return r
+}()
+
+func pickRareASCIIAnchor(lowerNeedle []byte) int {
+	bestIdx := 0
+	bestRank := uint8(255)
+	for i, b := range lowerNeedle {
+		rank := uint8(10)
+		if b < 128 {
+			rank = asciiFreqRank[b]
+		}
+		// Non-letters need only ONE bytes.IndexByte call instead of two.
+		if b >= 'a' && b <= 'z' {
+			rank += 15
+		}
+		if rank < bestRank {
+			bestRank = rank
+			bestIdx = i
+		}
+	}
+	return bestIdx
+}
+
+func compileSearchMatcher(query string, opts WorkspaceSearchOptions) (*searchMatcher, error) {
+	if !opts.Regex && !opts.WholeWord {
+		if opts.CaseSensitive {
+			b := []byte(query)
+			return &searchMatcher{literalCS: b, needleBytes: len(b)}, nil
+		}
+		if isASCIIString(query) {
+			b := []byte(strings.ToLower(query))
+			return &searchMatcher{
+				literalCI:   b,
+				anchorIdx:   pickRareASCIIAnchor(b),
+				needleBytes: len(b),
+			}, nil
+		}
+	}
 	pattern := query
 	if !opts.Regex {
 		pattern = regexp.QuoteMeta(query)
@@ -53,14 +121,101 @@ func compileSearchMatcher(query string, opts WorkspaceSearchOptions) (*regexp.Re
 	if opts.WholeWord {
 		pattern = `\b(?:` + pattern + `)\b`
 	}
+	// (?m) ensures ^ and $ match per-line boundaries in both the whole-file
+	// pre-check and per-line scanning.
+	flags := "(?m)"
 	if !opts.CaseSensitive {
-		pattern = `(?i)` + pattern
+		flags = "(?mi)"
 	}
-	re, err := regexp.Compile(pattern)
+	re, err := regexp.Compile(flags + pattern)
 	if err != nil {
 		return nil, fmt.Errorf("正则表达式无效：%w", err)
 	}
-	return re, nil
+	return &searchMatcher{re: re}, nil
+}
+
+func (m *searchMatcher) matchBytes(data []byte) bool {
+	if m.literalCS != nil {
+		return bytes.Index(data, m.literalCS) >= 0
+	}
+	if m.literalCI != nil {
+		return indexFoldASCIIBytes(data, m.literalCI, m.anchorIdx) >= 0
+	}
+	return m.re.Match(data)
+}
+
+func (m *searchMatcher) findLineIndex(line []byte) (int, int, bool) {
+	if m.literalCS != nil {
+		i := bytes.Index(line, m.literalCS)
+		if i < 0 {
+			return 0, 0, false
+		}
+		return i, i + m.needleBytes, true
+	}
+	if m.literalCI != nil {
+		i := indexFoldASCIIBytes(line, m.literalCI, m.anchorIdx)
+		if i < 0 {
+			return 0, 0, false
+		}
+		return i, i + m.needleBytes, true
+	}
+	loc := m.re.FindIndex(line)
+	if loc == nil {
+		return 0, 0, false
+	}
+	return loc[0], loc[1], true
+}
+
+// indexFoldASCIIBytes locates lowerNeedle (ASCII lowercase) in data using
+// SIMD bytes.IndexByte prefiltering on the rarest byte (at anchorIdx).
+func indexFoldASCIIBytes(data, lowerNeedle []byte, anchorIdx int) int {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return 0
+	}
+	if len(data) < n {
+		return -1
+	}
+	anchor := lowerNeedle[anchorIdx]
+	anchorUpper := anchor
+	if anchor >= 'a' && anchor <= 'z' {
+		anchorUpper = anchor - ('a' - 'A')
+	}
+	// Valid match start pos satisfies 0 <= pos <= len(data)-n, so the anchor
+	// byte at pos+anchorIdx lies in [anchorIdx, len(data)-n+anchorIdx].
+	endLimit := len(data) - n + anchorIdx + 1
+	for scan := anchorIdx; scan < endLimit; {
+		i := bytes.IndexByte(data[scan:endLimit], anchor)
+		if anchorUpper != anchor {
+			searchEnd := endLimit
+			if i >= 0 {
+				searchEnd = scan + i
+			}
+			if j := bytes.IndexByte(data[scan:searchEnd], anchorUpper); j >= 0 {
+				i = j
+			}
+		}
+		if i < 0 {
+			return -1
+		}
+		pos := scan + i - anchorIdx
+		match := true
+		for k := 0; k < n; k++ {
+			b := data[pos+k]
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+			if b != lowerNeedle[k] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return pos
+		}
+		scan = pos + anchorIdx + 1
+	}
+	return -1
 }
 
 // parseGlobPatterns splits a comma/semicolon-separated pattern string into
@@ -244,6 +399,93 @@ func buildMatchSnippet(line string, matchStart, matchEnd int) (snippet string, s
 	return b.String(), sOff, eOff
 }
 
+type searchCandidate struct {
+	fullPath string
+	relSlash string
+}
+
+var searchBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, workspaceSearchMaxFileBytes+1)
+		return &b
+	},
+}
+
+func readFileCapped(fullPath string, buf []byte) ([]byte, int64, bool, error) {
+	f, err := os.Open(fullPath)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer f.Close()
+	n, err := io.ReadFull(f, buf[:workspaceSearchMaxFileBytes+1])
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+		return nil, 0, false, err
+	}
+	if n == 0 || n > workspaceSearchMaxFileBytes {
+		return nil, int64(n), false, nil
+	}
+	return buf[:n], int64(n), true, nil
+}
+
+func scanFileMatches(data []byte, m *searchMatcher) ([]WorkspaceSearchMatch, bool) {
+	if len(data) == 0 {
+		return nil, false
+	}
+	sample := data
+	if len(sample) > 8192 {
+		sample = sample[:8192]
+	}
+	if bytes.IndexByte(sample, 0) >= 0 {
+		return nil, false
+	}
+	// Fast pre-check before expensive full-file UTF-8 validation and line scan.
+	if !m.matchBytes(data) {
+		return nil, false
+	}
+	if !utf8.Valid(data) {
+		return nil, false
+	}
+
+	var fileMatches []WorkspaceSearchMatch
+	truncated := false
+	lineNum := 1
+	for rem := data; ; lineNum++ {
+		nl := bytes.IndexByte(rem, '\n')
+		var rawLine []byte
+		if nl >= 0 {
+			rawLine = rem[:nl]
+		} else {
+			rawLine = rem
+		}
+		if len(rawLine) > 0 && rawLine[len(rawLine)-1] == '\r' {
+			rawLine = rawLine[:len(rawLine)-1]
+		}
+		if start, end, ok := m.findLineIndex(rawLine); ok {
+			lineStr := string(rawLine)
+			col := utf16Len(lineStr[:start]) + 1
+			matchLen := utf16Len(lineStr[start:end])
+			snippet, startOff, endOff := buildMatchSnippet(lineStr, start, end)
+			fileMatches = append(fileMatches, WorkspaceSearchMatch{
+				Line:   lineNum,
+				Column: col,
+				Length: matchLen,
+				Start:  startOff,
+				End:    endOff,
+				Text:   snippet,
+			})
+			if len(fileMatches) >= workspaceSearchMaxMatchesPerFile {
+				truncated = true
+				break
+			}
+		}
+		if nl < 0 {
+			break
+		}
+		rem = rem[nl+1:]
+	}
+	return fileMatches, truncated
+}
+
 func searchWorkspaceContent(ctx context.Context, root, query string, opts WorkspaceSearchOptions) (WorkspaceSearchResult, error) {
 	empty := WorkspaceSearchResult{Files: []WorkspaceSearchFile{}}
 	if query == "" {
@@ -268,20 +510,17 @@ func searchWorkspaceContent(ctx context.Context, root, query string, opts Worksp
 		return empty, fmt.Errorf("工作目录不存在：%s", cleanRoot)
 	}
 
-	re, err := compileSearchMatcher(query, opts)
+	matcher, err := compileSearchMatcher(query, opts)
 	if err != nil {
 		return empty, err
 	}
 	includeGlobs := compileGlobs(opts.Include)
 	excludeGlobs := compileGlobs(opts.Exclude)
 
-	res := WorkspaceSearchResult{
-		Files: make([]WorkspaceSearchFile, 0, 16),
-	}
-
 	errStop := errors.New("search limit reached")
+	candidates := make([]searchCandidate, 0, 64)
 	scannedFiles := 0
-	scannedBytes := int64(0)
+	scanTruncated := false
 
 	walkErr := filepath.WalkDir(cleanRoot, func(fullPath string, d fs.DirEntry, err error) error {
 		if ctx != nil && ctx.Err() != nil {
@@ -295,20 +534,40 @@ func searchWorkspaceContent(ctx context.Context, root, query string, opts Worksp
 		}
 
 		name := d.Name()
-		if d.Type()&os.ModeSymlink != 0 {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
+		typ := d.Type()
+		if typ&os.ModeSymlink != 0 {
 			return nil
 		}
 		if d.IsDir() {
 			if workspaceSkipDirs[name] {
 				return filepath.SkipDir
 			}
+			if len(excludeGlobs) > 0 {
+				if rel, relErr := filepath.Rel(cleanRoot, fullPath); relErr == nil {
+					relSlash := filepath.ToSlash(rel)
+					// Prune only when the exclude glob matches every descendant
+					// under this directory (e.g. "dist" or "generated/**"), never
+					// when it only matches a file extension like "*.go".
+					if matchesAnyGlob(relSlash+"/\x00", excludeGlobs) {
+						return filepath.SkipDir
+					}
+				}
+			}
 			return nil
 		}
 		if workspaceSearchSkipFiles[name] {
 			return nil
+		}
+		// Skip non-regular files (FIFOs, sockets, devices) using dirent type
+		// without paying a serial lstat syscall per file during WalkDir.
+		if typ != 0 && !typ.IsRegular() {
+			return nil
+		}
+		if typ == 0 {
+			info, infoErr := d.Info()
+			if infoErr != nil || !info.Mode().IsRegular() {
+				return nil
+			}
 		}
 
 		rel, relErr := filepath.Rel(cleanRoot, fullPath)
@@ -324,79 +583,16 @@ func searchWorkspaceContent(ctx context.Context, root, query string, opts Worksp
 			return nil
 		}
 
-		info, infoErr := d.Info()
-		if infoErr != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > workspaceSearchMaxFileBytes {
-			return nil
-		}
-
 		scannedFiles++
-		scannedBytes += info.Size()
-		if scannedFiles > workspaceSearchMaxScanFiles || scannedBytes > workspaceSearchMaxScanBytes {
-			res.Truncated = true
+		if scannedFiles > workspaceSearchMaxScanFiles {
+			scanTruncated = true
 			return errStop
 		}
 
-		data, readErr := os.ReadFile(fullPath)
-		if readErr != nil || len(data) == 0 {
-			return nil
-		}
-		sample := data
-		if len(sample) > 8192 {
-			sample = sample[:8192]
-		}
-		if bytes.IndexByte(sample, 0) >= 0 || !utf8.Valid(data) {
-			return nil
-		}
-
-		// Quick pre-check on whole file before splitting into lines.
-		if !re.Match(data) {
-			return nil
-		}
-
-		lines := strings.Split(string(data), "\n")
-		fileMatches := make([]WorkspaceSearchMatch, 0, 4)
-		for idx, rawLine := range lines {
-			line := strings.TrimSuffix(rawLine, "\r")
-			loc := re.FindStringIndex(line)
-			if loc == nil {
-				continue
-			}
-			// Guard against zero-length regex matches (e.g. `^` or `.*`) causing useless noise:
-			// still report line once at loc[0] with length loc[1]-loc[0].
-			col := utf16Len(line[:loc[0]]) + 1
-			matchLen := utf16Len(line[loc[0]:loc[1]])
-			snippet, startOff, endOff := buildMatchSnippet(line, loc[0], loc[1])
-			fileMatches = append(fileMatches, WorkspaceSearchMatch{
-				Line:   idx + 1,
-				Column: col,
-				Length: matchLen,
-				Start:  startOff,
-				End:    endOff,
-				Text:   snippet,
-			})
-			res.TotalMatches++
-			if len(fileMatches) >= workspaceSearchMaxMatchesPerFile {
-				res.Truncated = true
-				break
-			}
-			if res.TotalMatches >= workspaceSearchMaxMatches {
-				res.Truncated = true
-				break
-			}
-		}
-
-		if len(fileMatches) > 0 {
-			res.Files = append(res.Files, WorkspaceSearchFile{
-				Path:    relSlash,
-				Matches: fileMatches,
-			})
-			res.TotalFiles++
-		}
-
-		if res.TotalMatches >= workspaceSearchMaxMatches || res.TotalFiles >= workspaceSearchMaxFiles {
-			res.Truncated = true
-			return errStop
-		}
+		candidates = append(candidates, searchCandidate{
+			fullPath: fullPath,
+			relSlash: relSlash,
+		})
 		return nil
 	})
 
@@ -407,8 +603,121 @@ func searchWorkspaceContent(ctx context.Context, root, query string, opts Worksp
 		return empty, walkErr
 	}
 
+	res := WorkspaceSearchResult{
+		Files:     make([]WorkspaceSearchFile, 0, 16),
+		Truncated: scanTruncated,
+	}
+	if len(candidates) == 0 {
+		return res, nil
+	}
+
+	workers := runtime.GOMAXPROCS(0)
+	if workers > len(candidates) {
+		workers = len(candidates)
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	var (
+		nextIdx      atomic.Int64
+		hitFiles     atomic.Int64
+		hitMatches   atomic.Int64
+		scannedBytes atomic.Int64
+		mu           sync.Mutex
+		wg           sync.WaitGroup
+		anyTrunc     atomic.Bool
+	)
+	if scanTruncated {
+		anyTrunc.Store(true)
+	}
+
+	workerFn := func() {
+		defer wg.Done()
+		bufPtr := searchBufPool.Get().(*[]byte)
+		buf := *bufPtr
+		defer searchBufPool.Put(bufPtr)
+		for {
+			if ctx != nil && ctx.Err() != nil {
+				return
+			}
+			if hitFiles.Load() >= workspaceSearchMaxFiles || hitMatches.Load() >= workspaceSearchMaxMatches || scannedBytes.Load() > workspaceSearchMaxScanBytes {
+				anyTrunc.Store(true)
+				return
+			}
+			idx := int(nextIdx.Add(1) - 1)
+			if idx >= len(candidates) {
+				return
+			}
+			cand := candidates[idx]
+			data, nBytes, okSize, readErr := readFileCapped(cand.fullPath, buf)
+			if readErr != nil || !okSize {
+				continue
+			}
+			if scannedBytes.Add(nBytes) > workspaceSearchMaxScanBytes {
+				anyTrunc.Store(true)
+				return
+			}
+			matches, fileTrunc := scanFileMatches(data, matcher)
+			if len(matches) == 0 {
+				continue
+			}
+			if fileTrunc {
+				anyTrunc.Store(true)
+			}
+			hitFiles.Add(1)
+			hitMatches.Add(int64(len(matches)))
+			mu.Lock()
+			res.Files = append(res.Files, WorkspaceSearchFile{
+				Path:    cand.relSlash,
+				Matches: matches,
+			})
+			mu.Unlock()
+		}
+	}
+
+	if workers == 1 {
+		wg.Add(1)
+		workerFn()
+	} else {
+		wg.Add(workers)
+		for i := 0; i < workers; i++ {
+			go workerFn()
+		}
+		wg.Wait()
+	}
+
+	if ctx != nil && ctx.Err() != nil {
+		return empty, ctx.Err()
+	}
+
 	sort.Slice(res.Files, func(i, j int) bool {
 		return strings.ToLower(res.Files[i].Path) < strings.ToLower(res.Files[j].Path)
 	})
+
+	// Enforce exact deterministic result caps after sorting.
+	if len(res.Files) > workspaceSearchMaxFiles {
+		res.Files = res.Files[:workspaceSearchMaxFiles]
+		anyTrunc.Store(true)
+	}
+	totalMatches := 0
+	keptFiles := 0
+	for i := range res.Files {
+		rem := workspaceSearchMaxMatches - totalMatches
+		if rem <= 0 {
+			anyTrunc.Store(true)
+			break
+		}
+		if len(res.Files[i].Matches) > rem {
+			res.Files[i].Matches = res.Files[i].Matches[:rem]
+			anyTrunc.Store(true)
+		}
+		totalMatches += len(res.Files[i].Matches)
+		keptFiles++
+	}
+	res.Files = res.Files[:keptFiles]
+	res.TotalFiles = len(res.Files)
+	res.TotalMatches = totalMatches
+	res.Truncated = anyTrunc.Load()
 	return res, nil
 }
