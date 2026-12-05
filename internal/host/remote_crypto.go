@@ -36,6 +36,14 @@ func remoteFingerprint(pub []byte) string {
 	return h[0:4] + "-" + h[4:8] + "-" + h[8:12]
 }
 
+// remoteDeviceID deterministically derives a 128-bit lowercase hex device ID from a
+// host's 32-byte Ed25519 public key so stateless relays can verify deviceId ownership
+// without storing any mutable TOFU state.
+func remoteDeviceID(pub []byte) string {
+	sum := sha256.Sum256(pub)
+	return hex.EncodeToString(sum[:16])
+}
+
 // remoteTranscript computes the canonical SHA-256 transcript binding both identities,
 // ephemeral X25519 keys, and random nonces.
 func remoteTranscript(clientPub, clientEph, clientNonce, hostPub, serverEph, serverNonce []byte) ([]byte, error) {

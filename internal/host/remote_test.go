@@ -664,6 +664,7 @@ func TestRemoteBlockedMethodsAndSettingsIsolation(t *testing.T) {
 	}
 	defer ws.Close()
 
+	var observedPushes []Push
 	callRPC := func(id, method string, args ...any) remoteWireMsg {
 		rawArgs := make([]json.RawMessage, len(args))
 		for i, a := range args {
@@ -687,6 +688,10 @@ func TestRemoteBlockedMethodsAndSettingsIsolation(t *testing.T) {
 			var m remoteWireMsg
 			if err := json.Unmarshal(plain, &m); err != nil {
 				t.Fatal(err)
+			}
+			if m.Kind == "push" && m.Push != nil {
+				observedPushes = append(observedPushes, *m.Push)
+				continue
 			}
 			if m.Kind == "rpc_res" && m.ID == id {
 				return m
@@ -752,6 +757,29 @@ func TestRemoteBlockedMethodsAndSettingsIsolation(t *testing.T) {
 	if !after.Remote.Enabled || after.Remote.RelayURL != "" || after.Remote.RelayToken != "top-secret-relay-token" || len(after.Remote.Webhooks) != 1 {
 		t.Fatalf("remote SaveSettings modified protected Settings.Remote: %+v", after.Remote)
 	}
+
+	// Trigger a local SaveSettings too and verify all settings push frames are redacted.
+	localCopy := h.getSettings()
+	localCopy.SendKey = "enter"
+	if _, err := api.SaveSettings(localCopy); err != nil {
+		t.Fatal(err)
+	}
+	// Drain until we've observed at least one settings push frame (using a ping barrier).
+	_ = callRPC("ping-drain", "Bootstrap")
+	sawSettingsPush := false
+	for _, p := range observedPushes {
+		if p.Kind != "settings" {
+			continue
+		}
+		sawSettingsPush = true
+		pj, _ := json.Marshal(p)
+		if strings.Contains(string(pj), "top-secret-relay-token") || strings.Contains(string(pj), "api.day.app/secret") {
+			t.Fatalf("settings push frame leaked sensitive remote settings: %s", pj)
+		}
+	}
+	if !sawSettingsPush {
+		t.Fatal("expected to observe at least one settings push frame after SaveSettings")
+	}
 }
 
 func TestRemotePairCodeOneTimeUse(t *testing.T) {
@@ -804,14 +832,67 @@ func TestRemotePairCodeOneTimeUse(t *testing.T) {
 	}
 }
 
-func TestRemoteRelayTOFUAntiHijack(t *testing.T) {
-	// Open relay (no shared token): TOFU Ed25519 challenge-response must stop deviceId hijacking.
+func TestRemoteRelayDeviceIDBindingAntiHijack(t *testing.T) {
+	// Open stateless relay (no shared token): cryptographic binding
+	// deviceId == hex(SHA-256(hostPub)[:16]) + Ed25519 challenge signature must
+	// stop BOTH pre-registration DoS and post-registration hijacking.
 	relay := NewRelayServer("")
 	relaySrv := httptest.NewServer(relay.Handler())
 	defer relaySrv.Close()
 	relayWSBase := "ws" + strings.TrimPrefix(relaySrv.URL, "http")
 
 	h, api, _ := newTestHostWithRemote(t)
+	stBefore := api.RemoteStatus()
+	hostPubRaw, err := b64uDecode(stBefore.HostPubKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stBefore.DeviceID != remoteDeviceID(hostPubRaw) {
+		t.Fatalf("expected deviceId %s to match derived pubkey id %s", stBefore.DeviceID, remoteDeviceID(hostPubRaw))
+	}
+
+	attemptHijack := func(label string) {
+		t.Helper()
+		attackerPub, attackerPriv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		attackerWS, err := dialWSWithToken(relayWSBase+"/relay/host?deviceId="+stBefore.DeviceID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer attackerWS.Close()
+
+		var chRaw string
+		if err := websocket.Message.Receive(attackerWS, &chRaw); err != nil {
+			t.Fatalf("%s: attacker did not receive challenge: %v", label, err)
+		}
+		var ch relayControlMsg
+		if err := json.Unmarshal([]byte(chRaw), &ch); err != nil || ch.Type != "challenge" {
+			t.Fatalf("%s: unexpected challenge msg: %s", label, chRaw)
+		}
+		sig := ed25519.Sign(attackerPriv, relayHostChallengeMessage(stBefore.DeviceID, ch.Nonce))
+		if err := sendWSJSON(attackerWS, relayControlMsg{
+			Type:       "register",
+			HostPubKey: b64uEncode(attackerPub),
+			Signature:  b64uEncode(sig),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var respRaw string
+		if err := websocket.Message.Receive(attackerWS, &respRaw); err != nil {
+			t.Fatalf("%s: expected error response to attacker: %v", label, err)
+		}
+		var resp relayControlMsg
+		if err := json.Unmarshal([]byte(respRaw), &resp); err != nil || resp.Type != "error" || resp.Code != "device_id_mismatch" {
+			t.Fatalf("%s: expected device_id_mismatch rejection, got: %s", label, respRaw)
+		}
+	}
+
+	// 1. Pre-registration hijack attempt BEFORE the legitimate host ever connects to relay.
+	attemptHijack("pre-registration")
+
+	// 2. Legitimate host connects and succeeds cleanly.
 	s := h.getSettings()
 	s.Remote.RelayURL = relayWSBase
 	if _, err := api.SaveSettings(s); err != nil {
@@ -829,43 +910,10 @@ func TestRemoteRelayTOFUAntiHijack(t *testing.T) {
 		t.Fatalf("legitimate host did not connect to relay: %+v", st)
 	}
 
-	// Attacker tries to register the exact same deviceId using a different Ed25519 key.
-	attackerPub, attackerPriv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	attackerWS, err := dialWSWithToken(relayWSBase+"/relay/host?deviceId="+st.DeviceID, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer attackerWS.Close()
+	// 3. Post-registration hijack attempt while legitimate host is online.
+	attemptHijack("post-registration")
 
-	var chRaw string
-	if err := websocket.Message.Receive(attackerWS, &chRaw); err != nil {
-		t.Fatalf("attacker did not receive challenge: %v", err)
-	}
-	var ch relayControlMsg
-	if err := json.Unmarshal([]byte(chRaw), &ch); err != nil || ch.Type != "challenge" {
-		t.Fatalf("unexpected challenge msg: %s", chRaw)
-	}
-	sig := ed25519.Sign(attackerPriv, relayHostChallengeMessage(st.DeviceID, ch.Nonce))
-	if err := sendWSJSON(attackerWS, relayControlMsg{
-		Type:       "register",
-		HostPubKey: b64uEncode(attackerPub),
-		Signature:  b64uEncode(sig),
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var respRaw string
-	if err := websocket.Message.Receive(attackerWS, &respRaw); err != nil {
-		t.Fatalf("expected error response to attacker: %v", err)
-	}
-	var resp relayControlMsg
-	if err := json.Unmarshal([]byte(respRaw), &resp); err != nil || resp.Type != "error" || resp.Code != "device_id_conflict" {
-		t.Fatalf("expected device_id_conflict rejection, got: %s", respRaw)
-	}
-
-	// Legitimate host must still be registered and reachable through the relay.
+	// 4. Legitimate host remains registered and reachable through the relay.
 	pair, err := api.RemoteStartPair()
 	if err != nil {
 		t.Fatal(err)

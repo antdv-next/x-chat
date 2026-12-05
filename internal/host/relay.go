@@ -55,20 +55,18 @@ type relayPendingSlot struct {
 type RelayServer struct {
 	token string
 
-	mu            sync.Mutex
-	hosts         map[string]*relayHostConn
-	devicePubKeys map[string]string // TOFU: deviceId -> base64url Ed25519 hostPubKey
-	pending       map[string]*relayPendingSlot
+	mu      sync.Mutex
+	hosts   map[string]*relayHostConn
+	pending map[string]*relayPendingSlot
 }
 
 // NewRelayServer creates a new blind relay handler. When token is non-empty,
 // every host and client connection must carry it via Bearer header or ?token=.
 func NewRelayServer(token string) *RelayServer {
 	return &RelayServer{
-		token:         strings.TrimSpace(token),
-		hosts:         map[string]*relayHostConn{},
-		devicePubKeys: map[string]string{},
-		pending:       map[string]*relayPendingSlot{},
+		token:   strings.TrimSpace(token),
+		hosts:   map[string]*relayHostConn{},
+		pending: map[string]*relayPendingSlot{},
 	}
 }
 
@@ -127,8 +125,10 @@ func (rs *RelayServer) handleHost(ws *websocket.Conn) {
 		return
 	}
 
-	// Challenge-response Ed25519 TOFU: prevents an unauthenticated peer on an
-	// open relay from hijacking an already-registered deviceId.
+	// Stateless cryptographic ownership verification: deviceId MUST equal
+	// hex(SHA-256(hostPubKey)[:16]) and the host must sign a fresh challenge.
+	// Prevents both pre-registration DoS and post-registration hijacking without
+	// persisting any per-device state on the relay.
 	nonceRaw, err := randomBytes(16)
 	if err != nil {
 		return
@@ -158,16 +158,13 @@ func (rs *RelayServer) handleHost(ws *websocket.Conn) {
 		_ = sendWSJSON(ws, relayControlMsg{Type: "error", Code: "bad_signature", Message: "invalid host challenge signature"})
 		return
 	}
-	pubB64 := b64uEncode(pubRaw)
+	if remoteDeviceID(pubRaw) != deviceID {
+		_ = sendWSJSON(ws, relayControlMsg{Type: "error", Code: "device_id_mismatch", Message: "deviceId does not match host public key"})
+		return
+	}
 
 	hc := &relayHostConn{ws: ws}
 	rs.mu.Lock()
-	if pinned, ok := rs.devicePubKeys[deviceID]; ok && pinned != pubB64 {
-		rs.mu.Unlock()
-		_ = sendWSJSON(ws, relayControlMsg{Type: "error", Code: "device_id_conflict", Message: "deviceId already bound to another host key"})
-		return
-	}
-	rs.devicePubKeys[deviceID] = pubB64
 	old := rs.hosts[deviceID]
 	rs.hosts[deviceID] = hc
 	rs.mu.Unlock()

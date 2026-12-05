@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -152,12 +151,6 @@ func (rm *RemoteManager) loadOrInitState() {
 		_ = json.Unmarshal(b, &sf)
 	}
 	dirty := false
-	if sf.DeviceID == "" {
-		b := make([]byte, 8)
-		_, _ = rand.Read(b)
-		sf.DeviceID = hex.EncodeToString(b)
-		dirty = true
-	}
 	var priv ed25519.PrivateKey
 	if sf.HostPrivKey != "" {
 		if raw, err := b64uDecode(sf.HostPrivKey); err == nil && len(raw) == ed25519.PrivateKeySize {
@@ -172,13 +165,18 @@ func (rm *RemoteManager) loadOrInitState() {
 			dirty = true
 		}
 	}
-	rm.deviceID = sf.DeviceID
 	rm.hostPriv = priv
 	if len(priv) == ed25519.PrivateKeySize {
 		rm.hostPub = priv.Public().(ed25519.PublicKey)
 		rm.hostPubB64 = b64uEncode(rm.hostPub)
 		rm.hostFP = remoteFingerprint(rm.hostPub)
+		derivedID := remoteDeviceID(rm.hostPub)
+		if sf.DeviceID != derivedID {
+			sf.DeviceID = derivedID
+			dirty = true
+		}
 	}
+	rm.deviceID = sf.DeviceID
 	for _, c := range sf.AuthorizedClients {
 		if c.PubKey == "" {
 			continue
@@ -431,11 +429,25 @@ func (rm *RemoteManager) wsHandler() http.Handler {
 	}
 }
 
+func redactSettingsForRemote(s Settings) Settings {
+	s.Remote = RemoteSettings{
+		Enabled:    s.Remote.Enabled,
+		DeviceName: s.Remote.DeviceName,
+	}
+	return s
+}
+
 // Push fans out host push events to every connected remote session over E2EE.
 func (rm *RemoteManager) Push(p Push) {
 	// Never leak local desktop remote-management UI updates over remote sessions.
 	if p.Kind == "remote_status" {
 		return
+	}
+	// Never leak sensitive remote management secrets (relay token, webhook URLs/secrets)
+	// when settings updates are broadcast to remote sessions.
+	if p.Kind == "settings" && p.Settings != nil {
+		redacted := redactSettingsForRemote(*p.Settings)
+		p.Settings = &redacted
 	}
 	payload, err := json.Marshal(remoteWireMsg{Kind: "push", Push: &p})
 	if err != nil {
@@ -1028,17 +1040,10 @@ func (rm *RemoteManager) handleRemoteRPC(ctx context.Context, sess *remoteSessio
 		// Never leak remote management secrets (relay token, webhook URLs/secrets)
 		// back over remote Bootstrap / SaveSettings responses.
 		if bOut, ok := out.(Bootstrap); ok {
-			bOut.Settings.Remote = RemoteSettings{
-				Enabled:    bOut.Settings.Remote.Enabled,
-				DeviceName: bOut.Settings.Remote.DeviceName,
-			}
+			bOut.Settings = redactSettingsForRemote(bOut.Settings)
 			out = bOut
 		} else if sOut, ok := out.(Settings); ok {
-			sOut.Remote = RemoteSettings{
-				Enabled:    sOut.Remote.Enabled,
-				DeviceName: sOut.Remote.DeviceName,
-			}
-			out = sOut
+			out = redactSettingsForRemote(sOut)
 		}
 		res.Result = out
 	}

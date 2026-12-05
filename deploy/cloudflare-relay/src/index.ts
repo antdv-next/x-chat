@@ -1,11 +1,12 @@
 /**
- * Zero-knowledge blind WebSocket relay for x-chat remote control.
+ * Zero-knowledge stateless blind WebSocket relay for x-chat remote control.
  *
  * Protocol:
  * - Desktop host opens control WS:  GET /relay/host?deviceId=<id>
  *   - Relay sends `{ type: "challenge", nonce }`
  *   - Host signs `relay-host:<deviceId>:<nonce>` with Ed25519 and replies `{ type: "register", hostPubKey, signature }`
- *   - Relay verifies signature and enforces TOFU binding (deviceId -> hostPubKey) so other peers cannot hijack deviceId
+ *   - Relay verifies Ed25519 signature AND checks `deviceId === hex(SHA-256(hostPubKey)[:16])`
+ *     (stateless cryptographic binding — prevents both pre-registration DoS and post-registration hijacking)
  *   - Relay sends `{ type: "registered" }`
  * - Remote client opens data WS:    GET /relay/client/<deviceId>
  * - Relay tells host `{ type: "accept", sessionId }` on control WS
@@ -36,6 +37,13 @@ function b64uDecode(str: string): Uint8Array {
   return out;
 }
 
+async function deriveDeviceId(pubRaw: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", pubRaw));
+  let hex = "";
+  for (let i = 0; i < 16; i++) hex += digest[i].toString(16).padStart(2, "0");
+  return hex;
+}
+
 function checkToken(req: Request, env: Env): boolean {
   const want = (env.RELAY_TOKEN ?? "").trim();
   if (!want) return true;
@@ -63,7 +71,7 @@ export default {
         headers: { "content-type": "application/json" },
       });
     }
-    // Single Durable Object hub coordinates control & session pairing per relay deployment.
+    // Single Durable Object hub coordinates active sockets per relay deployment.
     const id = env.RELAY_HUB.idFromName("global");
     return env.RELAY_HUB.get(id).fetch(req);
   },
@@ -75,27 +83,8 @@ interface PendingClient {
 }
 
 export class RelayHub implements DurableObject {
-  private ctx: DurableObjectState;
   private hosts = new Map<string, WebSocket>();
-  private devicePubKeys = new Map<string, string>();
   private pending = new Map<string, PendingClient>();
-
-  constructor(ctx: DurableObjectState) {
-    this.ctx = ctx;
-  }
-
-  private async getPinnedPubKey(deviceId: string): Promise<string | undefined> {
-    const cached = this.devicePubKeys.get(deviceId);
-    if (cached) return cached;
-    const stored = await this.ctx.storage.get<string>(`tofu:${deviceId}`);
-    if (stored) this.devicePubKeys.set(deviceId, stored);
-    return stored;
-  }
-
-  private async pinPubKey(deviceId: string, pubB64: string): Promise<void> {
-    this.devicePubKeys.set(deviceId, pubB64);
-    await this.ctx.storage.put(`tofu:${deviceId}`, pubB64);
-  }
 
   async fetch(req: Request): Promise<Response> {
     if (req.headers.get("upgrade")?.toLowerCase() !== "websocket") {
@@ -216,14 +205,12 @@ export class RelayHub implements DurableObject {
           server.close(1008, "bad_signature");
           return;
         }
-        const pubB64 = b64uEncode(pubRaw);
-        const pinned = await this.getPinnedPubKey(deviceId);
-        if (pinned && pinned !== pubB64) {
-          server.send(JSON.stringify({ type: "error", code: "device_id_conflict", message: "deviceId already bound to another host key" }));
-          server.close(1008, "device_id_conflict");
+        const expectedId = await deriveDeviceId(pubRaw);
+        if (expectedId !== deviceId) {
+          server.send(JSON.stringify({ type: "error", code: "device_id_mismatch", message: "deviceId does not match host public key" }));
+          server.close(1008, "device_id_mismatch");
           return;
         }
-        if (!pinned) await this.pinPubKey(deviceId, pubB64);
 
         authed = true;
         const prev = this.hosts.get(deviceId);
