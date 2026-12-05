@@ -18,7 +18,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -101,9 +100,6 @@ type Host struct {
 	botMu      sync.Mutex
 	botRunning map[string]string
 	botRuns    map[string]botRunState
-	botStarted time.Time
-	botStop    chan struct{}
-	botDone    chan struct{}
 }
 
 type live struct {
@@ -138,7 +134,6 @@ func New(opts Options) (*Host, error) {
 		installs:      map[string]context.CancelFunc{},
 		botRunning:    map[string]string{},
 		botRuns:       map[string]botRunState{},
-		botStarted:    time.Now(),
 	}
 	// Resolve the login environment and warm the sidecar up in the
 	// background, so the first conversation doesn't wait for either.
@@ -227,7 +222,7 @@ func (h *Host) sidecar() (*sidecarProc, error) {
 		h.nodeErr = err.Error()
 		return nil, err
 	}
-	sc, err := startSidecar(node, script, h.environ(), h.onNotify)
+	sc, err := startSidecar(node, script, h.environ(), h.onNotify, h.onSidecarCall)
 	if err != nil {
 		h.nodeErr = err.Error()
 		return nil, err
@@ -547,6 +542,14 @@ func (h *Host) connect(ctx context.Context, id string) (LiveState, error) {
 		l.state = LiveState{Status: "error", Error: err.Error(), ConfigOptions: []any{}, Commands: []Command{}}
 		l.err = err
 	} else {
+		// Preserve session updates (notably available_commands_update / usage)
+		// pushed by the agent while h.open() was still completing (e.g. setConfig).
+		if len(st.Commands) == 0 && len(l.state.Commands) > 0 {
+			st.Commands = l.state.Commands
+		}
+		if st.Usage == nil && l.state.Usage != nil {
+			st.Usage = l.state.Usage
+		}
 		l.state = st
 		l.acpSessionID = acpSessionID
 	}
@@ -1179,5 +1182,3 @@ func (h *Host) MarkEditorClosed() {
 }
 
 func logf(format string, args ...any) { log.Printf("x-chat: "+format, args...) }
-
-var _ = runtime.GOOS

@@ -3,11 +3,12 @@ import { CloseOutlined, WarningOutlined } from "@antdv-next/icons";
 import { Actions, ActionsCopy, Bubble } from "@antdv-next/x";
 import type { ItemType as ActionItemType } from "@antdv-next/x";
 import { MessageScroller } from "@antdv-next/x-pro";
-import type { MessageScrollerRef } from "@antdv-next/x-pro";
+import type { MessageScrollerItem, MessageScrollerRef } from "@antdv-next/x-pro";
 import { Icon } from "@iconify/vue";
 import { Modal, Tooltip, message } from "antdv-next";
-import { computed, h, nextTick, ref, watch } from "vue";
+import { computed, h, nextTick, provide, ref, watch } from "vue";
 import { stateForLiveStatus } from "../botAvatar";
+import { createSpaceMarkdownConfig } from "../markdown";
 import {
   LEADER_BOT_ID,
   activeSpace,
@@ -20,12 +21,23 @@ import {
   probeModels,
   store,
 } from "../store";
+import { spaceMarkdownKey, type SpaceDispatchRunState, type SpaceMentionInfo } from "../theme-keys";
 import { useThinkingPhrase } from "../thinkingPhrases";
-import { spaceBotAnswerText, stripSpaceDispatchBlocks, userText, type Segment, type SpaceItem } from "../transcript";
+import {
+  extractPendingSpaceDispatch,
+  spaceBotAnswerText,
+  splitSkillPrefix,
+  stripSpaceDispatchBlocks,
+  stripStreamingSpaceDispatch,
+  userText,
+  type Segment,
+  type SpaceItem,
+} from "../transcript";
 import type { ConfigSelectOption, SpaceMemberLive } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import SpaceDispatchBar from "./SpaceDispatchBar.vue";
 import TextBlock from "./TextBlock.vue";
 import ToolTimeline from "./ToolTimeline.vue";
 
@@ -48,6 +60,11 @@ const inspectBotId = computed<string | null>({
 const inspectScroller = ref<MessageScrollerRef | null>(null);
 const inspectFollowing = ref(true);
 const inspectCanScroll = ref(false);
+let inspectJumpLockUntil = 0;
+
+const INSPECT_INITIAL_TURNS = 10;
+const INSPECT_LOAD_MORE_STEP = 15;
+const inspectRenderLimit = ref(INSPECT_INITIAL_TURNS);
 
 const inspectMember = computed<SpaceMemberLive | null>(() =>
   inspectBotId.value
@@ -106,6 +123,17 @@ const inspectTurns = computed<InspectTurn[]>(() => {
       continue;
     }
 
+    if (it.source === "handoff") {
+      out.push({
+        run: it,
+        promptText: it.task || "成员通过 space_wake 请求你接手",
+        promptFrom: "system",
+        promptSenderName: it.dispatchedBy || "空间成员",
+        promptTime: it.startedAt,
+      });
+      continue;
+    }
+
     if (it.source === "callback") {
       out.push({
         run: it,
@@ -140,10 +168,114 @@ const inspectTurns = computed<InspectTurn[]>(() => {
 });
 
 const inspectStreaming = computed(() => inspectTurns.value.some((t) => !t.run.end));
+const inspectHiddenCount = computed(() => Math.max(0, inspectTurns.value.length - inspectRenderLimit.value));
+const visibleInspectTurns = computed(() =>
+  inspectHiddenCount.value > 0 ? inspectTurns.value.slice(inspectHiddenCount.value) : inspectTurns.value,
+);
+
+const inspectScrollerItems = computed<MessageScrollerItem[]>(() =>
+  inspectTurns.value.map((turn, i) => {
+    const prompt = turn.promptText.replace(/\s+/g, " ").trim();
+    const reply = spaceBotAnswerText(turn.run).replace(/\s+/g, " ").trim();
+    const fallbackTitle = turn.promptSenderName ? `${turn.promptSenderName} · 第 ${i + 1} 条` : `第 ${i + 1} 条记录`;
+    const fallbackDesc = !turn.run.end ? "执行中…" : timeOnlyText(turn.run.startedAt) || undefined;
+    return {
+      id: turn.run.id,
+      title: prompt ? (prompt.length > 36 ? `${prompt.slice(0, 36)}…` : prompt) : fallbackTitle,
+      description: reply ? (reply.length > 56 ? `${reply.slice(0, 56)}…` : reply) : fallbackDesc,
+    };
+  }),
+);
+
+function onInspectFollowUpdate(next: boolean) {
+  if (next && performance.now() < inspectJumpLockUntil) return;
+  inspectFollowing.value = next;
+}
+
+function pauseInspectFollowOnTimelineInteract(target: EventTarget | null) {
+  const el = target instanceof Element ? target : null;
+  if (!el?.closest(".xc-tool-timeline")) return;
+  inspectJumpLockUntil = performance.now() + 450;
+  inspectFollowing.value = false;
+  inspectScroller.value?.setFollowing(false);
+}
+
+function onInspectScrollerPointerDown(e: PointerEvent) {
+  pauseInspectFollowOnTimelineInteract(e.target);
+}
+
+function onInspectScrollerKeyDown(e: KeyboardEvent) {
+  if (e.key === "Enter" || e.key === " ") {
+    pauseInspectFollowOnTimelineInteract(e.target);
+  }
+}
+
+async function loadOlderInspectTurns(count = INSPECT_LOAD_MORE_STEP) {
+  if (inspectHiddenCount.value <= 0) return;
+  const vp = inspectScroller.value?.viewportElement;
+  const prevHeight = vp?.scrollHeight ?? 0;
+  const prevTop = vp?.scrollTop ?? 0;
+  inspectRenderLimit.value += count;
+  await nextTick();
+  if (vp) {
+    const delta = vp.scrollHeight - prevHeight;
+    if (delta > 0) vp.scrollTop = prevTop + delta;
+  }
+  updateInspectScrollable();
+}
+
+async function ensureInspectTurnRendered(runId: string | number) {
+  const id = String(runId);
+  const idx = inspectTurns.value.findIndex((t) => t.run.id === id);
+  if (idx >= 0 && idx < inspectHiddenCount.value) {
+    inspectRenderLimit.value = inspectTurns.value.length - idx;
+    await nextTick();
+  }
+}
+
+function scrollToInspectTurnStart(runId: string | number, smooth = true) {
+  const vp = inspectScroller.value?.viewportElement;
+  const content = inspectScroller.value?.contentElement;
+  if (!vp || !content) return;
+  const id = String(runId);
+  const turnEl = Array.from(content.querySelectorAll<HTMLElement>("[data-message-id]")).find(
+    (el) => el.getAttribute("data-message-id") === id,
+  );
+  if (!turnEl) return;
+  const anchorEl = turnEl.querySelector<HTMLElement>(".mine") ?? turnEl;
+  const vpRect = vp.getBoundingClientRect();
+  const elRect = anchorEl.getBoundingClientRect();
+  const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+  const targetTop = Math.min(maxTop, Math.max(0, vp.scrollTop + elRect.top - vpRect.top - 16));
+  const atBottom = maxTop - targetTop <= 56;
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  const behavior: ScrollBehavior = smooth && !reducedMotion ? "smooth" : "auto";
+
+  if (!atBottom) {
+    inspectJumpLockUntil = performance.now() + (behavior === "smooth" ? 400 : 100);
+    inspectFollowing.value = false;
+    inspectScroller.value?.setFollowing(false);
+  } else {
+    inspectJumpLockUntil = 0;
+  }
+
+  vp.scrollTo({ top: targetTop, behavior });
+}
+
+function onInspectRailItemSelect(id: string | number) {
+  // Run after MessageScroller's synchronous handleRailItemClick so we always land at the turn start.
+  void ensureInspectTurnRendered(id)
+    .then(() => nextTick())
+    .then(() => {
+      scrollToInspectTurnStart(id, true);
+    });
+}
 
 function openInspect(m: SpaceMemberLive) {
   if (!canInspect(m)) return;
   inspectBotId.value = m.botId;
+  inspectRenderLimit.value = INSPECT_INITIAL_TURNS;
+  inspectJumpLockUntil = 0;
   inspectFollowing.value = true;
   void nextTick(() => {
     inspectScroller.value?.scrollToEnd({ behavior: "auto" });
@@ -161,11 +293,15 @@ function updateInspectScrollable() {
     inspectCanScroll.value = false;
     return;
   }
-  inspectCanScroll.value = vp.scrollHeight - vp.clientHeight > 40;
+  const scrollable = vp.scrollHeight - vp.clientHeight > 40;
+  inspectCanScroll.value = scrollable;
+  if (!scrollable && !inspectFollowing.value) {
+    inspectFollowing.value = true;
+  }
 }
 
 watch(
-  () => [inspectBotId.value, activeSpaceTranscript.value?.version],
+  () => [inspectBotId.value, activeSpaceTranscript.value?.version, inspectTurns.value.length],
   () => {
     if (!inspectBotId.value) return;
     void nextTick(() => updateInspectScrollable());
@@ -176,6 +312,8 @@ watch(
   inspectBotId,
   (id, prev) => {
     if (!id || id === prev) return;
+    inspectRenderLimit.value = INSPECT_INITIAL_TURNS;
+    inspectJumpLockUntil = 0;
     inspectFollowing.value = true;
     void nextTick(() => {
       inspectScroller.value?.scrollToEnd({ behavior: "auto" });
@@ -199,6 +337,7 @@ type InspectRenderBlock =
   | { kind: "process"; id: string; segments: Segment[]; isLast: boolean }
   | { kind: "plan"; id: string; entries: Extract<Segment, { kind: "plan" }>["entries"] }
   | { kind: "text"; id: string; text: string; isLast: boolean }
+  | { kind: "dispatch"; id: string; dispatches: Extract<Segment, { kind: "dispatch" }>["dispatches"] }
   | { kind: "notice"; id: string; level: Extract<Segment, { kind: "notice" }>["level"]; text: string };
 
 function renderInspectBlocks(run: BotRunItem): InspectRenderBlock[] {
@@ -222,10 +361,15 @@ function renderInspectBlocks(run: BotRunItem): InspectRenderBlock[] {
         blocks.push({ kind: "plan", id: seg.id, entries: seg.entries });
       }
     } else if (seg.kind === "text") {
-      const cleaned = cleanText(seg);
+      const cleaned = cleanText(seg, !run.end && i === segs.length - 1);
       if (cleaned) {
         flushBuf(false);
         blocks.push({ kind: "text", id: seg.id, text: cleaned, isLast: i === segs.length - 1 });
+      }
+    } else if (seg.kind === "dispatch") {
+      if (seg.dispatches.length > 0) {
+        flushBuf(false);
+        blocks.push({ kind: "dispatch", id: seg.id, dispatches: seg.dispatches });
       }
     } else if (seg.kind === "notice") {
       flushBuf(false);
@@ -236,17 +380,121 @@ function renderInspectBlocks(run: BotRunItem): InspectRenderBlock[] {
   return blocks;
 }
 
+function inspectPendingDispatchNames(run: BotRunItem): string[] | null {
+  if (run.end) return null;
+  if (run.segments.some((s) => s.kind === "dispatch" && s.dispatches.length > 0)) return null;
+  for (let i = run.segments.length - 1; i >= 0; i--) {
+    const seg = run.segments[i];
+    if (seg.kind !== "text") continue;
+    const rawTargets = extractPendingSpaceDispatch(seg.text);
+    if (rawTargets === null) return null;
+    const resolved: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawTargets) {
+      const match = activeSpaceMembersLive.value.find(
+        (m) => m.botId === raw || m.botName === raw || m.botName.toLowerCase() === raw.toLowerCase(),
+      );
+      const display = match?.botName || raw;
+      if (display && !seen.has(display)) {
+        seen.add(display);
+        resolved.push(display);
+      }
+    }
+    return resolved;
+  }
+  return null;
+}
+
 function hasInspectRunOutput(run: BotRunItem): boolean {
-  return renderInspectBlocks(run).length > 0;
+  return renderInspectBlocks(run).length > 0 || inspectPendingDispatchNames(run) !== null;
 }
 
 const inspectWaitingPhrase = useThinkingPhrase(
   computed(() => Boolean(inspectBotId.value) && inspectTurns.value.some((t) => !t.run.end && !hasInspectRunOutput(t.run))),
 );
 
-function cleanText(seg: Extract<Segment, { kind: "text" }>): string {
-  return stripSpaceDispatchBlocks(seg.text);
+function cleanText(seg: Extract<Segment, { kind: "text" }>, streaming = false): string {
+  return streaming ? stripStreamingSpaceDispatch(seg.text) : stripSpaceDispatchBlocks(seg.text);
 }
+
+function inspectDispatchRun(runId?: string): BotRunItem | null {
+  if (!runId) return null;
+  const all = activeSpaceTranscript.value?.items ?? [];
+  const found = all.find((it): it is BotRunItem => it.kind === "bot_run" && it.id === runId);
+  return found ?? null;
+}
+
+function inspectDispatchState(runId?: string): SpaceDispatchRunState | undefined {
+  if (!runId) return undefined;
+  const run = inspectDispatchRun(runId);
+  if (!run) return "pending";
+  if (!run.end) return "running";
+  return run.end.stopReason === "end_turn" ? "done" : "failed";
+}
+
+function inspectDispatchDuration(runId?: string): string {
+  const run = inspectDispatchRun(runId);
+  return run ? runDurationText(run) : "";
+}
+
+const inspectMentionKey = computed(() =>
+  activeSpaceMembersLive.value
+    .map((m) => m.botName.trim())
+    .filter(Boolean)
+    .sort()
+    .join("\u0000"),
+);
+const inspectMarkdownConfig = computed(() =>
+  createSpaceMarkdownConfig(inspectMentionKey.value ? inspectMentionKey.value.split("\u0000") : []),
+);
+
+provide(spaceMarkdownKey, {
+  resolveMention(name: string, runId?: string): SpaceMentionInfo | null {
+    if (name === "你" || name === "用户") {
+      return { kind: "you", name };
+    }
+    const member =
+      activeSpaceMembersLive.value.find((m) => m.botName === name) ??
+      activeSpaceMembersLive.value.find((m) => m.botName.toLowerCase() === name.toLowerCase());
+    if (!member) return null;
+
+    let task: string | undefined;
+    let state: SpaceDispatchRunState | undefined;
+    if (runId) {
+      const ownerRun = inspectDispatchRun(runId);
+      if (ownerRun) {
+        for (let i = ownerRun.segments.length - 1; i >= 0; i--) {
+          const seg = ownerRun.segments[i];
+          if (seg.kind !== "dispatch") continue;
+          const entry = seg.dispatches.find(
+            (d) => d.botId === member.botId || d.botName === member.botName,
+          );
+          if (entry) {
+            task = entry.task;
+            state = inspectDispatchState(entry.runId);
+            break;
+          }
+        }
+      }
+    }
+    if (!state && (member.status === "running" || member.status === "connecting")) {
+      state = "running";
+    }
+
+    return {
+      kind: "member",
+      name: member.botName,
+      botId: member.botId,
+      avatar: avatarOf(member.botId),
+      description: botById(member.botId)?.description,
+      task,
+      state,
+    };
+  },
+  onSelectMention(info: SpaceMentionInfo) {
+    if (info.botId) inspectBotId.value = info.botId;
+  },
+});
 
 function timeOnlyText(t?: number): string {
   if (!t) return "";
@@ -694,15 +942,39 @@ async function onStopAll() {
           :follow="inspectFollowing"
           class="flex-1 min-h-0"
           :busy="inspectStreaming"
+          :navigation="inspectScrollerItems.length > 1 ? 'rail' : undefined"
+          :items="inspectScrollerItems"
+          item-selector="[data-message-id]"
           :back-to-bottom="inspectCanScroll"
-          @update:follow="(v) => (inspectFollowing = v)"
+          @pointerdown.capture="onInspectScrollerPointerDown"
+          @keydown.capture="onInspectScrollerKeyDown"
+          @update:follow="onInspectFollowUpdate"
+          @rail-item-select="onInspectRailItemSelect"
           @scroll="updateInspectScrollable"
         >
           <div class="px-5 py-4 flex flex-col gap-4">
             <template v-if="inspectTurns.length > 0">
+              <div v-if="inspectHiddenCount > 0" class="flex items-center justify-center gap-2 pt-1 pb-1">
+                <button
+                  type="button"
+                  class="h-7 px-3 rounded-full border border-solid border-line-strong bg-surface text-ink-2 text-[12px] cursor-pointer transition-colors duration-140 hover:bg-surface-strong hover:text-ink"
+                  @click="loadOlderInspectTurns()"
+                >
+                  展开更早的 {{ Math.min(inspectHiddenCount, INSPECT_LOAD_MORE_STEP) }} 条（共剩余 {{ inspectHiddenCount }} 条）
+                </button>
+                <button
+                  v-if="inspectHiddenCount > INSPECT_LOAD_MORE_STEP"
+                  type="button"
+                  class="h-7 px-3 rounded-full border border-solid border-transparent bg-transparent text-ink-3 text-[12px] cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink-2"
+                  @click="loadOlderInspectTurns(inspectHiddenCount)"
+                >
+                  全部展开
+                </button>
+              </div>
               <div
-                v-for="(turn, ti) in inspectTurns"
+                v-for="(turn, ti) in visibleInspectTurns"
                 :key="turn.run.id"
+                :data-message-id="turn.run.id"
                 class="flex flex-col gap-2"
               >
                 <!-- Right-Aligned Trigger / Task Prompt Bubble -->
@@ -738,7 +1010,11 @@ async function onStopAll() {
                       </div>
                     </template>
                     <template #content>
-                      <div class="user-text whitespace-pre-wrap break-words">{{ turn.promptText }}</div>
+                      <div class="user-text whitespace-pre-wrap break-words"><span
+                        v-if="splitSkillPrefix(turn.promptText).skill"
+                        class="xc-skill-chip"
+                        :class="{ 'mr-1.5': Boolean(splitSkillPrefix(turn.promptText).rest) }"
+                      ><span class="xc-skill-label mono"><span class="xc-skill-slash">/</span><span class="xc-skill-name">{{ splitSkillPrefix(turn.promptText).skill }}</span></span></span>{{ splitSkillPrefix(turn.promptText).rest }}</div>
                     </template>
                   </Bubble>
                 </div>
@@ -795,8 +1071,20 @@ async function onStopAll() {
                             <TextBlock
                               :content="block.text"
                               :streaming="!turn.run.end && block.isLast"
+                              :config="inspectMarkdownConfig"
+                              :space-run-id="turn.run.id"
                             />
                           </div>
+                          <SpaceDispatchBar
+                            v-else-if="block.kind === 'dispatch'"
+                            :dispatches="block.dispatches"
+                            :resolve-state="inspectDispatchState"
+                            :resolve-avatar="avatarOf"
+                            :resolve-duration="inspectDispatchDuration"
+                            :has-reply="(id) => Boolean(inspectDispatchRun(id))"
+                            :can-jump="false"
+                            @inspect="(botId) => (inspectBotId = botId)"
+                          />
                           <div
                             v-else-if="block.kind === 'notice'"
                             class="flex items-center gap-[7px] text-[12px] my-1"
@@ -811,6 +1099,25 @@ async function onStopAll() {
                             {{ block.text }}
                           </div>
                         </template>
+
+                        <div
+                          v-if="inspectPendingDispatchNames(turn.run) !== null"
+                          class="mt-1.5 mb-1 inline-flex items-center gap-2 text-[12px] text-ink-3"
+                        >
+                          <span class="inline-flex items-center gap-[3px] text-mention">
+                            <i class="xc-typing-dot" />
+                            <i class="xc-typing-dot" />
+                            <i class="xc-typing-dot" />
+                          </span>
+                          <span v-if="inspectPendingDispatchNames(turn.run)!.length > 0">
+                            正在通知
+                            <span class="text-mention fw-540">
+                              {{ inspectPendingDispatchNames(turn.run)!.map((n) => `@${n}`).join("、") }}
+                            </span>
+                            接手任务…
+                          </span>
+                          <span v-else>正在通知成员接手任务…</span>
+                        </div>
 
                         <div
                           v-if="!turn.run.end && !hasInspectRunOutput(turn.run)"
@@ -839,7 +1146,7 @@ async function onStopAll() {
                     <template v-if="turn.run.end && runActionItems(turn.run).length > 0" #footer>
                       <div
                         class="flex items-center gap-1 h-[26px] transition-opacity duration-150 ease-xc group-hover/msg:opacity-100"
-                        :class="ti === inspectTurns.length - 1 ? 'opacity-72' : 'opacity-0'"
+                        :class="ti === visibleInspectTurns.length - 1 ? 'opacity-72' : 'opacity-0'"
                       >
                         <Actions :items="runActionItems(turn.run)" variant="borderless" class="xc-actions" />
                         <span v-if="runDurationText(turn.run)" class="text-[11px] text-ink-3 ml-1 font-mono">{{ runDurationText(turn.run) }}</span>

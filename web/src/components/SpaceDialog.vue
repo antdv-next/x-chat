@@ -23,6 +23,7 @@ import {
 import type { Bot, ConfigSelectOption, SpaceFiles, SpaceInput } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import BotAvatarPicker from "./BotAvatarPicker.vue";
+import SpaceAvatarStack, { type SpaceStackAvatar } from "./SpaceAvatarStack.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 
 const props = defineProps<{
@@ -74,6 +75,12 @@ const memberDetailId = ref("");
 const railBots = computed<Bot[]>(() =>
   allBots.value.filter((b) => memberBotIds.value.includes(b.id)),
 );
+const railAvatars = computed<SpaceStackAvatar[]>(() => {
+  const out: SpaceStackAvatar[] = [];
+  if (leaderMode.value === "agent") out.push({ avatar: leaderAvatar.value, name: leaderName.value || "超管" });
+  for (const b of railBots.value) out.push({ avatar: b.avatar, name: b.name });
+  return out;
+});
 const addableBots = computed<Bot[]>(() => allBots.value.filter((b) => !memberBotIds.value.includes(b.id)));
 
 const detailBot = computed<Bot | null>(
@@ -394,25 +401,7 @@ async function submit() {
       <aside class="w-[204px] flex-none min-h-0 border-0 border-r border-solid border-line bg-hover/35 flex flex-col select-none">
         <!-- Compact Space Identity -->
         <div class="flex-none h-[48px] px-3.5 flex items-center gap-2 border-0 border-b border-solid border-line/70">
-          <div class="flex items-center -space-x-[5px] flex-none">
-            <BotAvatar
-              v-if="leaderMode === 'agent'"
-              :avatar="leaderAvatar"
-              :name="leaderName || '超管'"
-              :size="18"
-              :halo="false"
-              class="rounded-full border border-solid border-modal"
-            />
-            <BotAvatar
-              v-for="b in railBots.slice(0, leaderMode === 'agent' ? 2 : 3)"
-              :key="b.id"
-              :avatar="b.avatar"
-              :name="b.name"
-              :size="18"
-              :halo="false"
-              class="rounded-full border border-solid border-modal"
-            />
-          </div>
+          <SpaceAvatarStack :avatars="railAvatars" :max="3" :size="20" />
           <span class="text-[13px] fw-600 text-ink truncate min-w-0">
             {{ isEdit ? (name || "协作空间") : "新建协作空间" }}
           </span>

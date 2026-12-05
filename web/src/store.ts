@@ -1285,10 +1285,6 @@ export function openSpaceBotInspect(botId: string) {
   store.spaceInspectBotId = botId;
 }
 
-export function closeSpaceBotInspect() {
-  store.spaceInspectBotId = null;
-}
-
 // Loads are serialized per space: dropping a concurrent load used to swallow
 // session switches (e.g. 新建会话 landing on the previous session's transcript).
 const spaceLoadChains: Record<string, Promise<void>> = {};

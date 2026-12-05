@@ -54,6 +54,7 @@ import { stateForLiveStatus } from "../botAvatar";
 import type { Meta, Space, SpaceSession } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import ProviderIcon from "./ProviderIcon.vue";
+import SpaceAvatarStack, { type SpaceStackAvatar } from "./SpaceAvatarStack.vue";
 
 addCollection(rawLucide as unknown as IconifyJSON);
 
@@ -1193,6 +1194,18 @@ function spaceHasStatusDot(sp: Space): boolean {
   return (sp.pending ?? 0) > 0 || sp.status === "running" || spaceOutcomeOf(sp) === "unseen";
 }
 
+function spaceStackAvatars(sp: Space): SpaceStackAvatar[] {
+  const out: SpaceStackAvatar[] = [];
+  if (sp.leaderMode === "agent" || (!sp.leaderMode && Boolean(sp.leaderAgentId))) {
+    out.push({ avatar: sp.leaderAvatar, name: sp.leaderName || "Leader" });
+  }
+  for (const bid of sp.memberBotIds) {
+    const bot = botById(bid);
+    out.push({ avatar: bot?.avatar, name: bot?.name || bid });
+  }
+  return out;
+}
+
 function spaceNamePadClass(sp: Space): string {
   if (openSpaceMenuId.value === sp.id) return "!pr-[42px]";
   const hasDot = spaceHasStatusDot(sp);
@@ -1856,29 +1869,7 @@ async function confirmDeleteSpaceSession() {
                 />
               </span>
 
-              <div class="flex items-center -space-x-[5px] flex-none">
-                <BotAvatar
-                  v-if="sp.leaderMode === 'agent' || (!sp.leaderMode && Boolean(sp.leaderAgentId))"
-                  :avatar="sp.leaderAvatar"
-                  :name="sp.leaderName || 'Leader'"
-                  :size="18"
-                  class="rounded-full border border-solid border-[var(--bg)]"
-                />
-                <BotAvatar
-                  v-for="bid in sp.memberBotIds.slice(0, 3)"
-                  :key="bid"
-                  :avatar="botById(bid)?.avatar"
-                  :name="botById(bid)?.name || bid"
-                  :size="18"
-                  class="rounded-full border border-solid border-[var(--bg)]"
-                />
-                <span
-                  v-if="sp.memberBotIds.length > 3"
-                  class="w-[18px] h-[18px] rounded-full border border-solid border-[var(--bg)] bg-active text-ink-2 text-[9px] font-mono inline-grid place-items-center"
-                >
-                  +{{ sp.memberBotIds.length - 3 }}
-                </span>
-              </div>
+              <SpaceAvatarStack :avatars="spaceStackAvatars(sp)" :max="3" :size="20" />
 
               <span
                 class="flex-1 min-w-0 truncate text-[12.5px] fw-600 group-hover/sp:pr-[42px] group-focus-within/sp:pr-[42px]"
@@ -1959,12 +1950,13 @@ async function confirmDeleteSpaceSession() {
                     :key="s.id"
                     role="button"
                     tabindex="0"
-                    class="group/ss relative w-full border-0 pl-2.5 pr-2 py-[6px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-all duration-130"
-                    :class="
+                    class="group/ss ss-row relative w-full border-0 pl-2.5 pr-2 py-[6px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-colors duration-130"
+                    :class="[
                       store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
                         ? 'bg-surface text-ink shadow-card border border-solid border-line'
-                        : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink border border-solid border-transparent'
-                    "
+                        : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink border border-solid border-transparent',
+                      (sp.sessions?.length ?? 0) > 1 ? 'has-actions' : '',
+                    ]"
                     @click.stop="selectSpaceSession(sp.id, s.id)"
                   >
                     <div class="relative flex items-center gap-1.5 min-w-0">
@@ -1976,7 +1968,7 @@ async function confirmDeleteSpaceSession() {
                         :class="store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id ? 'text-ink-2' : 'text-ink-3/75'"
                       />
                       <span
-                        class="flex-1 min-w-0 truncate text-[12.5px]"
+                        class="ss-title flex-1 min-w-0 truncate text-[12.5px]"
                         :class="store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id ? 'text-ink fw-580' : 'text-ink-2'"
                       >
                         {{ s.name }}
@@ -2013,7 +2005,9 @@ async function confirmDeleteSpaceSession() {
                         </Tooltip>
                       </div>
                     </div>
-                    <span v-if="s.preview" class="pl-[18px] text-[10.5px] text-ink-3 truncate">{{ s.preview }}</span>
+                    <span v-if="s.preview" class="ss-preview pl-[18px] text-[10.5px] text-ink-3 truncate">{{
+                      s.preview
+                    }}</span>
                   </div>
                 </template>
                 <button
@@ -2051,7 +2045,7 @@ async function confirmDeleteSpaceSession() {
                       :key="s.id"
                       role="button"
                       tabindex="0"
-                      class="group/ss relative w-full border-0 pl-3 pr-2 py-[5px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-all duration-130 opacity-75 hover:opacity-100"
+                      class="group/ss ss-row has-actions relative w-full border-0 pl-3 pr-2 py-[5px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-[color,background-color,border-color,opacity] duration-130 opacity-75 hover:opacity-100"
                       :class="
                         store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
                           ? 'bg-surface text-ink shadow-card border border-solid border-line opacity-100'
@@ -2061,7 +2055,7 @@ async function confirmDeleteSpaceSession() {
                     >
                       <div class="relative flex items-center gap-1.5 min-w-0">
                         <Icon icon="lucide:archive" :width="11" :height="11" class="flex-none text-ink-3/70" />
-                        <span class="flex-1 min-w-0 truncate text-[12px]">{{ s.name }}</span>
+                        <span class="ss-title flex-1 min-w-0 truncate text-[12px]">{{ s.name }}</span>
                         <span class="font-mono text-[10px] text-ink-3 flex-none transition-opacity duration-120 group-hover/ss:opacity-0">
                           {{ ago(s.updatedAt) }}
                         </span>
@@ -2088,7 +2082,9 @@ async function confirmDeleteSpaceSession() {
                           </Tooltip>
                         </div>
                       </div>
-                      <span v-if="s.preview" class="pl-[17px] text-[10px] text-ink-3 truncate">{{ s.preview }}</span>
+                      <span v-if="s.preview" class="ss-preview pl-[17px] text-[10px] text-ink-3 truncate">{{
+                        s.preview
+                      }}</span>
                     </div>
                   </div>
                 </div>

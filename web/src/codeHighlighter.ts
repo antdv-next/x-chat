@@ -38,8 +38,6 @@ const loaders: Record<string, () => Promise<{ default: LanguageInput }>> = {
   ini: () => import("shiki/dist/langs/ini.mjs"),
 };
 
-export const knownLanguage = (lang: string) => Boolean(loaders[aliases[lang] ?? lang]);
-
 setupCodeHighlighter({
   loadLanguage: async (language) => {
     const loader = loaders[aliases[language] ?? language];

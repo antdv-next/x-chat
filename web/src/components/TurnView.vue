@@ -7,7 +7,7 @@ import { computed, h, ref } from "vue";
 import { activeMeta, store } from "../store";
 import { stateForTurn } from "../botAvatar";
 import { useThinkingPhrase } from "../thinkingPhrases";
-import { answerText, userText, type Segment, type Turn } from "../transcript";
+import { answerText, splitSkillPrefix, userText, type Segment, type Turn } from "../transcript";
 import { extractTurnDiffs } from "../turnDiffs";
 import type { Block, PlanEntry } from "../types";
 import BotAvatar from "./BotAvatar.vue";
@@ -62,6 +62,7 @@ const parsedPromptContext = computed(() => {
   return { kind, context, task: kind ? rest : raw };
 });
 const displayUserPrompt = computed(() => parsedPromptContext.value.task || userPrompt.value);
+const userSkill = computed(() => splitSkillPrefix(displayUserPrompt.value));
 const contextDividerContent = computed(() =>
   h(
     "button",
@@ -418,7 +419,11 @@ const actionItems = computed<ActionItemType[]>(() => {
                 class="max-w-[240px]"
               />
             </div>
-            <div v-if="displayUserPrompt" class="user-text whitespace-pre-wrap break-words">{{ displayUserPrompt }}</div>
+            <div v-if="userSkill.skill || userSkill.rest" class="user-text whitespace-pre-wrap break-words"><span
+              v-if="userSkill.skill"
+              class="xc-skill-chip"
+              :class="{ 'mr-1.5': Boolean(userSkill.rest) }"
+            ><span class="xc-skill-label mono"><span class="xc-skill-slash">/</span><span class="xc-skill-name">{{ userSkill.skill }}</span></span></span>{{ userSkill.rest }}</div>
           </div>
         </template>
       </Bubble>

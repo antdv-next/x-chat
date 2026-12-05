@@ -8,13 +8,14 @@ import {
   SettingOutlined,
   WarningOutlined,
 } from "@antdv-next/icons";
-import { Actions, ActionsCopy, Bubble, Sender } from "@antdv-next/x";
+import { Actions, ActionsCopy, Bubble, FileCard, Sender } from "@antdv-next/x";
 import type { ItemType as ActionItemType, SenderRef } from "@antdv-next/x";
 import type { SlotConfigType } from "@antdv-next/x/dist/sender/interface";
 import { Icon } from "@iconify/vue";
 import { Dropdown, Image, Modal, Tooltip, message } from "antdv-next";
-import { computed, h, nextTick, ref, watch } from "vue";
+import { computed, h, nextTick, provide, ref, watch } from "vue";
 import { api, inApp, spaceArtifactUrl } from "../api";
+import { createSpaceMarkdownConfig } from "../markdown";
 import {
   LEADER_BOT_ID,
   activeSpace,
@@ -38,10 +39,13 @@ import {
   sendSpace,
   store,
 } from "../store";
+import { spaceMarkdownKey, type SpaceDispatchRunState, type SpaceMentionInfo } from "../theme-keys";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import {
+  extractPendingSpaceDispatch,
   spaceBotAnswerText,
   stripSpaceDispatchBlocks,
+  stripStreamingSpaceDispatch,
   userText,
   type Segment,
   type SpaceItem,
@@ -49,6 +53,7 @@ import {
 import type { Block, PermissionOption, SpaceIndexItem, SpaceMention } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
+import SpaceDispatchBar from "./SpaceDispatchBar.vue";
 import SpaceTranscriptScroller from "./SpaceTranscriptScroller.vue";
 import TextBlock from "./TextBlock.vue";
 import ToolTimeline from "./ToolTimeline.vue";
@@ -153,11 +158,7 @@ const draft = computed({
 const senderRef = ref<SenderRef | null>(null);
 const senderAutoSize = { minRows: 1, maxRows: 10 };
 const sendKey = computed(() => (store.settings?.sendKey === "enter" ? "enter" : "shiftEnter"));
-const senderPlaceholder = computed(() => {
-  const chan = session.value?.name || space.value.name;
-  const lead = leadMember.value?.botName || "超管";
-  return `发送消息到 #${chan}（默认由 ${lead} 统筹，输入 @ 指定成员）…`;
-});
+const senderPlaceholder = "发消息，@ 提及成员";
 const composing = ref(false);
 let lastCompositionEndAt = 0;
 
@@ -180,8 +181,10 @@ function isImeComposing(e: KeyboardEvent) {
   );
 }
 
-const attachedImages = ref<Extract<Block, { type: "image" }>[]>([]);
-const imageInput = ref<HTMLInputElement | null>(null);
+const attachedFiles = ref<Block[]>([]);
+const fileInput = ref<HTMLInputElement | null>(null);
+const draggingFiles = ref(false);
+let dragDepth = 0;
 
 // @ Mention autocomplete state (supports Space Super-Admin Leader Bot and Worker Bots)
 interface MentionTarget {
@@ -270,6 +273,12 @@ function getTextBeforeCaretInSender(): string | null {
     const node = children[i];
     if (node.nodeType === Node.TEXT_NODE) {
       acc = (node.textContent ?? "") + acc;
+    } else if (node.nodeType === Node.ELEMENT_NODE) {
+      const el = node as HTMLElement;
+      if (el.tagName === "BR" || el.hasAttribute("data-slot-key") || el.querySelector("[data-slot-key]")) {
+        break;
+      }
+      acc = (el.textContent ?? "") + acc;
     } else {
       break;
     }
@@ -370,7 +379,9 @@ watch([() => space.value.id, sessionId], () => {
   following.value = true;
   mentionOpen.value = false;
   mentionRange.value = null;
-  attachedImages.value = [];
+  attachedFiles.value = [];
+  draggingFiles.value = false;
+  dragDepth = 0;
   lastEditorValue = null;
   draftSlots.value = tokenizeDraft(draft.value);
   void nextTick(() => updateScrollable());
@@ -409,20 +420,40 @@ function insertMentionName(targetName: string) {
 }
 
 function openMentionPicker() {
-  if (senderRef.value?.insert) {
-    senderRef.value.focus();
-    senderRef.value.insert("@", "cursor");
-    void nextTick(() => updateMentionTrigger(draft.value));
+  if (mentionOpen.value) {
+    mentionOpen.value = false;
+    mentionRange.value = null;
     return;
   }
-  const cur = draft.value;
-  const sep = cur && !/\s$/.test(cur) ? " " : "";
-  const next = `${cur}${sep}@`;
-  draft.value = next;
-  updateMentionTrigger(next);
-  void nextTick(() => {
-    senderRef.value?.focus({ cursor: "end" });
-  });
+  if (mentionTargets.value.length === 0) return;
+
+  const textBefore = getTextBeforeCaretInSender() ?? draft.value;
+  const alreadyAt = /(?:^|[^A-Za-z0-9_])@$/.test(textBefore);
+  const needSpace = Boolean(textBefore) && /[A-Za-z0-9_]$/.test(textBefore);
+  const toInsert = alreadyAt ? "" : needSpace ? " @" : "@";
+
+  if (senderRef.value?.insert) {
+    const root = senderRef.value.nativeElement;
+    const editable = root?.querySelector<HTMLElement>(".ProseMirror") ?? root ?? null;
+    const editorFocused = Boolean(editable && document.activeElement && editable.contains(document.activeElement));
+    if (!editorFocused) {
+      senderRef.value.focus({ cursor: "end" });
+    }
+    if (toInsert) {
+      senderRef.value.insert(toInsert, "cursor");
+    }
+  } else if (toInsert) {
+    draft.value = `${draft.value}${toInsert}`;
+    void nextTick(() => {
+      senderRef.value?.focus({ cursor: "end" });
+    });
+  }
+
+  mentionQuery.value = "";
+  mentionIndex.value = 0;
+  mentionOpen.value = true;
+  const atPos = Math.max(0, draft.value.lastIndexOf("@"));
+  mentionRange.value = { start: atPos, end: draft.value.length };
 }
 
 function onComposerKeydownCapture(e: KeyboardEvent) {
@@ -577,14 +608,14 @@ async function doSend(msgFromSender?: string) {
       ? msgFromSender
       : (senderRef.value?.getValue?.().value ?? draft.value);
   const text = raw.trim();
-  const imgs = [...attachedImages.value];
-  if (!text && imgs.length === 0) return;
+  const files = [...attachedFiles.value];
+  if (!text && files.length === 0) return;
   const blocks: Block[] = [];
   if (text) blocks.push({ type: "text", text });
-  for (const img of imgs) blocks.push(img);
+  for (const f of files) blocks.push(f);
   mentionOpen.value = false;
   mentionRange.value = null;
-  attachedImages.value = [];
+  attachedFiles.value = [];
   draft.value = "";
   senderRef.value?.clear?.();
   following.value = true;
@@ -593,7 +624,7 @@ async function doSend(msgFromSender?: string) {
   } catch (e) {
     // Restore draft if sending fails
     if (text) draft.value = text;
-    if (imgs.length) attachedImages.value = imgs;
+    if (files.length) attachedFiles.value = files;
     message.error(e instanceof Error ? e.message : String(e));
   }
 }
@@ -608,29 +639,74 @@ function onSendClick() {
   void doSend();
 }
 
-async function onImageFiles(fileList: FileList | null) {
+async function addFiles(fileList: FileList | File[] | null) {
   if (!fileList?.length) return;
-  for (const file of Array.from(fileList)) {
-    if (!file.type.startsWith("image/")) continue;
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const r = new FileReader();
-      r.onload = () => resolve(String(r.result));
-      r.onerror = reject;
-      r.readAsDataURL(file);
-    }).catch(() => "");
-    const comma = dataUrl.indexOf(",");
-    if (comma > 0) {
-      attachedImages.value.push({
-        type: "image",
+  const list = Array.from(fileList);
+  const added: Block[] = [];
+  for (const file of list) {
+    if (file.type.startsWith("image/") && file.size < 8 * 1024 * 1024) {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(String(r.result));
+        r.onerror = reject;
+        r.readAsDataURL(file);
+      }).catch(() => "");
+      const comma = dataUrl.indexOf(",");
+      if (comma > 0) {
+        added.push({
+          type: "image",
+          mimeType: file.type,
+          data: dataUrl.slice(comma + 1),
+          uri: `file://${file.name}`,
+        });
+      }
+    } else {
+      added.push({
+        type: "resource_link",
+        uri: `file://${file.name}`,
+        name: file.name,
         mimeType: file.type,
-        data: dataUrl.slice(comma + 1),
+        size: file.size,
       });
     }
   }
+  if (added.length > 0) {
+    attachedFiles.value = [...attachedFiles.value, ...added];
+  }
+}
+
+function onFileInputChange(e: Event) {
+  const el = e.target as HTMLInputElement;
+  const files = el.files ? Array.from(el.files) : [];
+  el.value = "";
+  if (files.length > 0) void addFiles(files);
+}
+
+function openFilePicker() {
+  fileInput.value?.click();
 }
 
 function onPasteFile(files: FileList) {
-  void onImageFiles(files);
+  void addFiles(files);
+}
+
+function onDragEnter(e: DragEvent) {
+  if (!e.dataTransfer?.types?.includes("Files")) return;
+  dragDepth++;
+  draggingFiles.value = true;
+}
+
+function onDragLeave() {
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) draggingFiles.value = false;
+}
+
+function onDropFiles(e: DragEvent) {
+  dragDepth = 0;
+  draggingFiles.value = false;
+  if (e.dataTransfer?.files?.length) {
+    void addFiles(e.dataTransfer.files);
+  }
 }
 
 let jumpLockUntil = 0;
@@ -640,7 +716,7 @@ function onFollowUpdate(next: boolean) {
   following.value = next;
 }
 
-function scrollToItemStart(itemId: string | number, smooth = true) {
+function scrollToItemStart(itemId: string | number, smooth = true, highlight = false) {
   const vp = scroller.value?.viewportElement;
   const content = scroller.value?.contentElement;
   if (!vp || !content) return;
@@ -665,6 +741,13 @@ function scrollToItemStart(itemId: string | number, smooth = true) {
   }
 
   vp.scrollTo({ top: targetTop, behavior });
+
+  if (highlight && !reducedMotion) {
+    el.classList.remove("xc-locate-flash");
+    void el.offsetWidth;
+    el.classList.add("xc-locate-flash");
+    window.setTimeout(() => el.classList.remove("xc-locate-flash"), 1300);
+  }
 }
 
 function onRailItemSelect(id: string | number) {
@@ -707,6 +790,8 @@ function sourceLabel(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
       return "回复 @你";
     case "dispatch":
       return run.dispatchedBy ? `回复 @${run.dispatchedBy}` : "回复 @超管";
+    case "handoff":
+      return "接手成员任务";
     case "callback":
       return "汇总汇报";
     case "summarize":
@@ -759,7 +844,7 @@ function renderBlocksOf(run: Extract<SpaceItem, { kind: "bot_run" }>): SpaceRend
     if (seg.kind === "thought" || seg.kind === "tools") {
       buf.push(seg);
     } else if (seg.kind === "text") {
-      const cleaned = cleanSegmentText(seg);
+      const cleaned = cleanSegmentText(seg, isRunStreaming(run) && i === segs.length - 1);
       if (cleaned) {
         flushBuf(false);
         blocks.push({ kind: "text", id: seg.id, text: cleaned, isLast: i === segs.length - 1 });
@@ -788,8 +873,33 @@ function renderBlocksOf(run: Extract<SpaceItem, { kind: "bot_run" }>): SpaceRend
   return blocks;
 }
 
+function pendingDispatchNamesOf(run: Extract<SpaceItem, { kind: "bot_run" }>): string[] | null {
+  if (!isRunStreaming(run)) return null;
+  if (run.segments.some((s) => s.kind === "dispatch" && s.dispatches.length > 0)) return null;
+  for (let i = run.segments.length - 1; i >= 0; i--) {
+    const seg = run.segments[i];
+    if (seg.kind !== "text") continue;
+    const rawTargets = extractPendingSpaceDispatch(seg.text);
+    if (rawTargets === null) return null;
+    const resolved: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of rawTargets) {
+      const match = mentionTargets.value.find(
+        (t) => t.id === raw || t.name === raw || t.name.toLowerCase() === raw.toLowerCase(),
+      );
+      const display = match?.name || raw;
+      if (display && !seen.has(display)) {
+        seen.add(display);
+        resolved.push(display);
+      }
+    }
+    return resolved;
+  }
+  return null;
+}
+
 function hasRunVisibleOutput(run: Extract<SpaceItem, { kind: "bot_run" }>): boolean {
-  return renderBlocksOf(run).length > 0;
+  return renderBlocksOf(run).length > 0 || pendingDispatchNamesOf(run) !== null;
 }
 
 const anyRunWaiting = computed(() =>
@@ -804,8 +914,8 @@ function runDurationText(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
   return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${s % 60}s`;
 }
 
-function cleanSegmentText(seg: Extract<Segment, { kind: "text" }>): string {
-  return stripSpaceDispatchBlocks(seg.text);
+function cleanSegmentText(seg: Extract<Segment, { kind: "text" }>, streaming = false): string {
+  return streaming ? stripStreamingSpaceDispatch(seg.text) : stripSpaceDispatchBlocks(seg.text);
 }
 
 function userActionItems(text: string): ActionItemType[] {
@@ -830,9 +940,7 @@ function botActionItems(run: Extract<SpaceItem, { kind: "bot_run" }>): ActionIte
   ];
 }
 
-type DispatchRunState = "pending" | "running" | "done" | "failed";
-
-function dispatchRunState(runId?: string): DispatchRunState | undefined {
+function dispatchRunState(runId?: string): SpaceDispatchRunState | undefined {
   if (!runId) return undefined;
   const run = items.value.find(
     (it): it is Extract<SpaceItem, { kind: "bot_run" }> => it.kind === "bot_run" && it.id === runId,
@@ -842,12 +950,132 @@ function dispatchRunState(runId?: string): DispatchRunState | undefined {
   return run.end.stopReason === "end_turn" ? "done" : "failed";
 }
 
-const dispatchStateLabel: Record<DispatchRunState, string> = {
-  pending: "排队中",
-  running: "执行中",
-  done: "已完成",
-  failed: "失败",
-};
+function dispatchRunDuration(runId?: string): string {
+  const run = dispatchWorkerRun(runId);
+  return run ? runDurationText(run) : "";
+}
+
+// Stable MarkedConfig for Space prose @mentions (rebuilt only when roster names change).
+const spaceMentionKey = computed(() =>
+  mentionTargets.value
+    .map((t) => t.name.trim())
+    .filter(Boolean)
+    .sort()
+    .join("\u0000"),
+);
+const spaceMarkdownConfig = computed(() =>
+  createSpaceMarkdownConfig(spaceMentionKey.value ? spaceMentionKey.value.split("\u0000") : []),
+);
+
+provide(spaceMarkdownKey, {
+  resolveMention(name: string, runId?: string): SpaceMentionInfo | null {
+    if (name === "你" || name === "用户") {
+      return { kind: "you", name };
+    }
+    const target =
+      mentionTargets.value.find((t) => t.name === name) ??
+      mentionTargets.value.find((t) => t.name.toLowerCase() === name.toLowerCase());
+    if (!target) return null;
+
+    let task: string | undefined;
+    let state: SpaceDispatchRunState | undefined;
+    let replyRunId: string | undefined;
+
+    if (runId) {
+      const ownerRun = items.value.find(
+        (it): it is Extract<SpaceItem, { kind: "bot_run" }> => it.kind === "bot_run" && it.id === runId,
+      );
+      if (ownerRun) {
+        for (let i = ownerRun.segments.length - 1; i >= 0; i--) {
+          const seg = ownerRun.segments[i];
+          if (seg.kind !== "dispatch") continue;
+          const entry = seg.dispatches.find(
+            (d) => d.botId === target.id || d.botName === target.name,
+          );
+          if (entry) {
+            task = entry.task;
+            state = dispatchRunState(entry.runId);
+            replyRunId = entry.runId && dispatchWorkerRun(entry.runId) ? entry.runId : undefined;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!state) {
+      const live = memberStatusOf(target.id);
+      if (live === "running" || live === "connecting") state = "running";
+    }
+
+    return {
+      kind: "member",
+      name: target.name,
+      botId: target.id,
+      avatar: target.avatar || botAvatarOf(target.id),
+      description: target.description,
+      task,
+      state,
+      replyRunId,
+    };
+  },
+  onSelectMention(info: SpaceMentionInfo) {
+    if (info.replyRunId) {
+      scrollToItemStart(info.replyRunId, true, true);
+      return;
+    }
+    if (info.botId) {
+      openSpaceBotInspect(info.botId);
+    }
+  },
+});
+
+const expandedWorkerQuotes = ref<Set<string>>(new Set());
+
+function toggleWorkerQuote(runId: string) {
+  const next = new Set(expandedWorkerQuotes.value);
+  if (next.has(runId)) next.delete(runId);
+  else next.add(runId);
+  expandedWorkerQuotes.value = next;
+}
+
+function isLongTaskQuote(task: string): boolean {
+  return task.length > 64 || task.includes("\n");
+}
+
+function quoteSenderName(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
+  if (run.dispatchedBy) return run.dispatchedBy;
+  if (run.source === "handoff") return "空间成员";
+  return leadMember.value?.botName || "超管";
+}
+
+function dispatchOriginRunId(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
+  const list = items.value;
+  let selfIdx = list.length;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].id === run.id) {
+      selfIdx = i;
+      break;
+    }
+  }
+  for (let i = selfIdx - 1; i >= 0; i--) {
+    const it = list[i];
+    if (it.kind !== "bot_run") continue;
+    for (const seg of it.segments) {
+      if (seg.kind === "dispatch" && seg.dispatches.some((d) => d.runId === run.id)) {
+        return it.id;
+      }
+    }
+  }
+  if (run.dispatchedBy) {
+    for (let i = selfIdx - 1; i >= 0; i--) {
+      const it = list[i];
+      if (it.kind === "bot_run" && it.botName === run.dispatchedBy) {
+        return it.id;
+      }
+    }
+  }
+  return "";
+}
 
 // ---- Slack-style rows, date dividers & compact grouping --------------------
 
@@ -1276,6 +1504,19 @@ async function confirmDelete() {
                           alt="附件图片"
                         />
                       </div>
+                      <div
+                        v-if="item.blocks.some((b) => b.type === 'resource_link')"
+                        class="flex gap-[6px] flex-wrap justify-start"
+                      >
+                        <FileCard
+                          v-for="(l, linkIdx) in item.blocks.filter((b): b is Extract<Block, { type: 'resource_link' }> => b.type === 'resource_link')"
+                          :key="linkIdx"
+                          :name="l.name"
+                          :byte="l.size"
+                          size="small"
+                          class="max-w-[240px]"
+                        />
+                      </div>
                       <div v-if="userText(item.blocks)" class="user-text whitespace-pre-wrap break-words">
                         <template v-for="(part, pi) in splitMentionParts(userText(item.blocks), item.mentions)" :key="pi">
                           <button
@@ -1389,12 +1630,65 @@ async function confirmDelete() {
 
                   <template #content>
                     <div class="min-w-0">
-                      <!-- Dispatched Task Context Quote -->
+                      <!-- Feishu-style Single-Line Dispatched / Handed-off Task Quote -->
                       <div
-                        v-if="item.source === 'dispatch' && item.task"
-                        class="mb-2 pl-2.5 py-1 border-0 border-l-[3px] border-solid border-l-line-strong bg-hover/40 rounded-r-[6px] text-[12px] text-ink-2 leading-relaxed"
+                        v-if="(item.source === 'dispatch' || item.source === 'handoff') && item.task"
+                        class="mb-2"
                       >
-                        <span class="text-ink-3 fw-540">指派任务：</span>{{ item.task }}
+                        <div
+                          v-if="!expandedWorkerQuotes.has(item.id)"
+                          class="flex items-center gap-2 pl-2.5 pr-2 py-[3px] border-0 border-l-[2.5px] border-solid border-l-line-strong rounded-r-[6px] text-[12px] text-ink-3 leading-relaxed transition-colors duration-130"
+                          :class="dispatchOriginRunId(item) ? 'cursor-pointer hover:bg-hover/65 hover:text-ink-2' : 'bg-hover/35'"
+                          :title="dispatchOriginRunId(item) ? '点击回跳至派发消息' : item.task"
+                          @click="dispatchOriginRunId(item) && scrollToItemStart(dispatchOriginRunId(item), true, true)"
+                        >
+                          <span class="truncate flex-1 min-w-0">
+                            <span class="text-ink-2 fw-540">{{ quoteSenderName(item) }}：</span>{{ item.task.replace(/\s+/g, " ") }}
+                          </span>
+                          <button
+                            v-if="isLongTaskQuote(item.task)"
+                            type="button"
+                            class="flex-none p-0 border-0 bg-transparent text-[11.5px] fw-530 text-mention cursor-pointer hover:underline"
+                            @click.stop="toggleWorkerQuote(item.id)"
+                          >
+                            全文
+                          </button>
+                        </div>
+
+                        <div
+                          v-else
+                          class="pl-2.5 pr-2.5 py-1.5 border-0 border-l-[2.5px] border-solid border-l-line-strong bg-hover/40 rounded-r-[7px] text-[12px]"
+                        >
+                          <div class="flex items-center justify-between gap-2 mb-1 text-[11.5px] text-ink-3">
+                            <span class="fw-540 text-ink-2">
+                              {{ quoteSenderName(item) }} 的{{ item.source === "handoff" ? "移交" : "指派" }}任务
+                            </span>
+                            <div class="flex items-center gap-2 flex-none">
+                              <button
+                                v-if="dispatchOriginRunId(item)"
+                                type="button"
+                                class="inline-flex items-center gap-0.5 p-0 border-0 bg-transparent text-[11.5px] text-ink-3 hover:text-ink cursor-pointer"
+                                @click="scrollToItemStart(dispatchOriginRunId(item), true, true)"
+                              >
+                                <span>回跳派发</span>
+                                <Icon icon="lucide:arrow-up" :width="11" :height="11" />
+                              </button>
+                              <button
+                                type="button"
+                                class="p-0 border-0 bg-transparent text-[11.5px] fw-530 text-mention cursor-pointer hover:underline"
+                                @click="toggleWorkerQuote(item.id)"
+                              >
+                                收起
+                              </button>
+                            </div>
+                          </div>
+                          <TextBlock
+                            :content="item.task"
+                            :streaming="false"
+                            class-name="xc-md-task"
+                            :config="spaceMarkdownConfig"
+                          />
+                        </div>
                       </div>
 
                       <!-- Segments: Process (click -> Bot detail dialog), Markdown Text, Plans, Dispatches, Permissions -->
@@ -1411,6 +1705,8 @@ async function confirmDelete() {
                           <TextBlock
                             :content="block.text"
                             :streaming="isRunStreaming(item) && block.isLast"
+                            :config="spaceMarkdownConfig"
+                            :space-run-id="item.id"
                           />
                         </div>
 
@@ -1425,62 +1721,17 @@ async function confirmDelete() {
                           <span class="flex-none text-[10.5px] fw-600 text-warn">等待下方确认</span>
                         </div>
 
-                        <!-- Compact Inline @Mention Relay Pills -->
-                        <div
+                        <!-- Feishu-style Lightweight Collaboration Reply Bar -->
+                        <SpaceDispatchBar
                           v-else-if="block.kind === 'dispatch'"
-                          class="mt-2 mb-1 flex items-center gap-1.5 flex-wrap"
-                        >
-                          <Tooltip
-                            v-for="(d, di) in block.dispatches"
-                            :key="d.runId || di"
-                            :mouse-enter-delay="0.25"
-                            :styles="{ container: { maxWidth: '440px' } }"
-                          >
-                            <template #title>
-                              <div class="max-h-[240px] overflow-y-auto whitespace-pre-wrap break-words leading-relaxed">
-                                {{ d.task }}{{ dispatchWorkerRun(d.runId) ? "（点击跳转至回复）" : "" }}
-                              </div>
-                            </template>
-                            <button
-                              type="button"
-                              class="inline-flex items-center gap-1.5 h-[26px] pl-1 pr-2 rounded-full border border-solid border-line bg-surface/80 text-[12px] text-ink-2 transition-colors duration-130"
-                              :class="dispatchWorkerRun(d.runId) ? 'cursor-pointer hover:bg-hover hover:border-line-strong hover:text-ink' : 'cursor-default'"
-                              @click="d.runId && dispatchWorkerRun(d.runId) && scrollToItemStart(d.runId, true)"
-                            >
-                              <span class="w-[18px] h-[18px] rounded-full bg-modal border border-solid border-line grid place-items-center overflow-hidden flex-none">
-                                <BotAvatar :avatar="botAvatarOf(d.botId)" :name="d.botName" :size="16" :halo="false" />
-                              </span>
-                              <span class="fw-580 text-ink">@{{ d.botName }}</span>
-                              <span
-                                v-if="dispatchRunState(d.runId)"
-                                class="inline-flex items-center gap-1 text-[10.5px]"
-                                :class="
-                                  dispatchRunState(d.runId) === 'running'
-                                    ? 'text-ok'
-                                    : dispatchRunState(d.runId) === 'done'
-                                      ? 'text-ink-3'
-                                      : dispatchRunState(d.runId) === 'failed'
-                                        ? 'text-err'
-                                        : 'text-ink-3'
-                                "
-                              >
-                                <i
-                                  class="w-[5px] h-[5px] rounded-full"
-                                  :class="
-                                    dispatchRunState(d.runId) === 'running'
-                                      ? 'bg-ok animate-[xc-pulse_1.2s_ease-in-out_infinite]'
-                                      : dispatchRunState(d.runId) === 'done'
-                                        ? 'bg-ok/70'
-                                        : dispatchRunState(d.runId) === 'failed'
-                                          ? 'bg-err'
-                                          : 'bg-ink-3/50'
-                                  "
-                                />
-                                <span>{{ dispatchStateLabel[dispatchRunState(d.runId)!] }}</span>
-                              </span>
-                            </button>
-                          </Tooltip>
-                        </div>
+                          :dispatches="block.dispatches"
+                          :resolve-state="dispatchRunState"
+                          :resolve-avatar="botAvatarOf"
+                          :resolve-duration="dispatchRunDuration"
+                          :has-reply="(id) => Boolean(dispatchWorkerRun(id))"
+                          @jump="(id) => scrollToItemStart(id, true, true)"
+                          @inspect="openSpaceBotInspect"
+                        />
 
                         <div
                           v-else-if="block.kind === 'notice'"
@@ -1496,6 +1747,26 @@ async function confirmDelete() {
                           {{ block.text }}
                         </div>
                       </template>
+
+                      <!-- Subtle Streaming <dispatch> Notification Cue -->
+                      <div
+                        v-if="pendingDispatchNamesOf(item) !== null"
+                        class="mt-1.5 mb-1 inline-flex items-center gap-2 text-[12px] text-ink-3"
+                      >
+                        <span class="inline-flex items-center gap-[3px] text-mention">
+                          <i class="xc-typing-dot" />
+                          <i class="xc-typing-dot" />
+                          <i class="xc-typing-dot" />
+                        </span>
+                        <span v-if="pendingDispatchNamesOf(item)!.length > 0">
+                          正在通知
+                          <span class="text-mention fw-540">
+                            {{ pendingDispatchNamesOf(item)!.map((n) => `@${n}`).join("、") }}
+                          </span>
+                          接手任务…
+                        </span>
+                        <span v-else>正在通知成员接手任务…</span>
+                      </div>
 
                       <div
                         v-if="isRunStreaming(item) && !hasRunVisibleOutput(item)"
@@ -1711,49 +1982,64 @@ async function confirmDelete() {
 
           <!-- Two-Layer Deck Wrapper (matching Chat Composer.vue) -->
           <div
-            class="relative z-2 rounded-[20px]"
-            :class="attachedImages.length > 0 ? 'border border-solid border-line-strong bg-surface-2 glass shadow-composer' : ''"
+            class="relative z-2 rounded-[20px] transition-shadow duration-160"
+            :class="[
+              attachedFiles.length > 0 ? 'border border-solid border-line-strong bg-surface-2 glass shadow-composer' : '',
+              draggingFiles ? 'ring-2 ring-inset ring-[color-mix(in_srgb,var(--ink)_36%,transparent)]' : '',
+            ]"
+            @dragenter.prevent="onDragEnter"
+            @dragover.prevent
+            @dragleave="onDragLeave"
+            @drop.prevent="onDropFiles"
           >
-            <!-- Layer 1: Attached Images Tray -->
-            <div v-if="attachedImages.length > 0" class="flex items-center gap-[14px] px-4 py-3 bg-transparent">
+            <!-- Layer 1: Attached Files / Images Tray -->
+            <div v-if="attachedFiles.length > 0" class="flex items-center gap-[14px] px-4 py-3 bg-transparent">
               <div
                 class="xc-mini-cards-group flex items-center gap-[10px]"
-                :class="{ 'is-stacked': attachedImages.length > 1 }"
-                :style="attachedImages.length > 1 ? { '--fan-count': Math.min(attachedImages.length, 4) } : undefined"
+                :class="{ 'is-stacked': attachedFiles.length > 1 }"
+                :style="attachedFiles.length > 1 ? { '--fan-count': Math.min(attachedFiles.length, 4) } : undefined"
               >
                 <div
-                  v-for="(img, idx) in attachedImages.slice(0, 4)"
+                  v-for="(a, idx) in attachedFiles.slice(0, 4)"
                   :key="idx"
-                  class="xc-mini-card group/card w-[68px] h-[68px] p-0 rounded-[12px] border border-solid border-line-strong bg-surface-strong shadow-card flex flex-col items-center justify-center relative cursor-pointer select-none flex-none"
+                  class="xc-mini-card group/card w-[68px] h-[68px] p-0 rounded-[12px] border border-solid border-line-strong bg-surface-strong shadow-card flex flex-col items-center justify-center gap-1 relative cursor-pointer select-none flex-none"
                 >
                   <button
                     type="button"
                     class="absolute -top-[6px] -right-[6px] z-6 w-[18px] h-[18px] rounded-full bg-ink-solid text-ink-inv text-[12px] leading-none flex items-center justify-center border-0 cursor-pointer opacity-0 scale-85 transition-all duration-140 group-hover/card:opacity-100 group-hover/card:scale-100"
                     aria-label="移除"
-                    @click.stop="attachedImages.splice(idx, 1)"
+                    @click.stop="attachedFiles.splice(idx, 1)"
                   >
                     ×
                   </button>
                   <img
-                    :src="`data:${img.mimeType};base64,${img.data}`"
+                    v-if="a.type === 'image'"
+                    :src="`data:${a.mimeType};base64,${a.data}`"
                     alt="附件图片"
                     class="w-full h-full object-cover rounded-[11px] block"
                   />
+                  <template v-else>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" class="w-[18px] h-[18px] text-ink-2 flex-none">
+                      <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+                      <polyline points="14 2 14 8 20 8" />
+                    </svg>
+                    <span class="text-[10px] text-ink-2 max-w-[56px] truncate">{{ a.type === 'resource_link' ? a.name : '附件' }}</span>
+                  </template>
                   <span
-                    v-if="idx === 0 && attachedImages.length > 4"
+                    v-if="idx === 0 && attachedFiles.length > 4"
                     class="absolute bottom-1 right-1 text-[10px] leading-[15px] px-[5px] rounded-full bg-ink-solid text-ink-inv font-semibold font-mono"
                   >
-                    +{{ attachedImages.length - 4 }}
+                    +{{ attachedFiles.length - 4 }}
                   </span>
                 </div>
               </div>
 
-              <Tooltip title="继续添加图片" :mouse-enter-delay="0.3">
+              <Tooltip title="继续添加图片或文件" :mouse-enter-delay="0.3">
                 <button
                   type="button"
                   class="w-[68px] h-[68px] rounded-[12px] border-[1.5px] border-dashed border-line-strong bg-transparent flex items-center justify-center text-ink-3 cursor-pointer flex-none transition-all duration-160 ease-xc hover:border-ink-solid hover:bg-surface hover:text-ink active:scale-[0.96]"
-                  aria-label="添加图片"
-                  @click="imageInput?.click()"
+                  aria-label="添加附件"
+                  @click="openFilePicker"
                 >
                   <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
                     <path d="M16 5h6" />
@@ -1769,7 +2055,7 @@ async function confirmDelete() {
             <!-- Layer 2: Main Sender Card -->
             <div
               class="relative z-2 border border-solid border-line-strong glass rounded-[18px] transition-all duration-180 ease-xc overflow-hidden focus-within:bg-surface-strong focus-within:border-[color-mix(in_srgb,var(--ink)_28%,var(--border-strong))] focus-within:shadow-[var(--shadow-composer),0_0_0_3px_var(--accent-soft)]"
-              :class="attachedImages.length > 0 ? 'mx-[-1px] mb-[-1px] bg-surface-strong shadow-[0_-2px_12px_rgba(0,0,0,0.1),var(--glass-rim)]' : 'bg-surface shadow-composer'"
+              :class="attachedFiles.length > 0 ? 'mx-[-1px] mb-[-1px] bg-surface-strong shadow-[0_-2px_12px_rgba(0,0,0,0.1),var(--glass-rim)]' : 'bg-surface shadow-composer'"
               @keydown.capture="onComposerKeydownCapture"
               @keyup="onComposerSelectionChange"
               @mouseup="onComposerSelectionChange()"
@@ -1792,12 +2078,12 @@ async function confirmDelete() {
               <template #suffix><span class="hidden" /></template>
               <template #footer>
                 <div class="flex items-center gap-[6px] min-h-8 min-w-0">
-                  <Tooltip title="添加图片附件（支持粘贴）" :mouse-enter-delay="0.3">
+                  <Tooltip title="添加图片或文件（支持拖拽 / 粘贴）" :mouse-enter-delay="0.3">
                     <button
                       type="button"
                       class="inline-grid place-items-center w-7 h-7 border border-solid border-transparent rounded-[8px] bg-transparent text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line hover:text-ink p-0 flex-none"
-                      aria-label="添加图片附件"
-                      @click="imageInput?.click()"
+                      aria-label="添加附件"
+                      @click.stop="openFilePicker"
                     >
                       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="w-[15px] h-[15px] flex-none">
                         <path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" />
@@ -1809,24 +2095,17 @@ async function confirmDelete() {
                       type="button"
                       class="inline-grid place-items-center w-7 h-7 border border-solid border-transparent rounded-[8px] bg-transparent text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line hover:text-ink p-0 flex-none"
                       aria-label="提及协作成员"
-                      @click="openMentionPicker"
+                      @mousedown.prevent.stop="openMentionPicker"
+                      @mouseup.stop
                     >
                       <Icon icon="lucide:at-sign" :width="15" :height="15" />
                     </button>
                   </Tooltip>
-                  <input
-                    ref="imageInput"
-                    type="file"
-                    accept="image/*"
-                    multiple
-                    hidden
-                    @change="(e) => { const el = e.target as HTMLInputElement; void onImageFiles(el.files); el.value = ''; }"
-                  />
 
                   <span class="flex-1" />
 
                   <div class="inline-flex items-center gap-[5px] flex-none">
-                    <Tooltip v-if="anyRunning && !draft.trim() && attachedImages.length === 0" title="停止全部正在运行的成员" :mouse-enter-delay="0.3">
+                    <Tooltip v-if="anyRunning && !draft.trim() && attachedFiles.length === 0" title="停止全部正在运行的成员" :mouse-enter-delay="0.3">
                       <button
                         type="button"
                         class="w-[30px] h-[30px] rounded-full border-0 p-0 bg-ink-solid text-ink-inv inline-grid place-items-center cursor-pointer flex-none transition-all duration-140 ease-xc hover:scale-[1.04] active:scale-[0.96]"
@@ -1841,7 +2120,7 @@ async function confirmDelete() {
                         type="button"
                         class="w-[30px] h-[30px] rounded-full border-0 p-0 bg-ink-solid text-ink-inv inline-grid place-items-center cursor-pointer flex-none transition-all duration-140 ease-xc hover:not-disabled:scale-[1.04] active:not-disabled:scale-[0.96] disabled:bg-hover disabled:text-ink-3 disabled:cursor-not-allowed disabled:opacity-65"
                         aria-label="发送"
-                        :disabled="!draft.trim() && attachedImages.length === 0"
+                        :disabled="!draft.trim() && attachedFiles.length === 0"
                         @click="onSendClick"
                       >
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="w-[14px] h-[14px]">
@@ -1860,6 +2139,8 @@ async function confirmDelete() {
         </div>
       </div>
     </div>
+
+    <input ref="fileInput" type="file" multiple hidden @change="onFileInputChange" />
 
     <Modal
       :open="deleteOpen"
@@ -1882,18 +2163,11 @@ async function confirmDelete() {
 
 <style scoped>
 .xc-mention-pill {
-  background: color-mix(in srgb, #6366f1 12%, transparent);
-  color: #4f46e5;
+  background: var(--mention-bg);
+  color: var(--mention-text);
   transition: background-color 0.14s var(--ease);
 }
 .xc-mention-pill:hover {
-  background: color-mix(in srgb, #6366f1 22%, transparent);
-}
-:global(:root[data-theme="dark"]) .xc-mention-pill {
-  background: color-mix(in srgb, #818cf8 16%, transparent);
-  color: #a5b4fc;
-}
-:global(:root[data-theme="dark"]) .xc-mention-pill:hover {
-  background: color-mix(in srgb, #818cf8 26%, transparent);
+  background: var(--mention-hover);
 }
 </style>

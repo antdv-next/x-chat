@@ -295,6 +295,7 @@ kbd,
   font-weight: 600;
   font-size: 12px;
   color: var(--text-2);
+  white-space: nowrap;
 }
 .xc-md hr {
   border: none;
@@ -412,4 +413,125 @@ kbd,
 .xc-md.xc-md-reasoning pre.xc-plain-code,
 .xc-md.xc-md-reasoning pre:has(> .antd-code-highlighter) {
   margin: 0.35em 0 0.6em;
+}
+
+/* Compact markdown for expanded dispatched task quote */
+.xc-md.xc-md-task {
+  font-size: 12px;
+  line-height: 1.62;
+  color: var(--text-2);
+}
+.xc-md.xc-md-task p {
+  margin: 0 0 0.42em;
+}
+.xc-md.xc-md-task ul,
+.xc-md.xc-md-task ol {
+  margin: 0 0 0.42em;
+  padding-left: 1.3em;
+}
+.xc-md.xc-md-task li {
+  margin: 0.12em 0;
+}
+
+/* Conversational inline @mention pills inside XMarkdown */
+.xc-md .xc-md-mention {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  margin: 0 1px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--mention-bg);
+  color: var(--mention-text);
+  font: inherit;
+  font-size: 0.94em;
+  font-weight: 560;
+  line-height: 1.48;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: background-color 0.13s var(--ease);
+}
+.xc-md .xc-md-mention:hover {
+  background: var(--mention-hover);
+}
+.xc-md .xc-md-mention-you {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  margin: 0 1px;
+  border-radius: 5px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 0.94em;
+  font-weight: 600;
+  line-height: 1.48;
+  vertical-align: baseline;
+}
+
+/* Feishu-style inline workspace document link chip */
+.xc-md a.xc-md-doc-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 0 6px 0 5px;
+  margin: 0 1px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--doc-chip-bg);
+  color: var(--text);
+  font-size: 0.91em;
+  line-height: 1.5;
+  text-decoration: none;
+  vertical-align: baseline;
+  transition: background-color 0.13s var(--ease), border-color 0.13s var(--ease);
+}
+.xc-md a.xc-md-doc-chip:hover {
+  background: var(--doc-chip-hover);
+  border-color: var(--border-strong);
+  text-decoration: none;
+}
+.xc-md a.xc-md-doc-chip .ws-file-icon {
+  flex: none;
+}
+
+/* Subtle typing dots for streaming <dispatch> notification */
+@keyframes xc-typing-bounce {
+  0%, 60%, 100% {
+    transform: translateY(0);
+    opacity: 0.35;
+  }
+  30% {
+    transform: translateY(-2px);
+    opacity: 1;
+  }
+}
+.xc-typing-dot {
+  width: 4px;
+  height: 4px;
+  border-radius: 999px;
+  background: currentColor;
+  display: inline-block;
+  animation: xc-typing-bounce 1.2s ease-in-out infinite;
+}
+.xc-typing-dot:nth-child(2) {
+  animation-delay: 0.16s;
+}
+.xc-typing-dot:nth-child(3) {
+  animation-delay: 0.32s;
+}
+
+/* Gentle Slack/Feishu locate flash when jumping between dispatch and reply */
+@keyframes xc-locate-flash {
+  0% {
+    background: var(--warn-soft);
+  }
+  100% {
+    background: transparent;
+  }
+}
+.xc-locate-flash {
+  border-radius: 10px;
+  animation: xc-locate-flash 1.25s var(--ease);
 }

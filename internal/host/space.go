@@ -14,14 +14,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
-	spaceKeyPrefix   = "space:"
-	spaceLeaderBotID = "__leader__"
-	maxSpaceHops     = 6
-	maxSpaceQueue    = 8 // per-bot pending invokes before new ones are dropped
-	spaceFlushRetry  = time.Second
+	spaceKeyPrefix        = "space:"
+	spaceLeaderBotID      = "__leader__"
+	maxSpaceHops          = 6
+	maxSpaceQueue         = 8  // per-bot pending invokes before new ones are dropped
+	maxSpaceChainWakes    = 12 // space_wake handoffs per user turn before the chain is stopped
+	currentSpaceCancelGen = -1 // user-initiated invokes adopt the generation at claim time
+	spaceFlushRetry       = time.Second
 )
 
 func effectiveLeaderMode(sp Space) string {
@@ -102,21 +106,23 @@ func splitSpaceRunKey(runKey string) (spaceID, sessionID string) {
 type spaceStore struct {
 	dir string
 
-	mu       sync.Mutex
-	flushMu  sync.Mutex
+	flushMu    sync.Mutex
+	mu         sync.Mutex
 	legacyGate sync.RWMutex
-	spaces   map[string]*Space
-	sessions map[string][]*SpaceSession // spaceID -> sessions (creation order)
-	events   map[string][]Event         // runKey -> legacy events
-	seqs     map[string]int64           // runKey -> legacy last seq
-	repos    map[string]*spaceSessionRepository
-	states   map[string]map[string]SpaceMemberState // runKey -> botID -> member state
-	dirty    map[string]bool                        // "\x00index", "ev:<runKey>", "st:<runKey>", "ss:<spaceID>"
-	dirtyRev map[string]uint64
-	revision uint64
-	gone     map[string]bool
-	timer    *time.Timer
-	write    func(string, []byte) error
+	spaces     map[string]*Space
+	sessions   map[string][]*SpaceSession             // spaceID -> sessions (creation order)
+	events     map[string][]Event                     // runKey -> legacy events
+	streams    map[string]*streamCompactState         // runKey -> O(1) streaming compactor
+	seqs       map[string]int64                       // runKey -> legacy last seq
+	repos      map[string]*spaceSessionRepository     // runKey -> v2 sharded repository
+	states     map[string]map[string]SpaceMemberState // runKey -> botID -> member state
+	dirty      map[string]bool                        // "\x00index", "ev:<runKey>", "st:<runKey>", "ss:<spaceID>"
+	dirtyRev   map[string]uint64
+	revision   uint64
+	gone       map[string]bool
+	timer      *time.Timer
+	timerGen   uint64
+	write      func(string, []byte) error
 }
 
 func openSpaceStore(dir string) (*spaceStore, error) {
@@ -128,6 +134,7 @@ func openSpaceStore(dir string) (*spaceStore, error) {
 		spaces:   map[string]*Space{},
 		sessions: map[string][]*SpaceSession{},
 		events:   map[string][]Event{},
+		streams:  map[string]*streamCompactState{},
 		seqs:     map[string]int64{},
 		repos:    map[string]*spaceSessionRepository{},
 		states:   map[string]map[string]SpaceMemberState{},
@@ -318,6 +325,8 @@ func (s *spaceStore) update(id string, fn func(sp *Space)) (Space, bool) {
 }
 
 func (s *spaceStore) remove(id string) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	delete(s.spaces, id)
 	delete(s.sessions, id)
@@ -326,6 +335,11 @@ func (s *spaceStore) remove(id string) {
 	for runKey := range s.events {
 		if strings.HasPrefix(runKey, spaceID) {
 			delete(s.events, runKey)
+		}
+	}
+	for runKey := range s.streams {
+		if strings.HasPrefix(runKey, spaceID) {
+			delete(s.streams, runKey)
 		}
 	}
 	for runKey := range s.seqs {
@@ -384,6 +398,23 @@ func (s *spaceStore) loadEventsLocked(runKey string) []Event {
 	return ev
 }
 
+func (s *spaceStore) streamStateLocked(runKey string) *streamCompactState {
+	st := s.streams[runKey]
+	if st == nil {
+		st = newStreamCompactState()
+		s.streams[runKey] = st
+	}
+	return st
+}
+
+func (s *spaceStore) materializeLocked(runKey string) []Event {
+	ev := s.loadEventsLocked(runKey)
+	if st := s.streams[runKey]; st != nil {
+		st.materialize(ev)
+	}
+	return ev
+}
+
 func (s *spaceStore) transcript(runKey string) []Event {
 	if repo, err := s.repositoryForRunKey(runKey, false); err == nil && repo != nil && repo.storageState() == SpaceStorageV2 {
 		if events, err := repo.fullTranscript(); err == nil {
@@ -392,7 +423,7 @@ func (s *spaceStore) transcript(runKey string) []Event {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return cloneSpaceEvents(s.loadEventsLocked(runKey))
+	return cloneSpaceEvents(s.materializeLocked(runKey))
 }
 
 func (s *spaceStore) latestSeq(runKey string) int64 {
@@ -428,6 +459,7 @@ func (s *spaceStore) appendLegacy(runKey string, events ...Event) ([]Event, erro
 		return nil, errors.New("协作空间不存在")
 	}
 	ev := s.loadEventsLocked(runKey)
+	st := s.streamStateLocked(runKey)
 	artifacts := &spaceArtifactStore{root: s.sessionDir(spaceID, sessionID)}
 	stamped := make([]Event, 0, len(events))
 	nextSeq := s.seqs[runKey]
@@ -439,7 +471,7 @@ func (s *spaceStore) appendLegacy(runKey string, events ...Event) ([]Event, erro
 		cp := normalized
 		nextSeq++
 		cp["seq"] = nextSeq
-		ev = compactSpaceEvent(ev, cp)
+		ev = st.compact(ev, cp, true)
 		stamped = append(stamped, cp)
 	}
 	s.seqs[runKey] = nextSeq
@@ -534,6 +566,8 @@ func (s *spaceStore) archiveSession(spaceID, sessionID string, archived bool) (S
 }
 
 func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	ss := s.loadSessionsLocked(spaceID)
 	if len(ss) <= 1 {
@@ -554,6 +588,7 @@ func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
 	s.sessions[spaceID] = append(ss[:idx], ss[idx+1:]...)
 	runKey := spaceRunKey(spaceID, sessionID)
 	delete(s.events, runKey)
+	delete(s.streams, runKey)
 	delete(s.seqs, runKey)
 	delete(s.states, runKey)
 	delete(s.dirty, "ev:"+runKey)
@@ -662,31 +697,46 @@ func (s *spaceStore) markDirtyLocked(key string) {
 }
 
 func (s *spaceStore) schedule() {
+	s.scheduleDelay(flushDelay)
+}
+
+func (s *spaceStore) scheduleDelay(delay time.Duration) {
 	if s.timer != nil {
 		return
 	}
-	s.timer = time.AfterFunc(400*time.Millisecond, s.flush)
+	s.timerGen++
+	gen := s.timerGen
+	s.timer = time.AfterFunc(delay, func() { s.flushPending(gen) })
 }
 
 func (s *spaceStore) flush() {
+	s.flushPending(0)
+}
+
+func (s *spaceStore) flushPending(gen uint64) {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 
 	s.mu.Lock()
+	if gen != 0 && (s.timer == nil || gen != s.timerGen) {
+		s.mu.Unlock()
+		return
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
 	repos := make([]*spaceSessionRepository, 0, len(s.repos))
 	for _, repo := range s.repos {
 		repos = append(repos, repo)
 	}
 	s.mu.Unlock()
+
 	for _, repo := range repos {
 		_ = repo.flush()
 	}
 
 	s.mu.Lock()
-	if s.timer != nil {
-		s.timer.Stop()
-		s.timer = nil
-	}
 	if len(s.dirty) == 0 {
 		s.mu.Unlock()
 		return
@@ -726,10 +776,10 @@ func (s *spaceStore) flush() {
 			job.indent = true
 		case strings.HasPrefix(key, "ev:"):
 			runKey := strings.TrimPrefix(key, "ev:")
-			ev, ok := s.events[runKey]
-			if !ok {
+			if _, ok := s.events[runKey]; !ok {
 				continue
 			}
+			ev := s.materializeLocked(runKey)
 			job.path = s.transcriptPath(runKey)
 			job.data = cloneSpaceEvents(ev)
 		case strings.HasPrefix(key, "st:"):
@@ -749,6 +799,10 @@ func (s *spaceStore) flush() {
 			continue
 		}
 		jobs[key] = job
+	}
+	writeFn := s.write
+	if writeFn == nil {
+		writeFn = writeAtomic
 	}
 	s.mu.Unlock()
 
@@ -772,7 +826,7 @@ func (s *spaceStore) flush() {
 			failures = append(failures, fmt.Errorf("write %s: %w", job.path, err))
 			continue
 		}
-		if err := s.write(job.path, data); err != nil {
+		if err := writeFn(job.path, data); err != nil {
 			failed[key] = true
 			failures = append(failures, fmt.Errorf("write %s: %w", job.path, err))
 		}
@@ -780,7 +834,7 @@ func (s *spaceStore) flush() {
 
 	s.mu.Lock()
 	for key := range s.dirty {
-		if job, ok := jobs[key]; ok && s.dirtyRev[key] == job.revision {
+		if job, ok := jobs[key]; ok && !failed[key] && s.dirtyRev[key] == job.revision {
 			delete(s.dirty, key)
 			delete(s.dirtyRev, key)
 		}
@@ -788,8 +842,8 @@ func (s *spaceStore) flush() {
 	for key := range failed {
 		s.dirty[key] = true
 	}
-	if len(failed) > 0 && s.timer == nil {
-		s.timer = time.AfterFunc(spaceFlushRetry, s.flush)
+	if len(failed) > 0 {
+		s.scheduleDelay(spaceFlushRetry)
 	}
 	s.mu.Unlock()
 	if len(failed) > 0 {
@@ -873,84 +927,10 @@ func eventSeq(e Event) int64 {
 // compactSpaceEvent folds streaming noise within the same runId so concurrent
 // bots never interleave or overwrite each other's deltas or tool calls.
 func compactSpaceEvent(ev []Event, e Event) []Event {
-	t, _ := e["type"].(string)
-	runID, _ := e["runId"].(string)
-	switch t {
-	case "mode_update", "commands_update", "config_update", "raw", "usage":
-		return ev
-	case "message_delta", "thought_delta":
-		// Merge with the last event ONLY if it has the same type and runId.
-		if n := len(ev); n > 0 {
-			last := ev[n-1]
-			lastRun, _ := last["runId"].(string)
-			if last["type"] == t && lastRun == runID {
-				a, _ := last["text"].(string)
-				b, _ := e["text"].(string)
-				merged := cloneEvent(last)
-				merged["text"] = a + b
-				merged["seq"] = e["seq"]
-				ev[n-1] = merged
-				return ev
-			}
-		}
-	case "tool_call_update", "tool_call":
-		call, _ := e["toolCall"].(map[string]any)
-		id, _ := call["toolCallId"].(string)
-		for i := len(ev) - 1; i >= 0; i-- {
-			if ev[i]["type"] == "bot_run_start" && ev[i]["runId"] == runID {
-				break
-			}
-			if ev[i]["type"] != "tool_call" {
-				continue
-			}
-			if r, _ := ev[i]["runId"].(string); r != runID {
-				continue
-			}
-			prev, _ := ev[i]["toolCall"].(map[string]any)
-			if prev["toolCallId"] != id {
-				continue
-			}
-			merged := map[string]any{}
-			for k, v := range prev {
-				merged[k] = v
-			}
-			for k, v := range call {
-				merged[k] = v
-			}
-			delete(merged, "rawOutput")
-			next := cloneEvent(ev[i])
-			next["toolCall"] = merged
-			next["seq"] = e["seq"]
-			ev[i] = next
-			return ev
-		}
-		if t == "tool_call_update" {
-			next := cloneEvent(e)
-			next["type"] = "tool_call"
-			return append(ev, next)
-		}
-	case "plan":
-		for i := len(ev) - 1; i >= 0; i-- {
-			if ev[i]["type"] == "bot_run_start" && ev[i]["runId"] == runID {
-				break
-			}
-			if ev[i]["type"] == "plan" && ev[i]["runId"] == runID {
-				ev[i] = e
-				return ev
-			}
-		}
-	case "permission_resolved":
-		for i := len(ev) - 1; i >= 0; i-- {
-			if ev[i]["type"] == "permission_request" && ev[i]["requestId"] == e["requestId"] {
-				next := cloneEvent(ev[i])
-				next["resolved"] = map[string]any{"optionId": e["optionId"], "auto": e["auto"]}
-				ev[i] = next
-				return ev
-			}
-		}
-		return ev
-	}
-	return append(ev, e)
+	st := streamCompactState{tailIdx: -1, mutableIdx: -1}
+	ev = st.compact(ev, e, true)
+	st.materialize(ev)
+	return ev
 }
 
 // ------------------------------------------------------------ runtime state
@@ -986,9 +966,22 @@ type spaceInvoke struct {
 	instruction  string
 	extraBlocks  []Block
 	hop          int
+	chainID      string
 	batchID      string
 	dispatchedBy string
 	triggerSeq   int64
+	// expectedCancelGen prevents stale orchestration from running after a
+	// session-wide cancel, including when the request waited in the queue.
+	expectedCancelGen int
+}
+
+// spaceHandoff is one space_wake request made by a running member. It is
+// consumed when that run ends (or immediately if the run already finished).
+type spaceHandoff struct {
+	targetID   string
+	targetName string
+	reason     string
+	sent       bool
 }
 
 type spaceRun struct {
@@ -998,19 +991,25 @@ type spaceRun struct {
 	botID        string
 	botName      string
 	isLead       bool
-	source       string // mention | lead | dispatch | callback | summarize
+	source       string // mention | lead | dispatch | handoff | callback | summarize
 	task         string
 	hop          int
+	chainID      string
 	batchID      string
 	dispatchedBy string
 	startedAt    int64
+	endedAt      int64
+	endErr       string // turn_end error, replayed for late space_wake calls
 	textBuf      strings.Builder
 	toolCalls    int
+	// handoffs are space_wake requests made while this run was active.
+	handoffs map[string]*spaceHandoff
 	// Retry inputs snapshotted so a short-circuited empty turn can be
 	// re-invoked with the same instruction and prompt context.
 	triggerSeq  int64
 	extraBlocks []Block
 	cancelGen   int
+	cancelled   bool
 }
 
 type spaceDispatchResult struct {
@@ -1027,6 +1026,7 @@ type spaceDispatchBatch struct {
 	spaceID   string
 	sessionID string
 	hop       int
+	chainID   string
 	cancelGen int
 	results   map[string]*spaceDispatchResult // keyed by worker runID
 	order     []string
@@ -1036,6 +1036,10 @@ type spaceRuntime struct {
 	sessions  map[string]*spaceMemberSession // botID -> session (within one space session)
 	batches   map[string]*spaceDispatchBatch // batchID -> batch
 	cancelGen int
+	// chainWakes counts space_wake handoffs per user turn so one turn cannot
+	// fan out into an unbounded number of handoffs (linear chains are already
+	// capped by maxSpaceHops).
+	chainWakes map[string]int
 }
 
 // spaceRuntimeLocked returns (creating if needed) the runtime scoped to one
@@ -1047,8 +1051,9 @@ func (h *Host) spaceRuntimeLocked(runKey string) *spaceRuntime {
 	rt, ok := h.spaceRuntimes[runKey]
 	if !ok {
 		rt = &spaceRuntime{
-			sessions: map[string]*spaceMemberSession{},
-			batches:  map[string]*spaceDispatchBatch{},
+			sessions:   map[string]*spaceMemberSession{},
+			batches:    map[string]*spaceDispatchBatch{},
+			chainWakes: map[string]int{},
 		}
 		h.spaceRuntimes[runKey] = rt
 	}
@@ -1945,70 +1950,175 @@ type spaceMention struct {
 	BotName string `json:"botName"`
 }
 
-func parseSpaceMentions(text string, members []Bot) []spaceMention {
-	if !strings.Contains(text, "@") || len(members) == 0 {
+type spaceMentionHit struct {
+	// pos is a byte offset into the original text, not the lower-cased copy.
+	pos     int
+	mention spaceMention
+}
+
+func isASCIIString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasPrefixFoldASCII(s, lowerNeedle string) bool {
+	if len(s) < len(lowerNeedle) {
+		return false
+	}
+	for i := 0; i < len(lowerNeedle); i++ {
+		if asciiLowerByte(s[i]) != lowerNeedle[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// lowerSpaceString lower-cases s rune by rune with unicode.ToLower so candidate
+// matching agrees with lowerSpaceText even for runes like 'İ' where
+// strings.ToLower emits a multi-rune decomposition.
+func lowerSpaceString(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+// lowerSpaceText lower-cases text rune by rune and returns, for every byte
+// offset in the lower-cased string, the byte offset of its source rune in text.
+// unicode.ToLower can change byte lengths ("Ⱥ" → "ⱥ"), so hits matched in the
+// lower-cased string must be mapped back before they slice the original text.
+func lowerSpaceText(text string) (string, []int) {
+	var b strings.Builder
+	b.Grow(len(text))
+	offsets := make([]int, 0, len(text)+1)
+	for i := 0; i < len(text); {
+		r, w := utf8.DecodeRuneInString(text[i:])
+		from := b.Len()
+		b.WriteRune(unicode.ToLower(r))
+		for at := from; at < b.Len(); at++ {
+			offsets = append(offsets, i)
+		}
+		i += w
+	}
+	return b.String(), append(offsets, len(text))
+}
+
+func isMentionWordLeft(b byte) bool {
+	b = asciiLowerByte(b)
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isMentionWordRight(b byte) bool {
+	b = asciiLowerByte(b)
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+func findSpaceMentions(text string, members []Bot) []spaceMentionHit {
+	firstAt := strings.IndexByte(text, '@')
+	if firstAt < 0 || len(members) == 0 {
 		return nil
 	}
+
 	// Sort longest name first so "@前端架构师" wins over "@前端".
 	sorted := append([]Bot(nil), members...)
 	sort.Slice(sorted, func(i, j int) bool {
-		return len([]rune(sorted[i].Name)) > len([]rune(sorted[j].Name))
+		return utf8.RuneCountInString(sorted[i].Name) > utf8.RuneCountInString(sorted[j].Name)
 	})
 
-	lowerText := strings.ToLower(text)
-	consumed := make([]bool, len(lowerText))
-	seen := map[string]bool{}
-	type hit struct {
-		pos int
-		m   spaceMention
+	type span struct{ start, end int }
+	overlaps := func(spans []span, start, end int) bool {
+		for _, sp := range spans {
+			if start < sp.end && sp.start < end {
+				return true
+			}
+		}
+		return false
 	}
-	var hits []hit
+
+	ascii := isASCIIString(text)
+	searchText := text
+	var offsets []int
+	if !ascii {
+		searchText, offsets = lowerSpaceText(text)
+	}
+
+	// Collect '@' byte offsets once via SIMD IndexByte instead of scanning the
+	// entire text 2*len(members) times.
+	var atPositions [16]int
+	ats := atPositions[:0]
+	for pos := strings.IndexByte(searchText, '@'); pos >= 0; {
+		ats = append(ats, pos)
+		next := strings.IndexByte(searchText[pos+1:], '@')
+		if next < 0 {
+			break
+		}
+		pos += 1 + next
+	}
+
+	var used []span
+	seen := make(map[string]bool, len(sorted))
+	var hits []spaceMentionHit
 
 	for _, b := range sorted {
 		if seen[b.ID] {
 			continue
 		}
-		candidates := []string{strings.ToLower(strings.TrimSpace(b.Name)), strings.ToLower(b.ID)}
+		candidates := [2]string{lowerSpaceString(strings.TrimSpace(b.Name)), lowerSpaceString(b.ID)}
 		for _, cand := range candidates {
 			if cand == "" {
 				continue
 			}
-			needle := "@" + cand
-			idx := 0
-			for {
-				pos := strings.Index(lowerText[idx:], needle)
-				if pos < 0 {
-					break
+			candASCII := ascii && isASCIIString(cand)
+			if ascii && !candASCII {
+				continue
+			}
+			for _, abs := range ats {
+				end := abs + 1 + len(cand)
+				if end > len(searchText) {
+					continue
 				}
-				abs := idx + pos
-				end := abs + len(needle)
-				overlap := false
-				for k := abs; k < end; k++ {
-					if consumed[k] {
-						overlap = true
-						break
-					}
+				if abs > 0 && isMentionWordLeft(searchText[abs-1]) {
+					continue
 				}
-				// Ensure '@' is at start or preceded by whitespace/punctuation (not email like foo@bar).
-				validLeft := abs == 0
-				if !validLeft {
-					prev := lowerText[abs-1]
-					validLeft = !((prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_')
+				if end < len(searchText) && isMentionWordRight(searchText[end]) {
+					continue
 				}
-				validRight := end >= len(lowerText)
-				if !validRight {
-					next := lowerText[end]
-					validRight = !((next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') || next == '_' || next == '-')
+				var matched bool
+				if candASCII {
+					matched = hasPrefixFoldASCII(searchText[abs+1:], cand)
+				} else {
+					matched = strings.HasPrefix(searchText[abs+1:], cand)
 				}
-				if !overlap && validLeft && validRight {
-					for k := abs; k < end; k++ {
-						consumed[k] = true
-					}
-					seen[b.ID] = true
-					hits = append(hits, hit{pos: abs, m: spaceMention{BotID: b.ID, BotName: b.Name}})
-					break
+				if !matched || overlaps(used, abs, end) {
+					continue
 				}
-				idx = abs + len(needle)
+				used = append(used, span{start: abs, end: end})
+				seen[b.ID] = true
+				origPos := abs
+				if offsets != nil {
+					origPos = offsets[abs]
+				}
+				hits = append(hits, spaceMentionHit{
+					pos: origPos,
+					mention: spaceMention{
+						BotID:   b.ID,
+						BotName: b.Name,
+					},
+				})
+				break
 			}
 			if seen[b.ID] {
 				break
@@ -2016,11 +2126,32 @@ func parseSpaceMentions(text string, members []Bot) []spaceMention {
 		}
 	}
 	sort.Slice(hits, func(i, j int) bool { return hits[i].pos < hits[j].pos })
+	return hits
+}
+
+func parseSpaceMentions(text string, members []Bot) []spaceMention {
+	hits := findSpaceMentions(text, members)
+	if len(hits) == 0 {
+		return nil
+	}
 	out := make([]spaceMention, 0, len(hits))
-	for _, h := range hits {
-		out = append(out, h.m)
+	for _, hit := range hits {
+		out = append(out, hit.mention)
 	}
 	return out
+}
+
+func (h *Host) spaceMentionables(sp Space) []Bot {
+	mentionables := make([]Bot, 0, len(sp.MemberBotIDs)+1)
+	if leaderBot, _, _, ok := h.resolveSpaceActor(sp, spaceLeaderBotID); ok {
+		mentionables = append(mentionables, leaderBot)
+	}
+	for _, id := range sp.MemberBotIDs {
+		if b, ok := h.botByID(id); ok {
+			mentionables = append(mentionables, b)
+		}
+	}
+	return mentionables
 }
 
 type spaceDispatchItem struct {
@@ -2028,20 +2159,302 @@ type spaceDispatchItem struct {
 	Task string `json:"task"`
 }
 
-var dispatchBlockRe = regexp.MustCompile(`(?is)<dispatch>\s*(?:` + "```" + `(?:json)?\s*)?([\s\S]*?)(?:\s*` + "```" + `)?\s*</dispatch>`)
+const (
+	dispatchOpenTag  = "<dispatch>"
+	dispatchCloseTag = "</dispatch>"
+)
+
+func indexASCIITag(text, lowerTag string) int {
+	n := len(lowerTag)
+	for off := 0; off+n <= len(text); {
+		rel := strings.IndexByte(text[off:], '<')
+		if rel < 0 {
+			return -1
+		}
+		pos := off + rel
+		if pos+n > len(text) {
+			return -1
+		}
+		if hasPrefixFoldASCII(text[pos:], lowerTag) {
+			return pos
+		}
+		off = pos + 1
+	}
+	return -1
+}
+
+type spaceDispatchBlock struct {
+	start        int
+	contentStart int
+	contentEnd   int
+	end          int
+	closed       bool
+}
+
+// spaceDispatchBlocks finds complete blocks plus recoverable ones whose closing
+// tag is missing. A block is recognized by a leading JSON object/array payload
+// (optionally inside a ```json fence); prose such as "先不输出 `<dispatch>`"
+// stays untouched. Scanning is positional, so a literal "<dispatch>" inside a
+// JSON task string cannot split the surrounding block.
+func spaceDispatchBlocks(text string) []spaceDispatchBlock {
+	first := indexASCIITag(text, dispatchOpenTag)
+	if first < 0 {
+		return nil
+	}
+	var opensBuf [8]int
+	opens := append(opensBuf[:0], first)
+	for off := first + len(dispatchOpenTag); off+len(dispatchOpenTag) <= len(text); {
+		rel := indexASCIITag(text[off:], dispatchOpenTag)
+		if rel < 0 {
+			break
+		}
+		pos := off + rel
+		opens = append(opens, pos)
+		off = pos + len(dispatchOpenTag)
+	}
+
+	blocks := make([]spaceDispatchBlock, 0, len(opens))
+	consumed := 0
+	for i, start := range opens {
+		if start < consumed {
+			continue
+		}
+		tagEnd := start + len(dispatchOpenTag)
+		contentStart, jsonEnd := dispatchPayloadSpan(text, tagEnd)
+		if jsonEnd > 0 {
+			after := skipDispatchSuffix(text, jsonEnd)
+			limit, trailingOpen := nextDispatchOpen(opens, i+1, after, len(text))
+			if closePos := indexASCIITag(text[after:limit], dispatchCloseTag); closePos >= 0 {
+				contentEnd := jsonEnd
+				if closePos != 0 {
+					// Extra content between the payload and the closing tag would
+					// be silently dropped; keep it in the payload so it reports
+					// as malformed instead.
+					contentEnd = after + closePos
+				}
+				end := after + closePos + len(dispatchCloseTag)
+				blocks = append(blocks, spaceDispatchBlock{
+					start:        start,
+					contentStart: contentStart,
+					contentEnd:   contentEnd,
+					end:          end,
+					closed:       true,
+				})
+				consumed = end
+				continue
+			}
+			// No closing tag. Back-to-back blocks are recovered when only
+			// whitespace separates them from the next opening tag. A trailing
+			// block is always recovered, except that prose after it only counts
+			// when the tag starts its line; an inline JSON example such as
+			// "不要输出 <dispatch>{"to":...} 而是直接回复" stays prose.
+			rest := skipDispatchSpace(text, after)
+			if trailingOpen {
+				if rest != limit {
+					continue
+				}
+			} else if rest != len(text) && !dispatchAtLineStart(text, start) {
+				continue
+			}
+			blocks = append(blocks, spaceDispatchBlock{
+				start:        start,
+				contentStart: contentStart,
+				contentEnd:   jsonEnd,
+				end:          after,
+			})
+			consumed = after
+			continue
+		}
+		// Payload is not a balanced JSON value: keep closed-block detection for
+		// malformed payloads, and recover a trailing JSON-looking block so the
+		// host can warn instead of silently dropping it.
+		limit, _ := nextDispatchOpen(opens, i+1, tagEnd, len(text))
+		if closePos := indexASCIITag(text[tagEnd:limit], dispatchCloseTag); closePos >= 0 {
+			end := tagEnd + closePos + len(dispatchCloseTag)
+			blocks = append(blocks, spaceDispatchBlock{
+				start:        start,
+				contentStart: tagEnd,
+				contentEnd:   tagEnd + closePos,
+				end:          end,
+				closed:       true,
+			})
+			consumed = end
+			continue
+		}
+		// Recover only a line-leading truncated payload; an inline mention such
+		// as "不要输出 <dispatch>{示例 而是直接回复" is prose and must keep its
+		// trailing text.
+		if i == len(opens)-1 && dispatchAtLineStart(text, start) && looksLikeDispatchPayload(text[tagEnd:]) {
+			blocks = append(blocks, spaceDispatchBlock{
+				start:        start,
+				contentStart: tagEnd,
+				contentEnd:   len(text),
+				end:          len(text),
+			})
+			consumed = len(text)
+		}
+	}
+	return blocks
+}
+
+// dispatchPayloadSpan skips an optional ```json fence and returns the payload
+// start plus the end (exclusive) of the balanced JSON value at that position.
+// jsonEnd is 0 when no balanced JSON value starts there.
+func dispatchPayloadSpan(text string, from int) (contentStart, jsonEnd int) {
+	i := skipDispatchSpace(text, from)
+	if strings.HasPrefix(text[i:], "```") {
+		i = skipDispatchSpace(text, i+3)
+		if len(text)-i >= 4 && strings.EqualFold(text[i:i+4], "json") {
+			i = skipDispatchSpace(text, i+4)
+		}
+	}
+	if i >= len(text) || (text[i] != '[' && text[i] != '{') {
+		return i, 0
+	}
+	end := jsonValueEnd(text, i)
+	if end < 0 {
+		return i, 0
+	}
+	return i, end
+}
+
+// skipDispatchSuffix skips whitespace and an optional closing code fence after
+// a payload so the closing tag can be matched directly.
+func skipDispatchSuffix(text string, i int) int {
+	i = skipDispatchSpace(text, i)
+	if strings.HasPrefix(text[i:], "```") {
+		i = skipDispatchSpace(text, i+3)
+	}
+	return i
+}
+
+// dispatchAtLineStart reports whether only indentation precedes i on its line.
+func dispatchAtLineStart(text string, i int) bool {
+	for i > 0 {
+		r, size := utf8.DecodeLastRuneInString(text[:i])
+		switch {
+		case r == '\n' || r == '\r':
+			return true
+		case isDispatchSpace(r):
+			i -= size
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isDispatchSpace is kept explicit so the Go and TypeScript scanners agree.
+// Full-width and no-break spaces are common in Chinese agent output.
+func isDispatchSpace(r rune) bool {
+	switch r {
+	case ' ', '\t', '\r', '\n', '\u00a0', '\u3000':
+		return true
+	}
+	return false
+}
+
+func skipDispatchSpace(text string, i int) int {
+	for i < len(text) {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		if !isDispatchSpace(r) {
+			return i
+		}
+		i += size
+	}
+	return i
+}
+
+// jsonValueEnd returns the index just past the balanced JSON object/array that
+// starts at i, or -1 when the brackets never balance or mismatch (e.g. "{]").
+// String escapes and matching delimiter types are tracked; json.Unmarshal still
+// validates the full JSON grammar.
+func jsonValueEnd(text string, i int) int {
+	var stackBuf [32]byte
+	stack := stackBuf[:0]
+	inString := false
+	escaped := false
+	for ; i < len(text); i++ {
+		c := text[i]
+		if inString {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '{':
+			stack = append(stack, '}')
+		case '[':
+			stack = append(stack, ']')
+		case '}', ']':
+			if len(stack) == 0 || stack[len(stack)-1] != c {
+				return -1
+			}
+			stack = stack[:len(stack)-1]
+			if len(stack) == 0 {
+				return i + 1
+			}
+		}
+	}
+	return -1
+}
+
+// nextDispatchOpen returns the first opening tag at or after at. When there is
+// none, limit is end and trailingOpen is false.
+func nextDispatchOpen(opens []int, from, at, end int) (limit int, trailingOpen bool) {
+	for _, pos := range opens[from:] {
+		if pos >= at {
+			return pos, true
+		}
+	}
+	return end, false
+}
+
+func trimDispatchSpace(s string) string {
+	return strings.TrimFunc(s, isDispatchSpace)
+}
+
+func normalizeDispatchBlock(raw string) string {
+	raw = trimDispatchSpace(raw)
+	if strings.HasPrefix(raw, "```") {
+		raw = trimDispatchSpace(raw[3:])
+		if len(raw) >= 4 && strings.EqualFold(raw[:4], "json") {
+			raw = trimDispatchSpace(raw[4:])
+		}
+	}
+	if strings.HasSuffix(raw, "```") {
+		raw = trimDispatchSpace(raw[:len(raw)-3])
+	}
+	return raw
+}
+
+func looksLikeDispatchPayload(raw string) bool {
+	raw = normalizeDispatchBlock(raw)
+	return strings.HasPrefix(raw, "[") || strings.HasPrefix(raw, "{")
+}
 
 // spaceDispatchDiag explains why a Lead's dispatch blocks produced no (or
 // fewer) runnable tasks, so the host can surface failures instead of dropping
 // them silently.
 type spaceDispatchDiag struct {
-	blocks         int      // number of <dispatch> blocks found in the output
-	invalidTargets []string // targets that did not resolve to a space member
+	blocks          int      // number of parsed <dispatch> blocks (prose mentions excluded)
+	unclosedBlocks  int      // blocks missing </dispatch>
+	malformedBlocks int      // blocks whose payload is not valid JSON
+	invalidTargets  []string // targets that did not resolve to a space member
 }
 
 func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchItem, spaceDispatchDiag) {
-	matches := dispatchBlockRe.FindAllStringSubmatch(text, -1)
-	diag := spaceDispatchDiag{blocks: len(matches)}
-	if len(matches) == 0 {
+	blocks := spaceDispatchBlocks(text)
+	diag := spaceDispatchDiag{blocks: len(blocks)}
+	if len(blocks) == 0 {
 		return nil, diag
 	}
 	memberSet := map[string]bool{}
@@ -2056,12 +2469,13 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 	}
 
 	var out []spaceDispatchItem
-	for _, m := range matches {
-		if len(m) < 2 {
-			continue
+	for _, block := range blocks {
+		if !block.closed {
+			diag.unclosedBlocks++
 		}
-		raw := strings.TrimSpace(m[1])
+		raw := normalizeDispatchBlock(text[block.contentStart:block.contentEnd])
 		if raw == "" {
+			diag.malformedBlocks++
 			continue
 		}
 		var items []spaceDispatchItem
@@ -2070,6 +2484,7 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 			if err2 := json.Unmarshal([]byte(raw), &single); err2 == nil && single.To != "" {
 				items = []spaceDispatchItem{single}
 			} else {
+				diag.malformedBlocks++
 				continue
 			}
 		}
@@ -2098,8 +2513,28 @@ func parseSpaceDispatches(text string, sp Space, bots []Bot) ([]spaceDispatchIte
 	return out, diag
 }
 
+func trimOuterSpace(s string) string {
+	return strings.TrimFunc(s, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '\ufeff'
+	})
+}
+
 func stripSpaceDispatchBlocks(text string) string {
-	return strings.TrimSpace(dispatchBlockRe.ReplaceAllString(text, ""))
+	blocks := spaceDispatchBlocks(text)
+	if len(blocks) == 0 {
+		return trimOuterSpace(text)
+	}
+	var cleaned strings.Builder
+	last := 0
+	for _, block := range blocks {
+		if block.start < last {
+			continue
+		}
+		cleaned.WriteString(text[last:block.start])
+		last = block.end
+	}
+	cleaned.WriteString(text[last:])
+	return trimOuterSpace(cleaned.String())
 }
 
 // ------------------------------------------------------------ prompt & lazy hash sync
@@ -2111,7 +2546,6 @@ func extractRecentSpaceDigest(events []Event, afterSeq, beforeSeq int64, maxItem
 	}
 	// Group final bot text by runId for events after afterSeq (and strictly before beforeSeq if > 0).
 	botTexts := map[string]*strings.Builder{}
-	botNames := map[string]string{}
 	var order []struct {
 		kind  string
 		key   string
@@ -2131,12 +2565,23 @@ func extractRecentSpaceDigest(events []Event, afterSeq, beforeSeq int64, maxItem
 		t, _ := e["type"].(string)
 		switch t {
 		case "user_message":
-			blocks, _ := e["blocks"].([]any)
 			var txt strings.Builder
-			for _, raw := range blocks {
-				if bm, ok := raw.(map[string]any); ok && bm["type"] == "text" {
+			appendBlockText := func(bm map[string]any) {
+				if bm["type"] == "text" {
 					if s, _ := bm["text"].(string); s != "" {
 						txt.WriteString(s)
+					}
+				}
+			}
+			switch blocks := e["blocks"].(type) {
+			case []Block:
+				for _, bm := range blocks {
+					appendBlockText(bm)
+				}
+			case []any:
+				for _, raw := range blocks {
+					if bm, ok := raw.(map[string]any); ok {
+						appendBlockText(bm)
 					}
 				}
 			}
@@ -2151,7 +2596,6 @@ func extractRecentSpaceDigest(events []Event, afterSeq, beforeSeq int64, maxItem
 			bname, _ := e["botName"].(string)
 			if rid != "" && !seenRun[rid] {
 				seenRun[rid] = true
-				botNames[rid] = bname
 				botTexts[rid] = &strings.Builder{}
 				order = append(order, struct {
 					kind, key, text, label string
@@ -2230,6 +2674,7 @@ func spaceRulesText(sp Space, sf SpaceFiles, bf BotFiles, isLead, isDedicatedLea
 			b.WriteString("- 派发协议：确认需求清晰后，在回复**最末尾**附一个派发块（之后不要再输出任何文字），系统会唤醒对应成员执行并在完成后回传给你：\n")
 			b.WriteString("<dispatch>\n[{\"to\": \"<成员名称或botId>\", \"task\": \"清晰具体的子任务说明，带必要的上下文与验收标准\"}]\n</dispatch>\n")
 			b.WriteString("- `to` 必须逐字使用花名册中的成员名称或 botId，JSON 必须合法；无前后依赖的独立子任务才放在同一个派发块里并行。\n")
+			b.WriteString("- 需要单个成员接手时，调用 `space_wake` 工具（目标用花名册中的 botId）；多任务并行仍用 `<dispatch>`。正文里的 `@名字` 只用于展示，不会唤醒任何人。\n")
 			b.WriteString("- 收到成员回传后，整理简明要点并 `@你` 确认下一步，不要擅自连跳替用户拍板。\n")
 		}
 		b.WriteString(fmt.Sprintf("- **长产物优先落盘**：正式长交付物（剧本、设计方案、长文档等）优先写入空间目录（如 `outputs/` 下的 `.md` 文件），群聊里只发核心结论与相对文件链接（如 `[方案 v1](outputs/plan-v1.md)`），避免刷屏与截断。\n"))
@@ -2242,6 +2687,7 @@ func spaceRulesText(sp Space, sf SpaceFiles, bf BotFiles, isLead, isDedicatedLea
 		b.WriteString("- 不要替用户做超出指派范围的重大假设；如发现关键歧义或需要用户拍板，请在回复中显式 `@你` 说明。\n")
 		b.WriteString("- **长产物优先落盘**：超过 500 字的正式交付物（剧本、方案、大纲、长文档等）优先写入空间目录（如 `outputs/` 下的 `.md` 文件），群聊回复里给出精简摘要与相对文件链接即可。\n")
 		b.WriteString("- 不要输出 `<dispatch>` 派发块（任务调度由超管负责）。\n")
+		b.WriteString("- 需要超管或其他成员接手时，必须调用 `space_wake` 工具（目标用花名册中的 botId），并在 reason 里说明要对方做什么；正文里的 `@名字` 只用于展示，不会唤醒任何人。\n")
 		b.WriteString(fmt.Sprintf("- 群共享记忆（只读参考）：`%s`，请不要直接修改群共享记忆，关键结论在回复中汇报给超管即可。\n", sf.MemoryPath))
 		b.WriteString(fmt.Sprintf("- 如需记录个人偏好/经验，可更新你自己的个人记忆：`%s`。\n", bf.MemoryPath))
 	}
@@ -2369,6 +2815,12 @@ func buildSpaceMemberPrompt(
 		b.WriteString("【用户向协作空间发来了新消息，你是超管。严禁替用户做决定或脑补默认设定：如果需求有未明确的关键选项/风格/方向，先用 @你 给出简明选项让用户拍板（不要输出 <dispatch>）；只有在需求已明确时，才在群聊里说明分工并在末尾用 <dispatch> 派发给成员】\n")
 	case "dispatch":
 		b.WriteString("【Lead Agent 向你派发了协作任务】\n")
+	case "handoff":
+		if isLead {
+			b.WriteString("【成员通过 space_wake 把任务移交给你；请处理它的汇报并决定下一步，需要用户拍板时 @你，非必要不要重新派发】\n")
+		} else {
+			b.WriteString("【有人（超管或其他成员）通过 space_wake 把任务移交给你；请按它的说明接手，完成后视需要继续移交或汇报给超管】\n")
+		}
 	case "callback":
 		b.WriteString("【成员协作结果已回报，请你汇总并决定直接回复用户或继续下一步】\n")
 	case "summarize":
@@ -2534,6 +2986,18 @@ func (h *Host) closeSpaceMemberSession(spaceID, sessionID, botID string) {
 
 var spaceDefaultSessionNameRe = regexp.MustCompile(`^会话 \d+$`)
 
+func spaceAttachmentFallbackPreview(extraBlocks []Block) string {
+	if len(extraBlocks) == 0 {
+		return ""
+	}
+	for _, b := range extraBlocks {
+		if b["type"] != "image" {
+			return "[附件消息]"
+		}
+	}
+	return "[图片消息]"
+}
+
 func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, blocks []Block) error {
 	sp, ok := h.spaces.get(spaceID)
 	if !ok {
@@ -2561,16 +3025,7 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 	}
 	text := strings.TrimSpace(strings.Join(textParts, "\n"))
 
-	mentionables := make([]Bot, 0, len(sp.MemberBotIDs)+1)
-	if leaderBot, _, _, lok := h.resolveSpaceActor(sp, spaceLeaderBotID); lok {
-		mentionables = append(mentionables, leaderBot)
-	}
-	for _, id := range sp.MemberBotIDs {
-		if b, ok := h.botByID(id); ok {
-			mentionables = append(mentionables, b)
-		}
-	}
-	mentions := parseSpaceMentions(text, mentionables)
+	mentions := parseSpaceMentions(text, h.spaceMentionables(sp))
 
 	userEv := Event{
 		"type":   "user_message",
@@ -2592,8 +3047,8 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 
 	// Auto-name a default-named session from its first user message and stamp its preview immediately.
 	preview := oneLine(text, 80)
-	if preview == "" && len(extraBlocks) > 0 {
-		preview = "[图片消息]"
+	if preview == "" {
+		preview = spaceAttachmentFallbackPreview(extraBlocks)
 	}
 	if spaceDefaultSessionNameRe.MatchString(sess.Name) {
 		if title := cleanTitle(text, 120); title != "" {
@@ -2614,11 +3069,13 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 	h.pushSpaceMeta(updated)
 
 	// Routing: explicit @ mentions go directly to mentioned actors; otherwise default to Leader Agent.
+	// One user message owns one wake chain, shared by every actor it starts.
+	chainID := "chain-" + newID()
 	if len(mentions) > 0 {
 		for _, m := range mentions {
 			targetID := m.BotID
 			h.goSpaceBot(func() {
-				h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, targetID, "run-"+newID(), "mention", text, extraBlocks, 0, "", "", msgSeq)
+				h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, targetID, "run-"+newID(), "mention", text, extraBlocks, 0, "", "", msgSeq, currentSpaceCancelGen, chainID)
 			})
 		}
 		return nil
@@ -2629,7 +3086,7 @@ func (h *Host) sendSpaceMessage(ctx context.Context, spaceID, sessionID string, 
 		return errors.New("协作空间没有可用的 Leader Agent")
 	}
 	h.goSpaceBot(func() {
-		h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, leadID, "run-"+newID(), "lead", text, extraBlocks, 0, "", "", msgSeq)
+		h.invokeSpaceBot(context.WithoutCancel(ctx), spaceID, sessionID, leadID, "run-"+newID(), "lead", text, extraBlocks, 0, "", "", msgSeq, currentSpaceCancelGen, chainID)
 	})
 	return nil
 }
@@ -2666,6 +3123,8 @@ func (h *Host) invokeSpaceBot(
 	hop int,
 	batchID, dispatchedBy string,
 	triggerSeq int64,
+	expectedCancelGen int,
+	chainID string,
 ) {
 	sp, ok := h.spaces.get(spaceID)
 	if !ok {
@@ -2673,6 +3132,9 @@ func (h *Host) invokeSpaceBot(
 	}
 	if runID == "" {
 		runID = "run-" + newID()
+	}
+	if chainID == "" {
+		chainID = "chain-" + newID()
 	}
 	runKey := spaceRunKey(spaceID, sessionID)
 	bot, isLead, isDedicatedLeader, ok := h.resolveSpaceActor(sp, botID)
@@ -2707,6 +3169,13 @@ func (h *Host) invokeSpaceBot(
 	// survive an ongoing turn.
 	h.spaceMu.Lock()
 	rt := h.spaceRuntimeLocked(runKey)
+	if expectedCancelGen != currentSpaceCancelGen && rt.cancelGen != expectedCancelGen {
+		h.spaceMu.Unlock()
+		// The queue entry was already popped by pumpSpaceQueue; keep the next
+		// one moving instead of wedging the member on a stale generation.
+		h.pumpSpaceQueue(spaceID, sessionID, botID)
+		return
+	}
 	cancelGen := rt.cancelGen
 	sess := rt.sessions[botID]
 	if sess != nil && (sess.activeRun != nil || sess.connecting != nil || sess.status == "running") {
@@ -2722,17 +3191,19 @@ func (h *Host) invokeSpaceBot(
 			return
 		}
 		sess.queue = append(sess.queue, &spaceInvoke{
-			spaceID:      spaceID,
-			sessionID:    sessionID,
-			botID:        botID,
-			runID:        runID,
-			source:       source,
-			instruction:  instruction,
-			extraBlocks:  extraBlocks,
-			hop:          hop,
-			batchID:      batchID,
-			dispatchedBy: dispatchedBy,
-			triggerSeq:   triggerSeq,
+			spaceID:           spaceID,
+			sessionID:         sessionID,
+			botID:             botID,
+			runID:             runID,
+			source:            source,
+			instruction:       instruction,
+			extraBlocks:       extraBlocks,
+			hop:               hop,
+			chainID:           chainID,
+			batchID:           batchID,
+			dispatchedBy:      dispatchedBy,
+			triggerSeq:        triggerSeq,
+			expectedCancelGen: expectedCancelGen,
 		})
 		h.spaceMu.Unlock()
 		h.emitSpace(runKey, Event{
@@ -2853,12 +3324,14 @@ func (h *Host) invokeSpaceBot(
 		source:       source,
 		task:         instruction,
 		hop:          hop,
+		chainID:      chainID,
 		batchID:      batchID,
 		dispatchedBy: dispatchedBy,
 		startedAt:    now(),
 		triggerSeq:   triggerSeq,
 		extraBlocks:  extraBlocks,
 		cancelGen:    cancelGen,
+		handoffs:     map[string]*spaceHandoff{},
 	}
 
 	// Settle the connect result and register the run in ONE critical section so
@@ -2927,7 +3400,7 @@ func (h *Host) invokeSpaceBot(
 		"source":    source,
 		"t":         run.startedAt,
 	}
-	if source == "dispatch" {
+	if source == "dispatch" || source == "handoff" {
 		startEv["task"] = oneLine(instruction, 140)
 		startEv["dispatchedBy"] = dispatchedBy
 	}
@@ -3050,9 +3523,12 @@ func (h *Host) spaceAgentEvents(spaceID, sessionID, botID string, events []Event
 
 func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	runKey := spaceRunKey(spaceID, sessionID)
+	stopReason, _ := turnEnd["stopReason"].(string)
+	errMsg, _ := turnEnd["error"].(string)
 	h.spaceMu.Lock()
 	rt := h.spaceRuntimes[runKey]
 	var run *spaceRun
+	var handoffs []*spaceHandoff
 	curCancelGen := 0
 	if rt != nil {
 		curCancelGen = rt.cancelGen
@@ -3060,7 +3536,21 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 			run = sess.activeRun
 			sess.activeRun = nil
 			if run != nil {
+				run.endedAt = now()
+				run.endErr = errMsg
+				if stopReason == "cancelled" || run.cancelGen != curCancelGen {
+					run.cancelled = true
+				}
 				sess.lastRun = run
+				// Consume every space_wake accepted during this run in the same
+				// critical section that retires it, so a concurrent late tool
+				// call can never wake the target twice.
+				for _, ho := range run.handoffs {
+					if !ho.sent {
+						ho.sent = true
+						handoffs = append(handoffs, ho)
+					}
+				}
 			}
 			if sess.status == "running" {
 				sess.status = "ready"
@@ -3079,8 +3569,6 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 		return
 	}
 
-	stopReason, _ := turnEnd["stopReason"].(string)
-	errMsg, _ := turnEnd["error"].(string)
 	durationMs := int64(0)
 	if run.startedAt > 0 {
 		durationMs = now() - run.startedAt
@@ -3134,8 +3622,9 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	}
 	h.pushSpaceLive(spaceID, sessionID)
 
-	// If cancelled globally, do not orchestrate further hops.
+	// If cancelled globally or manually stopped, do not orchestrate further hops.
 	if run.cancelGen != curCancelGen || stopReason == "cancelled" {
+		h.pumpSpaceQueue(spaceID, sessionID, botID)
 		return
 	}
 
@@ -3147,7 +3636,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	// reply never shows up.
 	if stopReason == "end_turn" && errMsg == "" && run.textBuf.Len() == 0 && run.toolCalls == 0 &&
 		durationMs > 0 && durationMs < 5_000 && run.batchID == "" &&
-		(run.source == "mention" || run.source == "lead") {
+		(run.source == "mention" || run.source == "lead" || run.source == "handoff") {
 		endAt := now()
 		h.emitSpace(runKey, Event{
 			"type":  "notice",
@@ -3166,13 +3655,54 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 		return
 	}
 
+	// Parse Lead dispatches before launching handoffs: a target that is woken
+	// through space_wake may also appear in <dispatch>, and its structured task
+	// must be merged into the handoff instead of being silently dropped.
+	sp, spOK := h.spaces.get(spaceID)
+	var dispatches []spaceDispatchItem
+	var diag spaceDispatchDiag
+	wantDispatch := run.isLead && stopReason == "end_turn"
+	if wantDispatch && spOK {
+		dispatches, diag = parseSpaceDispatches(rawOutput, sp, h.getSettings().Bots)
+	}
+
+	// space_wake is an explicit tool call, so hand off regardless of how the
+	// turn ended (max_tokens included). Cancelled/stale runs returned above and
+	// never reach this point. Batch workers report through completeBatchWorker.
+	wokenTargets := map[string]bool{}
+	if len(handoffs) > 0 && spOK {
+		mergedTasks := map[string][]string{}
+		for _, d := range dispatches {
+			mergedTasks[d.To] = append(mergedTasks[d.To], d.Task)
+		}
+		for _, ho := range handoffs {
+			target, ok := h.resolveSpaceWakeTarget(sp, ho.targetID)
+			if !ok {
+				h.emitSpace(runKey, Event{
+					"type":  "notice",
+					"level": "warn",
+					"text":  fmt.Sprintf("space_wake 目标「%s」已不是本空间成员，移交已忽略", ho.targetName),
+					"t":     now(),
+				})
+				continue
+			}
+			wokenTargets[target.ID] = true
+			var extra strings.Builder
+			if tasks := mergedTasks[target.ID]; len(tasks) > 0 {
+				extra.WriteString("\n\n[同时派发的任务]\n")
+				for _, task := range tasks {
+					extra.WriteString("- " + task + "\n")
+				}
+			}
+			h.launchSpaceHandoff(run, ho, target, cleanOutput, errMsg, extra.String())
+		}
+	}
+
 	// 2) If this was Lead finishing cleanly, inspect for structured <dispatch> directives.
-	if run.isLead && stopReason == "end_turn" {
-		sp, ok := h.spaces.get(spaceID)
-		if !ok {
+	if wantDispatch {
+		if !spOK {
 			return
 		}
-		dispatches, diag := parseSpaceDispatches(rawOutput, sp, h.getSettings().Bots)
 		for _, name := range diag.invalidTargets {
 			h.emitSpace(runKey, Event{
 				"type":  "notice",
@@ -3181,12 +3711,42 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 				"t":     now(),
 			})
 		}
+		if diag.unclosedBlocks > 0 {
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("检测到 %d 个未闭合的 <dispatch> 派发块，已尝试容错解析；请 Leader 后续补全 </dispatch>", diag.unclosedBlocks),
+				"t":     now(),
+			})
+		}
+		if diag.malformedBlocks > 0 {
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  fmt.Sprintf("检测到 %d 个无法解析的 <dispatch> 派发块（JSON 不完整或格式错误），已忽略", diag.malformedBlocks),
+				"t":     now(),
+			})
+		}
+		if len(wokenTargets) > 0 && len(dispatches) > 0 {
+			filtered := dispatches[:0]
+			for _, d := range dispatches {
+				if wokenTargets[d.To] {
+					continue
+				}
+				filtered = append(filtered, d)
+			}
+			dispatches = filtered
+			if len(dispatches) == 0 {
+				h.pumpSpaceQueue(spaceID, sessionID, botID)
+				return
+			}
+		}
 		if len(dispatches) == 0 {
-			if diag.blocks > 0 {
+			if diag.blocks > 0 && diag.unclosedBlocks == 0 && diag.malformedBlocks == 0 {
 				h.emitSpace(runKey, Event{
 					"type":  "notice",
 					"level": "warn",
-					"text":  fmt.Sprintf("检测到 %d 个 <dispatch> 派发块，但未解析出有效任务：to 必须是成员名称或 botId、task 不能为空、JSON 需合法", diag.blocks),
+					"text":  fmt.Sprintf("检测到 %d 个 <dispatch> 派发块，但未解析出有效任务：to 必须是成员名称或 botId、task 不能为空", diag.blocks),
 					"t":     now(),
 				})
 			}
@@ -3215,6 +3775,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 			spaceID:   spaceID,
 			sessionID: sessionID,
 			hop:       run.hop + 1,
+			chainID:   run.chainID,
 			cancelGen: curCancelGen,
 			results:   map[string]*spaceDispatchResult{},
 		}
@@ -3276,6 +3837,8 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 					batchID,
 					run.botName,
 					seq,
+					curCancelGen,
+					run.chainID,
 				)
 			})
 		}
@@ -3319,7 +3882,7 @@ func (h *Host) scheduleSpaceEmptyRetry(run *spaceRun, endAt int64) {
 		h.pushSpaceLive(run.spaceID, run.sessionID)
 		h.goSpaceBot(func() {
 			h.invokeSpaceBot(context.Background(), run.spaceID, run.sessionID, run.botID, "run-"+newID(),
-				run.source, run.task, run.extraBlocks, run.hop, run.batchID, run.dispatchedBy, run.triggerSeq)
+				run.source, run.task, run.extraBlocks, run.hop, run.batchID, run.dispatchedBy, run.triggerSeq, run.cancelGen, run.chainID)
 		})
 	})
 }
@@ -3349,7 +3912,7 @@ func (h *Host) pumpSpaceQueue(spaceID, sessionID, botID string) {
 		return
 	}
 	h.goSpaceBot(func() {
-		h.invokeSpaceBot(context.Background(), next.spaceID, next.sessionID, next.botID, next.runID, next.source, next.instruction, next.extraBlocks, next.hop, next.batchID, next.dispatchedBy, next.triggerSeq)
+		h.invokeSpaceBot(context.Background(), next.spaceID, next.sessionID, next.botID, next.runID, next.source, next.instruction, next.extraBlocks, next.hop, next.batchID, next.dispatchedBy, next.triggerSeq, next.expectedCancelGen, next.chainID)
 	})
 }
 
@@ -3422,6 +3985,8 @@ func (h *Host) completeBatchWorker(spaceID, sessionID, batchID, runID, output, e
 		}
 	}
 	hop := b.hop
+	cancelGen := b.cancelGen
+	chainID := b.chainID
 	h.spaceMu.Unlock()
 
 	sp, ok := h.spaces.get(spaceID)
@@ -3448,7 +4013,7 @@ func (h *Host) completeBatchWorker(spaceID, sessionID, batchID, runID, output, e
 
 	seq := h.spaces.latestSeq(runKey)
 	h.goSpaceBot(func() {
-		h.invokeSpaceBot(context.Background(), spaceID, sessionID, leadID, "run-"+newID(), "callback", sb.String(), nil, hop, "", "", seq)
+		h.invokeSpaceBot(context.Background(), spaceID, sessionID, leadID, "run-"+newID(), "callback", sb.String(), nil, hop, "", "", seq, cancelGen, chainID)
 	})
 }
 
@@ -3462,9 +4027,21 @@ func (h *Host) spaceSessionClosed(spaceID, sessionID, botID, reason string) {
 	h.spaceMu.Lock()
 	rt := h.spaceRuntimes[runKey]
 	var run *spaceRun
+	var dropped []*spaceHandoff
 	if rt != nil {
 		if sess, ok := rt.sessions[botID]; ok {
 			run = sess.activeRun
+			if run != nil {
+				// The agent-side session is gone: accepted handoffs cannot run
+				// and late space_wake calls must not record new ones.
+				run.cancelled = true
+				for _, ho := range run.handoffs {
+					if !ho.sent {
+						ho.sent = true
+						dropped = append(dropped, ho)
+					}
+				}
+			}
 			if sess.connecting == nil {
 				delete(rt.sessions, botID)
 			}
@@ -3482,6 +4059,18 @@ func (h *Host) spaceSessionClosed(spaceID, sessionID, botID, reason string) {
 			"error":      msg,
 			"t":          now(),
 		})
+		if len(dropped) > 0 {
+			names := make([]string, 0, len(dropped))
+			for _, ho := range dropped {
+				names = append(names, "@"+ho.targetName)
+			}
+			h.emitSpace(runKey, Event{
+				"type":  "notice",
+				"level": "warn",
+				"text":  "成员会话中断，已受理的 space_wake 移交未执行：" + strings.Join(names, "、"),
+				"t":     now(),
+			})
+		}
 		if run.batchID != "" {
 			h.recordBatchFailure(spaceID, sessionID, run.batchID, run.runID, msg)
 		}

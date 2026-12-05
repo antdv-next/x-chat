@@ -259,18 +259,29 @@ func (r *spaceSessionRepository) append(events ...Event) ([]Event, error) {
 	}
 
 	touched := map[string]*spaceActiveItem{}
+	needsSync := false
 	for _, event := range stamped {
+		eventType := spaceEventType(event)
+		if isCriticalSpaceEvent(eventType) {
+			needsSync = true
+		}
+		wasActive := r.active[spaceEventItemID(event)] != nil
 		active, err := r.applyEventLocked(event)
 		if err != nil {
 			r.seq = baseSeq
 			return nil, err
 		}
 		if active != nil {
+			if !wasActive || active.locatorDirty {
+				needsSync = true
+			}
+			active.item.Shard = active.shardRef()
 			touched[active.item.ItemID] = active
 			r.dirtyItems[active.item.ItemID] = active
 		}
-		switch spaceEventType(event) {
+		switch eventType {
 		case "bot_run_end", "user_message", "notice", "agent_error":
+			needsSync = true
 			itemID := spaceEventItemID(event)
 			if active := r.active[itemID]; active != nil {
 				if active.file != nil {
@@ -289,11 +300,35 @@ func (r *spaceSessionRepository) append(events ...Event) ([]Event, error) {
 		r.manifest.LatestItemID = r.latestPage.Items[len(r.latestPage.Items)-1].ItemID
 	}
 	r.manifest.UpdatedAt = now()
-	if err := r.persistTouchedLocked(touched); err != nil {
-		r.markPersistenceErrorLocked(err)
-		return nil, err
+	if needsSync {
+		if err := r.persistTouchedLocked(r.dirtyItems); err != nil {
+			r.markPersistenceErrorLocked(err)
+			return nil, err
+		}
+		r.dirty = false
+		r.manifest.PersistenceError = ""
+		return stamped, nil
+	}
+	for _, active := range touched {
+		if err := r.upsertItemLocked(active.item); err != nil {
+			r.markPersistenceErrorLocked(err)
+			return nil, err
+		}
+	}
+	r.dirty = true
+	if r.store != nil {
+		r.store.schedule()
 	}
 	return stamped, nil
+}
+
+func isCriticalSpaceEvent(eventType string) bool {
+	switch eventType {
+	case "message_delta", "thought_delta", "tool_call", "tool_call_update", "plan":
+		return false
+	default:
+		return true
+	}
 }
 
 func (r *spaceSessionRepository) applyEventLocked(event Event) (*spaceActiveItem, error) {
@@ -692,8 +727,16 @@ func (r *spaceSessionRepository) close() error {
 	if r.closed {
 		return nil
 	}
-	r.closed = true
 	var first error
+	if r.dirty && r.manifest.StorageState == SpaceStorageV2 {
+		if err := r.persistTouchedLocked(r.dirtyItems); err != nil {
+			first = err
+		} else {
+			r.dirty = false
+			r.manifest.PersistenceError = ""
+		}
+	}
+	r.closed = true
 	for _, active := range r.active {
 		if active.file != nil {
 			if err := active.file.Close(); err != nil && first == nil {
@@ -1104,6 +1147,20 @@ func (r *spaceSessionRepository) persistLocatorLocked(item SpaceIndexItem) error
 }
 
 func (r *spaceSessionRepository) readLocator(itemID string) (spaceItemLocator, error) {
+	if active := r.active[itemID]; active != nil {
+		item := active.item
+		item.Shard = active.shardRef()
+		pageID := ""
+		if r.latestPage != nil {
+			pageID = r.latestPage.PageID
+		}
+		return spaceItemLocator{
+			SpaceID:   r.spaceID,
+			SessionID: r.sessionID,
+			PageID:    pageID,
+			Item:      item,
+		}, nil
+	}
 	var locator spaceItemLocator
 	full, err := resolveSpaceSessionPath(r.root, r.locatorPath(itemID))
 	if err != nil {
@@ -1242,6 +1299,9 @@ func (r *spaceSessionRepository) fullTranscript() ([]Event, error) {
 		}
 		pageID = page.NextPage
 	}
+	sort.SliceStable(events, func(i, j int) bool {
+		return eventSeq(events[i]) < eventSeq(events[j])
+	})
 	return events, nil
 }
 
@@ -1305,6 +1365,9 @@ func (r *spaceSessionRepository) recentEvents(afterSeq, beforeSeq int64, limit i
 	for i := len(chunks) - 1; i >= 0; i-- {
 		events = append(events, chunks[i]...)
 	}
+	sort.SliceStable(events, func(i, j int) bool {
+		return eventSeq(events[i]) < eventSeq(events[j])
+	})
 	return events, nil
 }
 
@@ -1773,13 +1836,14 @@ func foldSpaceRecord(events []Event, record spaceEventRecord) []Event {
 
 func mergeSpaceEvent(previous, update Event) Event {
 	merged := cloneSpaceEventValue(previous).(Event)
-	for key, value := range update {
-		if key == "seq" || key == "eventId" {
-			merged[key] = value
-		}
+	if id, ok := update["eventId"]; ok {
+		merged["eventId"] = id
 	}
 	switch spaceEventType(update) {
 	case "message_delta", "thought_delta":
+		if seq, ok := update["seq"]; ok {
+			merged["seq"] = seq
+		}
 		merged["text"] = spaceString(previous, "text") + spaceString(update, "text")
 	case "tool_call", "tool_call_update":
 		prevCall, _ := previous["toolCall"].(map[string]any)
@@ -1801,6 +1865,9 @@ func mergeSpaceEvent(previous, update Event) Event {
 	case "permission_resolved":
 		merged["resolved"] = map[string]any{"optionId": update["optionId"], "auto": update["auto"]}
 	default:
+		if seq, ok := update["seq"]; ok {
+			merged["seq"] = seq
+		}
 		for key, value := range update {
 			if key != "seq" && key != "eventId" {
 				merged[key] = value
@@ -1811,33 +1878,38 @@ func mergeSpaceEvent(previous, update Event) Event {
 }
 
 func writeSpaceAtomicDurable(filePath string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
+	parent := filepath.Dir(filePath)
+	if err := os.MkdirAll(parent, 0o700); err != nil {
 		return err
 	}
-	tmp := filePath + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	file, err := os.CreateTemp(parent, "."+filepath.Base(filePath)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := file.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
 	if _, err := file.Write(data); err != nil {
 		_ = file.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := file.Sync(); err != nil {
 		_ = file.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	if err := os.Rename(tmp, filePath); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
-	dir, err := os.Open(filepath.Dir(filePath))
+	cleanup = false
+	dir, err := os.Open(parent)
 	if err != nil {
 		return err
 	}

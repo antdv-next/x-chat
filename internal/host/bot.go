@@ -494,21 +494,18 @@ func sanitizeSessionTitle(raw string, isBot bool) string {
 	if trimmed == "" {
 		return ""
 	}
-	lower := strings.ToLower(trimmed)
-	openLower := strings.ToLower(botContextOpenTag)
-	closeLower := strings.ToLower(botContextCloseTag)
-	if strings.HasPrefix(lower, openLower) {
-		if idx := strings.Index(lower, closeLower); idx >= 0 {
+	if hasPrefixFoldASCII(trimmed, botContextOpenTag) {
+		if idx := indexASCIITag(trimmed, botContextCloseTag); idx >= 0 {
 			trimmed = strings.TrimSpace(trimmed[idx+len(botContextCloseTag):])
-			lower = strings.ToLower(trimmed)
 		} else {
 			return ""
 		}
 	}
-	if trimmed == "" || strings.Contains(lower, openLower) || strings.Contains(lower, closeLower) {
+	if trimmed == "" || indexASCIITag(trimmed, botContextOpenTag) >= 0 || indexASCIITag(trimmed, botContextCloseTag) >= 0 {
 		return ""
 	}
 	if isBot {
+		lower := strings.ToLower(trimmed)
 		for _, prefix := range []string{"bot:", "唤醒时间:", "bot 工作目录:", "## 身份与守则", "## 长期记忆"} {
 			if strings.HasPrefix(lower, prefix) {
 				return ""
@@ -756,83 +753,4 @@ func (h *Host) startBot(_ context.Context, botID, promptOverride string) (Meta, 
 
 func (h *Host) onBotTurnFinished(convID string, _ Event) {
 	h.releaseBotRun(convID)
-}
-
-func (h *Host) startBotScheduler() {
-	h.botMu.Lock()
-	if h.botStop != nil {
-		h.botMu.Unlock()
-		return
-	}
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	h.botStop = stop
-	h.botDone = done
-	if h.botStarted.IsZero() {
-		h.botStarted = time.Now()
-	}
-	h.botMu.Unlock()
-
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(30 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stop:
-				return
-			case tickNow := <-ticker.C:
-				h.botTick(tickNow)
-			}
-		}
-	}()
-}
-
-func (h *Host) stopBotScheduler() {
-	h.botMu.Lock()
-	stop := h.botStop
-	done := h.botDone
-	h.botStop = nil
-	h.botDone = nil
-	h.botMu.Unlock()
-	if stop != nil {
-		close(stop)
-	}
-	if done != nil {
-		<-done
-	}
-}
-
-func (h *Host) botTick(tickNow time.Time) {
-	bots := h.getSettings().Bots
-	if len(bots) == 0 {
-		return
-	}
-	h.botMu.Lock()
-	baseline := h.botStarted
-	runsCopy := make(map[string]botRunState, len(h.botRuns))
-	for k, v := range h.botRuns {
-		runsCopy[k] = v
-	}
-	h.botMu.Unlock()
-
-	for _, bot := range bots {
-		if !bot.Enabled || strings.TrimSpace(bot.Schedule) == "" {
-			continue
-		}
-		sched, err := parseBotSchedule(bot.Schedule)
-		if err != nil || sched.kind == botScheduleNone {
-			continue
-		}
-		if !shouldTriggerBot(sched, runsCopy[bot.ID], tickNow, baseline) {
-			continue
-		}
-		go func(b Bot) {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-			defer cancel()
-			if _, err := h.startBot(ctx, b.ID, ""); err != nil && !errors.Is(err, errBotAlreadyRunning) {
-				logf("scheduled bot %s (%s) failed: %v", b.Name, b.ID, err)
-			}
-		}(bot)
-	}
 }

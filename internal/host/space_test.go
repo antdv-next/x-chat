@@ -1,15 +1,18 @@
 package host
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 )
 
 func newTestSpaceHost(t *testing.T) (*Host, *API) {
@@ -64,6 +67,47 @@ func spaceTestTranscript(t *testing.T, api *API, detail SpaceDetail) []Event {
 		events = append(events, shard.Events...)
 	}
 	return events
+}
+
+func captureSpacePrompts(t *testing.T, h *Host) chan map[string]any {
+	t.Helper()
+	reader, writer := io.Pipe()
+	sc := &sidecarProc{
+		stdin:   writer,
+		pending: map[int64]chan rpcResponse{},
+		dead:    make(chan struct{}),
+	}
+	prompts := make(chan map[string]any, 16)
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		for scanner.Scan() {
+			var f frame
+			if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
+				continue
+			}
+			var params map[string]any
+			_ = json.Unmarshal(f.Params, &params)
+			prompts <- params
+			sc.mu.Lock()
+			ch := sc.pending[f.ID]
+			delete(sc.pending, f.ID)
+			sc.mu.Unlock()
+			if ch != nil {
+				ch <- rpcResponse{Result: json.RawMessage(`{}`)}
+			}
+		}
+	}()
+	h.scMu.Lock()
+	h.sc = sc
+	h.scMu.Unlock()
+	t.Cleanup(func() {
+		h.scMu.Lock()
+		h.sc = nil
+		h.scMu.Unlock()
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+	return prompts
 }
 
 func TestSpaceFilesInitAndRosterAutoSync(t *testing.T) {
@@ -188,6 +232,27 @@ func TestParseSpaceMentions(t *testing.T) {
 	}
 }
 
+func TestLowerSpaceTextOffsets(t *testing.T) {
+	for _, text := range []string{
+		"@超管 请看",
+		"Ⱥİ mixed CASE @超管",
+		"坏字节 \xff @超管",
+	} {
+		lower, offsets := lowerSpaceText(text)
+		if want := strings.ToLower(text); lower != want {
+			t.Fatalf("lowerSpaceText(%q) = %q, want %q", text, lower, want)
+		}
+		if len(offsets) != len(lower)+1 {
+			t.Fatalf("lowerSpaceText(%q) returned %d offsets for %d lower bytes", text, len(offsets), len(lower))
+		}
+		for i, off := range offsets {
+			if off < 0 || off > len(text) || (off < len(text) && !utf8.RuneStart(text[off])) {
+				t.Fatalf("lowerSpaceText(%q) offset %d = %d is not a rune start in the original text", text, i, off)
+			}
+		}
+	}
+}
+
 func TestParseAndStripSpaceDispatches(t *testing.T) {
 	sp := Space{
 		ID:           "sp-1",
@@ -214,6 +279,314 @@ func TestParseAndStripSpaceDispatches(t *testing.T) {
 	cleaned := stripSpaceDispatchBlocks(reply)
 	if strings.Contains(cleaned, "<dispatch>") || !strings.Contains(cleaned, "我来拆分一下任务") {
 		t.Fatalf("stripSpaceDispatchBlocks unexpected result: %q", cleaned)
+	}
+}
+
+func TestParseSpaceDispatchesWithoutClosingTag(t *testing.T) {
+	sp := Space{
+		ID:           "sp-1",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	}
+	bots := []Bot{
+		{ID: "bot-lead", Name: "架构师"},
+		{ID: "bot-fe", Name: "前端"},
+	}
+
+	tests := []struct {
+		name  string
+		reply string
+	}{
+		{
+			name:  "array payload",
+			reply: "派发任务\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"修改样式\"}]",
+		},
+		{
+			name:  "single object payload",
+			reply: "派发任务\n<dispatch>\n{\"to\": \"bot-fe\", \"task\": \"修改样式\"}",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dispatches, diag := parseSpaceDispatches(tt.reply, sp, bots)
+			if len(dispatches) != 1 || dispatches[0].To != "bot-fe" || dispatches[0].Task != "修改样式" {
+				t.Fatalf("expected recovered dispatch, got %+v", dispatches)
+			}
+			if diag.blocks != 1 || diag.unclosedBlocks != 1 || diag.malformedBlocks != 0 {
+				t.Fatalf("unexpected dispatch diag: %+v", diag)
+			}
+			cleaned := stripSpaceDispatchBlocks(tt.reply)
+			if strings.Contains(cleaned, "<dispatch>") || !strings.Contains(cleaned, "派发任务") {
+				t.Fatalf("stripSpaceDispatchBlocks unexpected result: %q", cleaned)
+			}
+		})
+	}
+}
+
+func TestParseSpaceDispatchesMalformedWithoutClosingTag(t *testing.T) {
+	sp := Space{
+		ID:           "sp-1",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	}
+	bots := []Bot{
+		{ID: "bot-lead", Name: "架构师"},
+		{ID: "bot-fe", Name: "前端"},
+	}
+	reply := "派发任务\n<dispatch>\n[{\"to\": \"前端\", \"task\":"
+
+	dispatches, diag := parseSpaceDispatches(reply, sp, bots)
+	if len(dispatches) != 0 {
+		t.Fatalf("expected no dispatches from malformed payload, got %+v", dispatches)
+	}
+	if diag.blocks != 1 || diag.unclosedBlocks != 1 || diag.malformedBlocks != 1 {
+		t.Fatalf("unexpected dispatch diag: %+v", diag)
+	}
+	if cleaned := stripSpaceDispatchBlocks(reply); strings.Contains(cleaned, "<dispatch>") {
+		t.Fatalf("stripSpaceDispatchBlocks left malformed block: %q", cleaned)
+	}
+}
+
+func TestParseSpaceDispatchesIgnoresProseMention(t *testing.T) {
+	sp := Space{
+		ID:           "sp-1",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	}
+	bots := []Bot{
+		{ID: "bot-lead", Name: "架构师"},
+		{ID: "bot-fe", Name: "前端"},
+	}
+
+	t.Run("mention without payload", func(t *testing.T) {
+		reply := "需求还不明确，先不输出 `<dispatch>`。\n@你 请确认：1. 风格 A  2. 风格 B"
+		dispatches, diag := parseSpaceDispatches(reply, sp, bots)
+		if len(dispatches) != 0 {
+			t.Fatalf("expected no dispatches, got %+v", dispatches)
+		}
+		if diag.blocks != 0 || diag.unclosedBlocks != 0 || diag.malformedBlocks != 0 {
+			t.Fatalf("unexpected dispatch diag: %+v", diag)
+		}
+		if cleaned := stripSpaceDispatchBlocks(reply); cleaned != reply {
+			t.Fatalf("stripSpaceDispatchBlocks dropped prose: %q", cleaned)
+		}
+	})
+
+	t.Run("mention before a real block", func(t *testing.T) {
+		reply := "先不输出 `<dispatch>`，等确认后再派发。\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"修改样式\"}]\n</dispatch>"
+		dispatches, diag := parseSpaceDispatches(reply, sp, bots)
+		if len(dispatches) != 1 || dispatches[0].To != "bot-fe" {
+			t.Fatalf("expected one dispatch, got %+v", dispatches)
+		}
+		if diag.blocks != 1 || diag.unclosedBlocks != 0 || diag.malformedBlocks != 0 {
+			t.Fatalf("unexpected dispatch diag: %+v", diag)
+		}
+		cleaned := stripSpaceDispatchBlocks(reply)
+		if !strings.Contains(cleaned, "先不输出 `<dispatch>`，等确认后再派发。") {
+			t.Fatalf("stripSpaceDispatchBlocks dropped prose: %q", cleaned)
+		}
+		if strings.Contains(cleaned, "修改样式") {
+			t.Fatalf("stripSpaceDispatchBlocks left the real block: %q", cleaned)
+		}
+	})
+}
+
+func TestSpaceDispatchEdgeCases(t *testing.T) {
+	sp := Space{
+		ID:           "sp-1",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	}
+	bots := []Bot{
+		{ID: "bot-lead", Name: "架构师"},
+		{ID: "bot-fe", Name: "前端"},
+	}
+
+	cases := []struct {
+		name          string
+		reply         string
+		wantTasks     []string
+		wantBlocks    int
+		wantUnclosed  int
+		wantMalformed int
+		wantCleaned   string
+	}{
+		{
+			name:        "literal open tag inside task JSON",
+			reply:       "派发\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"参考 <dispatch> 协议\"}]\n</dispatch>",
+			wantTasks:   []string{"参考 <dispatch> 协议"},
+			wantBlocks:  1,
+			wantCleaned: "派发",
+		},
+		{
+			name:        "literal close tag inside task JSON",
+			reply:       "<dispatch>\n[{\"to\": \"前端\", \"task\": \"先写 </dispatch> 再继续\"}]\n</dispatch>",
+			wantTasks:   []string{"先写 </dispatch> 再继续"},
+			wantBlocks:  1,
+			wantCleaned: "",
+		},
+		{
+			name:         "valid JSON followed by prose, missing close",
+			reply:        "派发\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"A\"}]\n以上是本次派发，等大家确认。",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发\n以上是本次派发，等大家确认。",
+		},
+		{
+			name:         "back-to-back unclosed blocks",
+			reply:        "<dispatch>\n[{\"to\": \"前端\", \"task\": \"A\"}]\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"B\"}]",
+			wantTasks:    []string{"A", "B"},
+			wantBlocks:   2,
+			wantUnclosed: 2,
+			wantCleaned:  "",
+		},
+		{
+			name:         "unclosed fenced block followed by prose",
+			reply:        "派发\n<dispatch>\n```json\n[{\"to\": \"前端\", \"task\": \"A\"}]\n```\n以上是本次派发。",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发\n以上是本次派发。",
+		},
+		{
+			name:        "JSON-looking prose mention before a real block",
+			reply:       "先不输出 <dispatch>{\"to\":\"xxx\"}，等确认。\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"B\"}]\n</dispatch>",
+			wantTasks:   []string{"B"},
+			wantBlocks:  1,
+			wantCleaned: "先不输出 <dispatch>{\"to\":\"xxx\"}，等确认。",
+		},
+		{
+			name:        "inline JSON example followed by prose stays prose",
+			reply:       "不要输出 <dispatch>{\"to\":\"前端\",\"task\":\"示例\"} 而是直接回复",
+			wantCleaned: "不要输出 <dispatch>{\"to\":\"前端\",\"task\":\"示例\"} 而是直接回复",
+		},
+		{
+			name:         "inline unclosed JSON with nothing after is recovered",
+			reply:        "现在派发：<dispatch>[{\"to\": \"前端\", \"task\": \"A\"}]",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "现在派发：",
+		},
+		{
+			name:         "indented unclosed block followed by prose",
+			reply:        "派发\n  <dispatch>\n[{\"to\": \"前端\", \"task\": \"A\"}]\n以上。",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发\n  以上。",
+		},
+		{
+			name:          "extra content inside a closed block is malformed",
+			reply:         "派发\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"A\"}]\n备注\n</dispatch>\n完成",
+			wantBlocks:    1,
+			wantMalformed: 1,
+			wantCleaned:   "派发\n\n完成",
+		},
+		{
+			name:        "inline truncated block stays prose",
+			reply:       "不要输出 <dispatch>{\"to\": \"前端\", \"task\": \"示例\" 而是直接回复",
+			wantCleaned: "不要输出 <dispatch>{\"to\": \"前端\", \"task\": \"示例\" 而是直接回复",
+		},
+		{
+			name:         "inline unclosed JSON with ideographic space only after",
+			reply:        "派发：<dispatch>[{\"to\": \"前端\", \"task\": \"A\"}]\u3000",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发：",
+		},
+		{
+			name:         "inline unclosed JSON with no-break space only after",
+			reply:        "派发：<dispatch>[{\"to\": \"前端\", \"task\": \"A\"}]\u00a0",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发：",
+		},
+		{
+			name:        "ideographic space before closing tag",
+			reply:       "<dispatch>\n[{\"to\": \"前端\", \"task\": \"A\"}]\u3000</dispatch>",
+			wantTasks:   []string{"A"},
+			wantBlocks:  1,
+			wantCleaned: "",
+		},
+		{
+			name:         "ideographic-space indented block followed by prose",
+			reply:        "派发\n\u3000<dispatch>\n[{\"to\": \"前端\", \"task\": \"A\"}]\n以上。",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发\n\u3000以上。",
+		},
+		{
+			name:        "uppercase tags",
+			reply:       "<DISPATCH>[{\"to\": \"前端\", \"task\": \"A\"}]</DISPATCH>",
+			wantTasks:   []string{"A"},
+			wantBlocks:  1,
+			wantCleaned: "",
+		},
+		{
+			name:        "escaped quotes and braces in task JSON",
+			reply:       "<dispatch>\n[{\"to\": \"前端\", \"task\": \"说 \\\"好\\\" 并且 {ok}\"}]\n</dispatch>",
+			wantTasks:   []string{"说 \"好\" 并且 {ok}"},
+			wantBlocks:  1,
+			wantCleaned: "",
+		},
+		{
+			name:          "malformed closed block",
+			reply:         "派发\n<dispatch>oops</dispatch>\n完成",
+			wantBlocks:    1,
+			wantMalformed: 1,
+			wantCleaned:   "派发\n\n完成",
+		},
+		{
+			name:          "empty block",
+			reply:         "<dispatch></dispatch>",
+			wantBlocks:    1,
+			wantMalformed: 1,
+			wantCleaned:   "",
+		},
+		{
+			name:        "two closed blocks",
+			reply:       "<dispatch>[{\"to\": \"前端\", \"task\": \"A\"}]</dispatch>\n<dispatch>[{\"to\": \"前端\", \"task\": \"B\"}]</dispatch>",
+			wantTasks:   []string{"A", "B"},
+			wantBlocks:  2,
+			wantCleaned: "",
+		},
+		{
+			name:        "closed block with trailing prose mention",
+			reply:       "<dispatch>[{\"to\": \"前端\", \"task\": \"A\"}]</dispatch>\n之后不要再输出 <dispatch>。",
+			wantTasks:   []string{"A"},
+			wantBlocks:  1,
+			wantCleaned: "之后不要再输出 <dispatch>。",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dispatches, diag := parseSpaceDispatches(tc.reply, sp, bots)
+			gotTasks := make([]string, 0, len(dispatches))
+			for _, d := range dispatches {
+				if d.To != "bot-fe" {
+					t.Fatalf("unexpected dispatch target: %+v", dispatches)
+				}
+				gotTasks = append(gotTasks, d.Task)
+			}
+			if strings.Join(gotTasks, "|") != strings.Join(tc.wantTasks, "|") {
+				t.Fatalf("tasks = %q, want %q", gotTasks, tc.wantTasks)
+			}
+			if diag.blocks != tc.wantBlocks || diag.unclosedBlocks != tc.wantUnclosed || diag.malformedBlocks != tc.wantMalformed {
+				t.Fatalf("diag = {blocks:%d unclosed:%d malformed:%d}, want {%d %d %d}",
+					diag.blocks, diag.unclosedBlocks, diag.malformedBlocks, tc.wantBlocks, tc.wantUnclosed, tc.wantMalformed)
+			}
+			cleaned := stripSpaceDispatchBlocks(tc.reply)
+			if cleaned != tc.wantCleaned {
+				t.Fatalf("cleaned = %q, want %q", cleaned, tc.wantCleaned)
+			}
+		})
 	}
 }
 

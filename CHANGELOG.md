@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.0.6
+
+### English
+
+- Space experience: refined markdown dispatch cards, interactive `@` mentions, and quote replies; fixed the space mention picker and non-image file uploads; upgraded the Bot execution detail modal with a `MessageScroller` navigation rail, hover previews, on-demand history pagination, and automatic scroll-follow pause while inspecting tool timelines.
+- Composer & chat polish: slash skills now render as inline chips inside user message bubbles instead of raw `/skill` prefixes, and the slash-skills tray adds a manual refresh button plus automatic rescan on focus. Removed dashed connector lines between thinking steps, smoothed sidebar session hover transitions, refined space avatar stacks, and gave the desktop app icon a transparent background.
+- Core engine performance & reliability: accelerated streaming transcript compaction (250×+ on long turns) and workspace content search (rarest-byte SIMD prefiltering, parallel workers, and sound directory exclusion pruning); preserved `commands_update` and `usage` pushed during session open; fixed edge-case bugs including UTF-8 case-fold slicing panics, live-vs-reload transcript parity, concurrent atomic file writes, space sequence monotonicity, multiline `^`/`$` regex search, model label disambiguation collisions, in-memory space digests, and sidecar session token cleanup.
+
+### 简体中文
+
+- 协作空间体验升级：优化 Markdown 派发卡片、交互式 `@` 提及与引用回复；修复空间提及选择器与非图片附件上传；为 Bot 执行详情弹窗补齐 `MessageScroller` 右侧导航轨、悬停预览、长历史分页展开以及操作工具时间线时暂停自动滚底。
+- 输入区与对话细节：用户气泡中的 `/skill` 前缀改为与正文同行展示的技能芯片，斜杠技能面板新增手动刷新按钮并在聚焦时自动重新扫描；移除思考步骤间的虚线连接，优化侧边栏会话悬停过渡与空间头像堆叠，并为桌面应用图标改为透明底。
+- 核心引擎性能与稳定性：大幅加速流式对话压缩（长回合提速 250×+）与工作区全文搜索（稀有字节 SIMD 预过滤、多核并发扫描与目录排除剪枝）；保留会话建立期间下发的 `commands_update` 与 `usage`；修复一批边界缺陷，包括 UTF-8 大小写展开切片越界崩溃、实时渲染与刷新重载一致性、并发原子写盘、空间消息 `seq` 单调性、正则 `^`/`$` 多行搜索、重名模型全局消歧、内存态空间摘要以及 sidecar 令牌/队列清理。
+
+## 0.0.5
+
+### English
+
+- Grok Build: Grok's native ACP launch ships as a built-in agent, with its own icon and colour in the agent list and Settings, `grok update` plus mise / Homebrew / npm detection like every other agent, and login guidance that follows a custom launch command. Authentication failures are matched on real OAuth wording now, so a message that merely contains "author" no longer tells you to log in.
+- Space handoffs: members pass work to each other through a `space_wake` tool instead of writing `@Leader` in their reply — the handoff carries the task, shows up as a handoff run in the space panel, and is checked against membership, self-wake, hop and chain budgets, cancellation, and the target's queue capacity before it is accepted. Typing `@` yourself routes exactly as before.
+- Space transcript recovery: a Leader reply that only mentions `<dispatch>` keeps its body again. An unclosed dispatch block is recovered only when it is the last opening tag and its payload looks like JSON, and a raw payload no longer leaks into the message bubble.
+- Chat polish: execution plans render as their own card at the top of a turn instead of being folded into the tool timeline, the duplicate changed-file chips at the end of a turn are gone (the turn diff card already lists them), the unlinked project group always sorts to the bottom of the sidebar, and the space composer's `@` completion follows the cursor.
+- Markdown: `@antdv-next/x-markdown` 0.3.1.
+
+### 简体中文
+
+- Grok Build：Grok 原生 ACP 启动方式内置进 Agent 列表，带独立图标与配色，并可像其他 Agent 一样通过 `grok update`、mise、Homebrew 或 npm 检测与升级；登录指引会跟随自定义启动命令。认证失败改为按真实的 OAuth 措辞识别，仅包含 `author` 等无关词时不再误提示需要登录。
+- 空间任务交接：空间成员改用 `space_wake` 工具把任务交给其他成员，不再靠回复正文里的 `@Leader`。交接会携带任务内容、在空间面板中以 handoff 运行记录展示，并在受理前校验成员身份、自唤醒、跳数与链路预算、取消状态以及目标队列容量；手动输入的 `@` 路由保持不变。
+- 空间文本恢复：Leader 只是提到 `<dispatch>` 的回复不再被吞掉正文——仅在未闭合标签是最后一个开标签且内容形似 JSON 时才回收，原始 JSON 也不会再泄漏到消息气泡里。
+- 对话界面细节：执行计划从工具调用时间线中抽出，独立成回合顶部的计划卡片；移除回合底部重复的变更文件标签（回合变更快照已展示）；侧边栏「未关联项目」分组固定排在最后；空间输入框的 `@` 补全改为跟随光标。
+- Markdown：升级 `@antdv-next/x-markdown` 到 0.3.1。
+
 ## 0.0.4
 
 ### English
