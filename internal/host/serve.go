@@ -91,6 +91,13 @@ func Handler(api *API, hub *Hub, frontend fs.FS, token string) http.Handler {
 	mux.HandleFunc("GET /api/workspace/file", serveWorkspaceFile)
 	mux.HandleFunc("GET /api/space/artifact/{space}/{session}/{artifact}", api.serveSpaceArtifact)
 
+	// Remote E2EE endpoints perform their own mutual Ed25519 + X25519 authentication,
+	// so they bypass the legacy serve-mode cookie/bearer gate.
+	remoteMux := http.NewServeMux()
+	if api != nil && api.h != nil && api.h.remote != nil {
+		api.h.remote.MountRoutes(remoteMux)
+	}
+
 	mux.HandleFunc("GET /api/push", func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)
 		if !ok {
@@ -140,10 +147,20 @@ func Handler(api *API, hub *Hub, frontend fs.FS, token string) http.Handler {
 		files.ServeHTTP(w, r)
 	})
 
-	if token == "" {
-		return mux
+	withRemote := func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasPrefix(r.URL.Path, "/api/remote/") {
+				remoteMux.ServeHTTP(w, r)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+
+	if token == "" {
+		return withRemote(mux)
+	}
+	return withRemote(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if q := r.URL.Query().Get("token"); q != "" && subtle.ConstantTimeCompare([]byte(q), []byte(token)) == 1 {
 			http.SetCookie(w, &http.Cookie{Name: tokenCookie, Value: token, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: 30 * 24 * 3600})
 			u := *r.URL
@@ -167,7 +184,7 @@ func Handler(api *API, hub *Hub, frontend fs.FS, token string) http.Handler {
 			return
 		}
 		mux.ServeHTTP(w, r)
-	})
+	}))
 }
 
 const unauthorizedPage = `<!doctype html><meta charset="utf-8"><title>x-chat</title>

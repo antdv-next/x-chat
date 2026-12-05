@@ -100,6 +100,9 @@ type Host struct {
 	botMu      sync.Mutex
 	botRunning map[string]string
 	botRuns    map[string]botRunState
+
+	localPush func(Push)
+	remote    *RemoteManager
 }
 
 type live struct {
@@ -115,6 +118,7 @@ func New(opts Options) (*Host, error) {
 	if opts.Push == nil {
 		opts.Push = func(Push) {}
 	}
+	localPush := opts.Push
 	st, err := openStore(opts.DataDir)
 	if err != nil {
 		return nil, err
@@ -125,6 +129,7 @@ func New(opts Options) (*Host, error) {
 	}
 	h := &Host{
 		opts:          opts,
+		localPush:     localPush,
 		store:         st,
 		spaces:        spSt,
 		settings:      loadSettings(opts.DataDir),
@@ -135,6 +140,16 @@ func New(opts Options) (*Host, error) {
 		botRunning:    map[string]string{},
 		botRuns:       map[string]botRunState{},
 	}
+	h.remote = newRemoteManager(h)
+	h.opts.Push = func(p Push) {
+		localPush(p)
+		if h.remote != nil {
+			h.remote.Push(p)
+		}
+	}
+	if h.settings.Remote.Enabled {
+		h.remote.ApplySettings(h.settings.Remote)
+	}
 	// Resolve the login environment and warm the sidecar up in the
 	// background, so the first conversation doesn't wait for either.
 	go func() {
@@ -143,8 +158,20 @@ func New(opts Options) (*Host, error) {
 	return h, nil
 }
 
+// Remote returns the host's zero-server E2EE remote control manager.
+func (h *Host) Remote() *RemoteManager { return h.remote }
+
+func (h *Host) emitLocalPush(p Push) {
+	if h.localPush != nil {
+		h.localPush(p)
+	}
+}
+
 // Close stops the agents, terminals and writes everything pending to disk.
 func (h *Host) Close() {
+	if h.remote != nil {
+		h.remote.Close()
+	}
 	h.cancelAllInstalls()
 	h.closeFileServer()
 	h.closeAllTerms()
@@ -924,9 +951,50 @@ func (h *Host) agentEvents(id string, events []Event) {
 	h.liveMu.Unlock()
 	if len(keep) > 0 {
 		h.emit(id, keep...)
+		if h.remote != nil {
+			settled := map[string]bool{}
+			for _, ev := range keep {
+				if t, _ := ev["type"].(string); t == "permission_resolved" {
+					if rid, _ := ev["requestId"].(string); rid != "" {
+						settled[rid] = true
+					}
+				}
+			}
+			for _, ev := range keep {
+				if t, _ := ev["type"].(string); t == "permission_request" {
+					rid, _ := ev["requestId"].(string)
+					if resolved, _ := ev["resolved"].(bool); !resolved && !settled[rid] {
+						detail := ""
+						if tc, ok := ev["toolCall"].(map[string]any); ok {
+							if title, _ := tc["title"].(string); title != "" {
+								detail = title
+							} else if kind, _ := tc["kind"].(string); kind != "" {
+								detail = kind
+							}
+						}
+						title := ""
+						if m, ok := h.store.meta(id); ok {
+							title = m.Title
+						}
+						h.remote.notifyRemoteWebhooks("need_you", id, title, detail)
+					}
+				}
+			}
+		}
 	}
 	if turnEnd != nil {
 		h.finishTurn(id, turnEnd)
+		if h.remote != nil {
+			reason, _ := turnEnd["stopReason"].(string)
+			errMsg, _ := turnEnd["error"].(string)
+			if reason == "end_turn" || reason == "error" || reason == "max_tokens" || reason == "refusal" || errMsg != "" {
+				title := ""
+				if m, ok := h.store.meta(id); ok {
+					title = m.Title
+				}
+				h.remote.notifyRemoteWebhooks("turn_done", id, title, errMsg)
+			}
+		}
 	} else if liveChanged {
 		h.pushLive(id)
 	}

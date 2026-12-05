@@ -2,6 +2,7 @@
 //
 //	x-chat                 the desktop app (mygo window + webview)
 //	x-chat serve [flags]   no window: serve the same UI over HTTP
+//	x-chat relay [flags]   zero-knowledge blind WebSocket relay for remote control
 package main
 
 import (
@@ -63,6 +64,10 @@ func dataDirs() (data, cache string) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "relay" {
+		relay(os.Args[2:])
+		return
+	}
 	// `mygo generate` runs the app to write the bindings; it needs no sidecar.
 	if len(sidecar.Script()) == 0 && os.Getenv("MYGO_GENERATE") == "" {
 		log.Fatal("sidecar 未构建：先运行 `pnpm build:sidecar`（`pnpm dev` 与 `pnpm build` 会先构建它）")
@@ -344,6 +349,35 @@ func serve(args []string) {
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		<-sig
 		h.Close()
+		_ = srv.Close()
+	}()
+	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
+}
+
+func relay(args []string) {
+	fl := flag.NewFlagSet("relay", flag.ExitOnError)
+	addr := fl.String("addr", "0.0.0.0:4312", "listen address")
+	token := fl.String("token", os.Getenv("X_CHAT_RELAY_TOKEN"), "optional shared access token")
+	_ = fl.Parse(args)
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	rs := host.NewRelayServer(*token)
+	srv := &http.Server{Handler: rs.Handler()}
+	fmt.Printf("x-chat %s blind relay listening on ws://%s\n", appVersion(), ln.Addr().String())
+	if *token != "" {
+		fmt.Println("  auth: token required")
+	} else {
+		fmt.Println("  auth: open (all payloads stay E2EE between host and client)")
+	}
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		<-sig
 		_ = srv.Close()
 	}()
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {

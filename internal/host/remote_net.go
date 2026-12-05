@@ -1,0 +1,566 @@
+package host
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"golang.org/x/net/websocket"
+)
+
+var tryCloudflareRe = regexp.MustCompile(`https://[a-zA-Z0-9-]+\.trycloudflare\.com`)
+
+// discoverEndpoints returns all candidate WebSocket endpoints sorted by priority
+// along with whether Tailscale was detected on this machine.
+func (rm *RemoteManager) discoverEndpoints() ([]RemoteEndpoint, bool) {
+	rm.mu.Lock()
+	addr := rm.actualAddr
+	if addr == "" {
+		addr = rm.listenAddr
+	}
+	if addr == "" {
+		addr = defaultRemoteListenAddr
+	}
+	tunnelURL := rm.tunnelURL
+	rm.mu.Unlock()
+
+	_, port, err := net.SplitHostPort(addr)
+	if err != nil || port == "" {
+		port = "4319"
+	}
+
+	var out []RemoteEndpoint
+	seen := map[string]bool{}
+	add := func(ep RemoteEndpoint) {
+		if ep.URL == "" || seen[ep.URL] {
+			return
+		}
+		seen[ep.URL] = true
+		out = append(out, ep)
+	}
+
+	// 1. LAN IPv4 addresses.
+	for _, ip := range discoverLANIPs() {
+		add(RemoteEndpoint{
+			Kind:     "lan",
+			Label:    "局域网 " + ip,
+			URL:      fmt.Sprintf("ws://%s:%s/api/remote/ws", ip, port),
+			Priority: 10,
+		})
+	}
+
+	// 2. Tailscale detection (IP + optional MagicDNS).
+	tsIPs, tsDNS, tsFound := rm.detectTailscale()
+	for _, ip := range tsIPs {
+		label := "Tailscale " + ip
+		if tsDNS != "" {
+			label = "Tailscale (" + tsDNS + ")"
+		}
+		add(RemoteEndpoint{
+			Kind:     "tailscale",
+			Label:    label,
+			URL:      fmt.Sprintf("ws://%s:%s/api/remote/ws", ip, port),
+			Priority: 20,
+		})
+	}
+
+	// 3. User-configured Custom URL (reverse proxy / Named Tunnel / Tailscale Serve).
+	s := rm.h.getSettings().Remote
+	if custom := normalizeRemoteWSURL(s.CustomURL, "/api/remote/ws"); custom != "" {
+		add(RemoteEndpoint{
+			Kind:     "custom",
+			Label:    "自定义域名",
+			URL:      custom,
+			Priority: 30,
+		})
+	}
+
+	// 4. Active cloudflared Quick Tunnel.
+	if tunnelURL != "" {
+		if wsURL := normalizeRemoteWSURL(tunnelURL, "/api/remote/ws"); wsURL != "" {
+			add(RemoteEndpoint{
+				Kind:     "cloudflared",
+				Label:    "Cloudflare 临时隧道",
+				URL:      wsURL,
+				Priority: 40,
+			})
+		}
+	}
+
+	// 5. Optional self-hosted Relay endpoint.
+	if relay := normalizeRelayClientWSURL(s.RelayURL, rm.deviceID, s.RelayToken); relay != "" {
+		add(RemoteEndpoint{
+			Kind:     "relay",
+			Label:    "自部署中继 Relay",
+			URL:      relay,
+			Priority: 50,
+		})
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].Priority < out[j].Priority
+	})
+	return out, tsFound
+}
+
+func discoverLANIPs() []string {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	var priv, other []string
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			ip4 := ip.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			// Skip CGNAT (100.64.0.0/10, used by Tailscale) here so it is classified cleanly.
+			if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+				continue
+			}
+			if ip4.IsPrivate() {
+				priv = append(priv, ip4.String())
+			} else {
+				other = append(other, ip4.String())
+			}
+		}
+	}
+	return append(priv, other...)
+}
+
+func (rm *RemoteManager) detectTailscale() (ips []string, dnsName string, found bool) {
+	// Fast check from network interfaces for 100.64.0.0/10 (Tailscale CGNAT).
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			if iface.Flags&net.FlagUp == 0 {
+				continue
+			}
+			addrs, err := iface.Addrs()
+			if err != nil {
+				continue
+			}
+			for _, a := range addrs {
+				var ip net.IP
+				switch v := a.(type) {
+				case *net.IPNet:
+					ip = v.IP
+				case *net.IPAddr:
+					ip = v.IP
+				}
+				ip4 := ip.To4()
+				if ip4 != nil && ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+					ips = append(ips, ip4.String())
+					found = true
+				}
+			}
+		}
+	}
+
+	bin := lookPath(rm.h.environ(), "tailscale")
+	if bin == "" {
+		return ips, "", found
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "status", "--json")
+	cmd.Env = rm.h.environ()
+	hideWindow(cmd)
+	raw, err := cmd.Output()
+	if err != nil {
+		return ips, "", found
+	}
+	var st struct {
+		BackendState string `json:"BackendState"`
+		Self         struct {
+			DNSName      string   `json:"DNSName"`
+			TailscaleIPs []string `json:"TailscaleIPs"`
+		} `json:"Self"`
+	}
+	if json.Unmarshal(raw, &st) != nil || st.BackendState != "Running" {
+		return ips, "", found
+	}
+	found = true
+	dnsName = strings.TrimSuffix(strings.TrimSpace(st.Self.DNSName), ".")
+	var v4 []string
+	for _, s := range st.Self.TailscaleIPs {
+		if ip := net.ParseIP(s); ip != nil && ip.To4() != nil {
+			v4 = append(v4, ip.To4().String())
+		}
+	}
+	if len(v4) > 0 {
+		ips = v4
+	}
+	return ips, dnsName, found
+}
+
+func normalizeRemoteWSURL(raw, defaultPath string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return ""
+	}
+	if u.Path == "" || u.Path == "/" {
+		u.Path = defaultPath
+	}
+	return u.String()
+}
+
+func normalizeRelayBaseWSURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "wss://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		u.Scheme = "ws"
+	case "https":
+		u.Scheme = "wss"
+	case "ws", "wss":
+	default:
+		return ""
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func normalizeRelayClientWSURL(raw, deviceID, token string) string {
+	base := normalizeRelayBaseWSURL(raw)
+	if base == "" {
+		return ""
+	}
+	u, err := url.Parse(base + "/relay/client/" + url.PathEscape(deviceID))
+	if err != nil {
+		return ""
+	}
+	if strings.TrimSpace(token) != "" {
+		q := u.Query()
+		q.Set("token", strings.TrimSpace(token))
+		u.RawQuery = q.Encode()
+	}
+	return u.String()
+}
+
+// ------------------------------------------------------------ cloudflared quick tunnel
+
+// StartTunnel launches a zero-config Cloudflare Quick Tunnel forwarding to the
+// local remote listener. All traffic inside the tunnel stays E2EE encrypted.
+func (rm *RemoteManager) StartTunnel() (RemoteStatus, error) {
+	rm.mu.Lock()
+	if !rm.running || rm.actualAddr == "" {
+		rm.mu.Unlock()
+		return rm.Status(), errors.New("请先开启远程控制后再启动临时公网隧道")
+	}
+	if rm.tunnelStatus == "starting" || rm.tunnelStatus == "running" {
+		rm.mu.Unlock()
+		return rm.Status(), nil
+	}
+	_, port, _ := net.SplitHostPort(rm.actualAddr)
+	if port == "" {
+		port = "4319"
+	}
+	rm.mu.Unlock()
+
+	bin := lookPath(rm.h.environ(), "cloudflared")
+	if bin == "" {
+		rm.mu.Lock()
+		rm.tunnelStatus = "error"
+		rm.tunnelErr = "未找到 cloudflared 命令（可通过 brew install cloudflared 安装）"
+		rm.mu.Unlock()
+		rm.broadcastStatus()
+		return rm.Status(), errors.New(rm.tunnelErr)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, bin, "tunnel", "--no-autoupdate", "--url", fmt.Sprintf("http://127.0.0.1:%s", port))
+	cmd.Env = rm.h.environ()
+	hideWindow(cmd)
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		cancel()
+		return rm.Status(), err
+	}
+	if err := cmd.Start(); err != nil {
+		cancel()
+		rm.mu.Lock()
+		rm.tunnelStatus = "error"
+		rm.tunnelErr = fmt.Sprintf("启动 cloudflared 失败：%v", err)
+		rm.mu.Unlock()
+		rm.broadcastStatus()
+		return rm.Status(), err
+	}
+
+	rm.mu.Lock()
+	rm.tunnelStatus = "starting"
+	rm.tunnelURL = ""
+	rm.tunnelErr = ""
+	rm.tunnelCmd = cmd
+	rm.tunnelCancel = cancel
+	rm.mu.Unlock()
+	rm.broadcastStatus()
+
+	go func() {
+		scanner := bufio.NewScanner(stderr)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if m := tryCloudflareRe.FindString(line); m != "" {
+				rm.mu.Lock()
+				if rm.tunnelCmd == cmd && rm.tunnelURL != m {
+					rm.tunnelURL = m
+					rm.tunnelStatus = "running"
+					rm.tunnelErr = ""
+				}
+				rm.mu.Unlock()
+				rm.broadcastStatus()
+			}
+		}
+		err := cmd.Wait()
+		rm.mu.Lock()
+		if rm.tunnelCmd == cmd {
+			rm.tunnelCmd = nil
+			rm.tunnelCancel = nil
+			rm.tunnelURL = ""
+			if ctx.Err() != nil {
+				rm.tunnelStatus = "off"
+				rm.tunnelErr = ""
+			} else {
+				rm.tunnelStatus = "error"
+				if err != nil {
+					rm.tunnelErr = fmt.Sprintf("cloudflared 已退出：%v", err)
+				} else {
+					rm.tunnelErr = "cloudflared 已退出"
+				}
+			}
+		}
+		rm.mu.Unlock()
+		rm.broadcastStatus()
+	}()
+
+	return rm.Status(), nil
+}
+
+// StopTunnel stops the running cloudflared quick tunnel if any.
+func (rm *RemoteManager) StopTunnel() RemoteStatus {
+	rm.stopTunnel()
+	rm.broadcastStatus()
+	return rm.Status()
+}
+
+func (rm *RemoteManager) stopTunnel() {
+	rm.mu.Lock()
+	cancel := rm.tunnelCancel
+	cmd := rm.tunnelCmd
+	rm.tunnelCancel = nil
+	rm.tunnelCmd = nil
+	rm.tunnelStatus = "off"
+	rm.tunnelURL = ""
+	rm.tunnelErr = ""
+	rm.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
+}
+
+// ------------------------------------------------------------ Outbound blind relay
+
+type relayControlMsg struct {
+	Type      string `json:"type"` // accept | ping | pong
+	SessionID string `json:"sessionId,omitempty"`
+}
+
+func (rm *RemoteManager) startRelay(relayURL, relayToken string) {
+	base := normalizeRelayBaseWSURL(relayURL)
+	if base == "" {
+		rm.mu.Lock()
+		rm.relayStatus = "error"
+		rm.relayErr = "无效的 Relay 地址"
+		rm.relayConfig = relayURL + "\x00" + relayToken
+		rm.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	rm.mu.Lock()
+	rm.relayCancel = cancel
+	rm.relayConfig = relayURL + "\x00" + relayToken
+	rm.relayStatus = "connecting"
+	rm.relayErr = ""
+	rm.mu.Unlock()
+
+	go rm.relayLoop(ctx, base, strings.TrimSpace(relayToken))
+}
+
+func (rm *RemoteManager) stopRelay() {
+	rm.mu.Lock()
+	cancel := rm.relayCancel
+	rm.relayCancel = nil
+	rm.relayConfig = ""
+	rm.relayStatus = "off"
+	rm.relayErr = ""
+	rm.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func dialWSWithToken(wsURL, token string) (*websocket.Conn, error) {
+	u, err := url.Parse(wsURL)
+	if err != nil {
+		return nil, err
+	}
+	originScheme := "http"
+	if u.Scheme == "wss" {
+		originScheme = "https"
+	}
+	cfg, err := websocket.NewConfig(wsURL, originScheme+"://"+u.Host)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.Header == nil {
+		cfg.Header = http.Header{}
+	}
+	if token != "" {
+		cfg.Header.Set("Authorization", "Bearer "+token)
+	}
+	cfg.Dialer = &net.Dialer{Timeout: 10 * time.Second}
+	return websocket.DialConfig(cfg)
+}
+
+func (rm *RemoteManager) relayLoop(ctx context.Context, base, token string) {
+	backoff := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		rm.mu.Lock()
+		rm.relayStatus = "connecting"
+		rm.mu.Unlock()
+		rm.broadcastStatus()
+
+		hostURL := base + "/relay/host?deviceId=" + url.QueryEscape(rm.deviceID)
+		if token != "" {
+			hostURL += "&token=" + url.QueryEscape(token)
+		}
+		ws, err := dialWSWithToken(hostURL, token)
+		if err != nil {
+			rm.mu.Lock()
+			rm.relayStatus = "error"
+			rm.relayErr = err.Error()
+			rm.mu.Unlock()
+			rm.broadcastStatus()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(backoff):
+			}
+			if backoff < 15*time.Second {
+				backoff *= 2
+			}
+			continue
+		}
+
+		backoff = time.Second
+		rm.mu.Lock()
+		rm.relayStatus = "connected"
+		rm.relayErr = ""
+		rm.mu.Unlock()
+		rm.broadcastStatus()
+
+		// Stop control WS when context cancels.
+		done := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = ws.Close()
+			case <-done:
+			}
+		}()
+
+		for {
+			var raw string
+			if err := websocket.Message.Receive(ws, &raw); err != nil {
+				break
+			}
+			var msg relayControlMsg
+			if json.Unmarshal([]byte(raw), &msg) != nil {
+				continue
+			}
+			switch msg.Type {
+			case "ping":
+				_ = sendWSJSON(ws, relayControlMsg{Type: "pong"})
+			case "accept":
+				if msg.SessionID != "" {
+					go rm.acceptRelaySession(ctx, base, token, msg.SessionID)
+				}
+			}
+		}
+		close(done)
+		_ = ws.Close()
+	}
+}
+
+func (rm *RemoteManager) acceptRelaySession(ctx context.Context, base, token, sessionID string) {
+	if ctx.Err() != nil {
+		return
+	}
+	acceptURL := base + "/relay/accept/" + url.PathEscape(sessionID)
+	if token != "" {
+		acceptURL += "?token=" + url.QueryEscape(token)
+	}
+	ws, err := dialWSWithToken(acceptURL, token)
+	if err != nil {
+		return
+	}
+	rm.handleRemoteConn(ws, "relay:"+sessionID)
+}
