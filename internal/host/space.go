@@ -19,13 +19,15 @@ import (
 )
 
 const (
-	spaceKeyPrefix        = "space:"
-	spaceLeaderBotID      = "__leader__"
-	maxSpaceHops          = 6
-	maxSpaceQueue         = 8  // per-bot pending invokes before new ones are dropped
-	maxSpaceChainWakes    = 12 // space_wake handoffs per user turn before the chain is stopped
-	currentSpaceCancelGen = -1 // user-initiated invokes adopt the generation at claim time
-	spaceFlushRetry       = time.Second
+	spaceKeyPrefix          = "space:"
+	spaceLeaderBotID        = "__leader__"
+	maxSpaceHops            = 6
+	maxSpaceQueue           = 8  // per-bot pending invokes before new ones are dropped
+	maxSpaceChainWakes      = 12 // space_wake handoffs per user turn before the chain is stopped
+	currentSpaceCancelGen   = -1 // user-initiated invokes adopt the generation at claim time
+	spaceFlushRetry         = time.Second
+	defaultMaxSpaceEvents   = 16
+	defaultMaxSpaceRepos    = 16
 )
 
 func effectiveLeaderMode(sp Space) string {
@@ -111,10 +113,15 @@ type spaceStore struct {
 	legacyGate sync.RWMutex
 	spaces     map[string]*Space
 	sessions   map[string][]*SpaceSession             // spaceID -> sessions (creation order)
-	events     map[string][]Event                     // runKey -> legacy events
+	events     map[string][]Event                     // runKey -> legacy events (bounded by LRU)
 	streams    map[string]*streamCompactState         // runKey -> O(1) streaming compactor
+	evOrder    []string                               // LRU order for legacy events
+	maxEv      int                                    // max clean legacy transcripts in memory
 	seqs       map[string]int64                       // runKey -> legacy last seq
-	repos      map[string]*spaceSessionRepository     // runKey -> v2 sharded repository
+	repos      map[string]*spaceSessionRepository     // runKey -> v2 sharded repository (bounded by LRU)
+	repoOrder  []string                               // LRU order for open v2 repositories
+	maxRepos   int                                    // max idle v2 repositories in memory
+	migrating  map[string]bool                        // runKeys with in-flight background migration
 	states     map[string]map[string]SpaceMemberState // runKey -> botID -> member state
 	dirty      map[string]bool                        // "\x00index", "ev:<runKey>", "st:<runKey>", "ss:<spaceID>"
 	dirtyRev   map[string]uint64
@@ -130,18 +137,21 @@ func openSpaceStore(dir string) (*spaceStore, error) {
 		return nil, err
 	}
 	s := &spaceStore{
-		dir:      dir,
-		spaces:   map[string]*Space{},
-		sessions: map[string][]*SpaceSession{},
-		events:   map[string][]Event{},
-		streams:  map[string]*streamCompactState{},
-		seqs:     map[string]int64{},
-		repos:    map[string]*spaceSessionRepository{},
-		states:   map[string]map[string]SpaceMemberState{},
-		dirty:    map[string]bool{},
-		dirtyRev: map[string]uint64{},
-		gone:     map[string]bool{},
-		write:    writeAtomic,
+		dir:       dir,
+		spaces:    map[string]*Space{},
+		sessions:  map[string][]*SpaceSession{},
+		events:    map[string][]Event{},
+		streams:   map[string]*streamCompactState{},
+		maxEv:     defaultMaxSpaceEvents,
+		seqs:      map[string]int64{},
+		repos:     map[string]*spaceSessionRepository{},
+		maxRepos:  defaultMaxSpaceRepos,
+		migrating: map[string]bool{},
+		states:    map[string]map[string]SpaceMemberState{},
+		dirty:     map[string]bool{},
+		dirtyRev:  map[string]uint64{},
+		gone:      map[string]bool{},
+		write:     writeAtomic,
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "spaces_index.json"))
 	if err == nil {
@@ -335,6 +345,7 @@ func (s *spaceStore) remove(id string) {
 	for runKey := range s.events {
 		if strings.HasPrefix(runKey, spaceID) {
 			delete(s.events, runKey)
+			s.dropEventOrderLocked(runKey)
 		}
 	}
 	for runKey := range s.streams {
@@ -351,6 +362,7 @@ func (s *spaceStore) remove(id string) {
 		if strings.HasPrefix(runKey, spaceID) {
 			repos = append(repos, repo)
 			delete(s.repos, runKey)
+			s.dropRepoOrderLocked(runKey)
 		}
 	}
 	for runKey := range s.states {
@@ -373,8 +385,46 @@ func (s *spaceStore) remove(id string) {
 	_ = os.RemoveAll(s.spaceDir(id))
 }
 
+func (s *spaceStore) touchEventLocked(runKey string) {
+	s.dropEventOrderLocked(runKey)
+	s.evOrder = append(s.evOrder, runKey)
+}
+
+func (s *spaceStore) dropEventOrderLocked(runKey string) {
+	for i, cur := range s.evOrder {
+		if cur == runKey {
+			s.evOrder = append(s.evOrder[:i], s.evOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *spaceStore) evictEventsLocked() {
+	limit := s.maxEv
+	if limit <= 0 {
+		limit = defaultMaxSpaceEvents
+	}
+	if len(s.events) <= limit {
+		return
+	}
+	kept := s.evOrder[:0]
+	for _, rk := range s.evOrder {
+		if _, ok := s.events[rk]; !ok {
+			continue
+		}
+		if len(s.events) > limit && !s.dirty["ev:"+rk] {
+			delete(s.events, rk)
+			delete(s.streams, rk)
+			continue
+		}
+		kept = append(kept, rk)
+	}
+	s.evOrder = kept
+}
+
 func (s *spaceStore) loadEventsLocked(runKey string) []Event {
 	if ev, ok := s.events[runKey]; ok {
+		s.touchEventLocked(runKey)
 		return ev
 	}
 	var ev []Event
@@ -395,6 +445,8 @@ func (s *spaceStore) loadEventsLocked(runKey string) []Event {
 	}
 	s.events[runKey] = ev
 	s.seqs[runKey] = maxSeq
+	s.touchEventLocked(runKey)
+	s.evictEventsLocked()
 	return ev
 }
 
@@ -588,6 +640,7 @@ func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
 	s.sessions[spaceID] = append(ss[:idx], ss[idx+1:]...)
 	runKey := spaceRunKey(spaceID, sessionID)
 	delete(s.events, runKey)
+	s.dropEventOrderLocked(runKey)
 	delete(s.streams, runKey)
 	delete(s.seqs, runKey)
 	delete(s.states, runKey)
@@ -596,6 +649,7 @@ func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
 	var repo *spaceSessionRepository
 	if repo = s.repos[runKey]; repo != nil {
 		delete(s.repos, runKey)
+		s.dropRepoOrderLocked(runKey)
 	}
 	s.markDirtyLocked("ss:" + spaceID)
 	if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == sessionID {
@@ -698,6 +752,12 @@ func (s *spaceStore) markDirtyLocked(key string) {
 
 func (s *spaceStore) schedule() {
 	s.scheduleDelay(flushDelay)
+}
+
+func (s *spaceStore) scheduleFromRepo() {
+	s.mu.Lock()
+	s.scheduleDelay(flushDelay)
+	s.mu.Unlock()
 }
 
 func (s *spaceStore) scheduleDelay(delay time.Duration) {
@@ -844,6 +904,8 @@ func (s *spaceStore) flushPending(gen uint64) {
 	}
 	if len(failed) > 0 {
 		s.scheduleDelay(spaceFlushRetry)
+	} else {
+		s.evictEventsLocked()
 	}
 	s.mu.Unlock()
 	if len(failed) > 0 {
@@ -1645,11 +1707,46 @@ func (h *Host) openSpace(id, sessionID string) (SpaceDetail, error) {
 		detail.IndexHead = manifest.IndexHead
 		detail.StorageState = manifest.StorageState
 	} else {
-		detail.Events = h.spaces.transcript(spaceRunKey(id, sess.ID))
-		detail.LatestSeq = h.spaces.latestSeq(spaceRunKey(id, sess.ID))
+		runKey := spaceRunKey(id, sess.ID)
+		detail.Events = h.spaces.transcript(runKey)
+		detail.LatestSeq = h.spaces.latestSeq(runKey)
 		detail.StorageState = SpaceStorageLegacy
+		if spaceSessionNeedsMigration(h.spaces.sessionDir(id, sess.ID)) {
+			h.scheduleSpaceMigration(id, sess.ID)
+		}
 	}
 	return detail, nil
+}
+
+// scheduleSpaceMigration migrates a legacy session to sharded v2 storage in
+// the background after a read-only open so subsequent opens use paged shards.
+func (h *Host) scheduleSpaceMigration(spaceID, sessionID string) {
+	runKey := spaceRunKey(spaceID, sessionID)
+	h.spaceRunMu.Lock()
+	if h.spaceRunStop {
+		h.spaceRunMu.Unlock()
+		return
+	}
+	h.spaces.mu.Lock()
+	if h.spaces.migrating[runKey] {
+		h.spaces.mu.Unlock()
+		h.spaceRunMu.Unlock()
+		return
+	}
+	h.spaces.migrating[runKey] = true
+	h.spaces.mu.Unlock()
+	h.spaceRunWG.Add(1)
+	h.spaceRunMu.Unlock()
+
+	go func() {
+		defer h.spaceRunWG.Done()
+		defer func() {
+			h.spaces.mu.Lock()
+			delete(h.spaces.migrating, runKey)
+			h.spaces.mu.Unlock()
+		}()
+		_, _ = h.spaces.repositoryForRunKey(runKey, true)
+	}()
 }
 
 // healSpaceTranscript closes runs left without bot_run_end by a previous crash

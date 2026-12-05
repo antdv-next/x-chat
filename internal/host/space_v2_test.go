@@ -552,3 +552,197 @@ func TestSpaceV2CorruptionAndOpenState(t *testing.T) {
 		t.Fatal("corrupt record accepted")
 	}
 }
+
+func TestSpacePermissionRequestSlimmedToSummary(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "权限瘦身", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	huge := strings.Repeat("payload-", 5000)
+	if _, err := h.spaces.append(runKey,
+		Event{"type": "bot_run_start", "runId": "perm-run", "botId": "bot-lead", "botName": "架构师"},
+		Event{
+			"type":      "permission_request",
+			"runId":     "perm-run",
+			"requestId": "req-slim",
+			"toolCall": map[string]any{
+				"toolCallId": "tc-1",
+				"title":      "Write file",
+				"kind":       "edit",
+				"status":     "pending",
+				"locations":  []any{map[string]any{"path": "src/app.ts"}},
+				"rawInput":   huge,
+				"rawOutput":  huge,
+				"content":    []any{map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": huge}}},
+			},
+		},
+		Event{"type": "bot_run_end", "runId": "perm-run", "stopReason": "end_turn"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	shard, err := api.GetSpaceShard(sp.ID, sp.ActiveSessionID, "perm-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, _ := json.Marshal(shard)
+	if bytes.Contains(encoded, []byte("payload-")) {
+		t.Fatal("permission_request retained bloated rawInput/rawOutput/content")
+	}
+	perm := shard.Events[1]
+	if perm["toolCallId"] != "tc-1" {
+		t.Fatalf("expected top-level toolCallId reference, got %+v", perm)
+	}
+	call, _ := perm["toolCall"].(map[string]any)
+	if call["title"] != "Write file" || call["kind"] != "edit" || call["locations"] == nil {
+		t.Fatalf("permission summary fields missing: %+v", call)
+	}
+	if _, exists := call["rawInput"]; exists {
+		t.Fatal("permission_request toolCall still contains rawInput")
+	}
+	if _, exists := call["content"]; exists {
+		t.Fatal("permission_request toolCall still contains content")
+	}
+}
+
+func TestSpaceOpenLegacyTriggersBackgroundMigration(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "只读迁移", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing pre-v2 session on disk before opening.
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	h.spaces.flush()
+	h.spaces.mu.Lock()
+	delete(h.spaces.events, runKey)
+	delete(h.spaces.streams, runKey)
+	delete(h.spaces.seqs, runKey)
+	h.spaces.mu.Unlock()
+	sessDir := h.spaces.sessionDir(sp.ID, sp.ActiveSessionID)
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacy := []Event{
+		{"type": "user_message", "id": "u-1", "seq": int64(1), "t": int64(100), "blocks": []any{map[string]any{"type": "text", "text": "hello legacy"}}},
+	}
+	raw, _ := json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(sessDir, "transcript.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// First open returns legacy immediately and schedules background migration.
+	first, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.StorageState != SpaceStorageLegacy || len(first.Events) != 1 {
+		t.Fatalf("expected initial legacy open, got state=%q events=%d", first.StorageState, len(first.Events))
+	}
+
+	// Wait for background migration goroutine to finish.
+	h.spaceRunWG.Wait()
+
+	// Next open serves v2 paged storage directly.
+	second, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.StorageState != SpaceStorageV2 || len(second.Items) != 1 || second.Events != nil {
+		t.Fatalf("expected v2 after background migration, got state=%q items=%d events=%d", second.StorageState, len(second.Items), len(second.Events))
+	}
+}
+
+func TestSpaceStoreRepoLRUEviction(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	h.spaces.maxRepos = 2
+	sp, err := api.CreateSpace(SpaceInput{Name: "LRU", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := api.NewSpaceSession(sp.ID, "S2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3, err := api.NewSpaceSession(sp.ID, "S3")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, sid := range []string{sp.ActiveSessionID, s2.ID, s3.ID} {
+		rk := spaceRunKey(sp.ID, sid)
+		if _, err := h.spaces.append(rk, Event{"type": "user_message", "id": "u-" + sid, "text": "hi"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	h.spaces.mu.Lock()
+	loaded := len(h.spaces.repos)
+	_, firstPresent := h.spaces.repos[spaceRunKey(sp.ID, sp.ActiveSessionID)]
+	h.spaces.mu.Unlock()
+	if loaded != 2 {
+		t.Fatalf("expected repo LRU cap of 2, got %d", loaded)
+	}
+	if firstPresent {
+		t.Fatal("expected oldest idle session repository to be evicted")
+	}
+
+	// Evicted session still opens cleanly from disk.
+	detail, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil || detail.StorageState != SpaceStorageV2 || len(detail.Items) != 1 {
+		t.Fatalf("reopening evicted session failed: %+v err=%v", detail, err)
+	}
+}
+
+func TestSpaceV2ArtifactGC(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "GC", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	bigText := strings.Repeat("keep-me-", 4096)
+	if _, err := h.spaces.append(runKey,
+		Event{"type": "bot_run_start", "runId": "gc-run"},
+		Event{
+			"type":  "tool_call",
+			"runId": "gc-run",
+			"toolCall": map[string]any{
+				"toolCallId": "tc-gc",
+				"content": []any{
+					map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": bigText}},
+				},
+			},
+		},
+		Event{"type": "bot_run_end", "runId": "gc-run", "stopReason": "end_turn"},
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	root := h.spaces.sessionDir(sp.ID, sp.ActiveSessionID)
+	artifacts := &spaceArtifactStore{root: root}
+	orphanRef, err := artifacts.Put([]byte("orphan-unreferenced-payload"), "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptID := sha256Hex([]byte(bigText))
+
+	repo, err := h.spaces.repositoryForRunKey(runKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := repo.gcArtifacts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed != 1 {
+		t.Fatalf("expected 1 orphan artifact removed, got %d", removed)
+	}
+	if _, err := artifacts.Get(orphanRef.ArtifactID); err == nil {
+		t.Fatal("orphan artifact was not deleted by GC")
+	}
+	if got, err := artifacts.Get(keptID); err != nil || string(got) != bigText {
+		t.Fatalf("referenced artifact was damaged or removed: err=%v len=%d", err, len(got))
+	}
+}

@@ -197,6 +197,16 @@ func (h *Host) getSpaceArtifact(spaceID, sessionID, artifactID string) (SpaceArt
 
 func normalizeSpaceEvent(event Event, artifacts *spaceArtifactStore) (Event, error) {
 	cp := cloneSpaceEventValue(event).(map[string]any)
+	if eventType, _ := cp["type"].(string); eventType == "permission_request" {
+		if call, ok := cp["toolCall"].(map[string]any); ok {
+			slim := slimPermissionToolCall(call)
+			if id, _ := slim["toolCallId"].(string); id != "" {
+				cp["toolCallId"] = id
+			}
+			cp["toolCall"] = slim
+		}
+		return cp, nil
+	}
 	if call, ok := cp["toolCall"].(map[string]any); ok {
 		delete(call, "rawOutput")
 		if err := normalizeSpaceToolContent(call, artifacts); err != nil {
@@ -299,6 +309,16 @@ func normalizeSpaceImageBlock(block map[string]any, artifacts *spaceArtifactStor
 	delete(block, "data")
 	block["artifactRef"] = ref
 	return nil
+}
+
+func slimPermissionToolCall(call map[string]any) map[string]any {
+	out := make(map[string]any, 5)
+	for _, key := range []string{"toolCallId", "title", "kind", "status", "locations"} {
+		if v, ok := call[key]; ok && v != nil {
+			out[key] = v
+		}
+	}
+	return out
 }
 
 func truncateSpaceArtifactText(text string) string {

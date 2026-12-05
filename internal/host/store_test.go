@@ -112,3 +112,43 @@ func TestOpenStoreHealsLegacyTruncatedAutoTitle(t *testing.T) {
 		t.Fatalf("expected locked title untouched, got %q", lockedMeta.Title)
 	}
 }
+
+func TestStoreTranscriptLRUEviction(t *testing.T) {
+	dir := t.TempDir()
+	st, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.flush)
+	st.maxEv = 2
+
+	for _, id := range []string{"c1", "c2", "c3"} {
+		st.create(Meta{ID: id, Title: id})
+		st.append(id, Event{"type": "user_message", "text": "msg-" + id})
+	}
+	// Dirty transcripts are never evicted before flush.
+	st.mu.Lock()
+	if len(st.events) != 3 {
+		st.mu.Unlock()
+		t.Fatalf("expected dirty transcripts to remain resident, got %d", len(st.events))
+	}
+	st.mu.Unlock()
+
+	st.flush()
+	st.mu.Lock()
+	if len(st.events) != 2 {
+		st.mu.Unlock()
+		t.Fatalf("expected LRU eviction down to 2 after flush, got %d", len(st.events))
+	}
+	if _, stillLoaded := st.events["c1"]; stillLoaded {
+		st.mu.Unlock()
+		t.Fatal("expected oldest conversation c1 to be evicted")
+	}
+	st.mu.Unlock()
+
+	// Evicted conversation transparently reloads from disk on read.
+	evs := st.transcript("c1")
+	if len(evs) != 1 || evs[0]["text"] != "msg-c1" {
+		t.Fatalf("expected c1 to reload from disk, got %+v", evs)
+	}
+}

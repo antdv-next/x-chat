@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
@@ -82,8 +83,13 @@ type spaceSessionRepository struct {
 	seq        int64
 	pageSeq    uint64
 	dirty      bool
+	busy       atomic.Bool
 	closed     bool
 	write      func(string, []byte) error
+}
+
+func (r *spaceSessionRepository) refreshBusyLocked() {
+	r.busy.Store(r.dirty || len(r.active) > 0)
 }
 
 func newSpaceSessionRepository(s *spaceStore, spaceID, sessionID string, sess SpaceSession) (*spaceSessionRepository, error) {
@@ -307,6 +313,7 @@ func (r *spaceSessionRepository) append(events ...Event) ([]Event, error) {
 		}
 		r.dirty = false
 		r.manifest.PersistenceError = ""
+		r.refreshBusyLocked()
 		return stamped, nil
 	}
 	for _, active := range touched {
@@ -316,8 +323,9 @@ func (r *spaceSessionRepository) append(events ...Event) ([]Event, error) {
 		}
 	}
 	r.dirty = true
+	r.refreshBusyLocked()
 	if r.store != nil {
-		r.store.schedule()
+		r.store.scheduleFromRepo()
 	}
 	return stamped, nil
 }
@@ -442,6 +450,7 @@ func (r *spaceSessionRepository) createActiveItemLocked(itemID string, event Eve
 		SchemaVersion: spaceV2SchemaVersion,
 	}
 	r.active[itemID] = active
+	r.refreshBusyLocked()
 	if err := r.upsertItemLocked(item); err != nil {
 		return nil, err
 	}
@@ -699,8 +708,11 @@ func (r *spaceSessionRepository) persistTouchedLocked(touched map[string]*spaceA
 
 func (r *spaceSessionRepository) markPersistenceErrorLocked(err error) {
 	r.dirty = true
+	r.refreshBusyLocked()
 	r.manifest.PersistenceError = err.Error()
-	r.store.schedule()
+	if r.store != nil {
+		r.store.scheduleFromRepo()
+	}
 }
 
 func (r *spaceSessionRepository) flush() error {
@@ -718,6 +730,7 @@ func (r *spaceSessionRepository) flush() error {
 	}
 	r.dirty = false
 	r.manifest.PersistenceError = ""
+	r.refreshBusyLocked()
 	return nil
 }
 
@@ -737,6 +750,7 @@ func (r *spaceSessionRepository) close() error {
 		}
 	}
 	r.closed = true
+	r.busy.Store(false)
 	for _, active := range r.active {
 		if active.file != nil {
 			if err := active.file.Close(); err != nil && first == nil {
@@ -901,6 +915,7 @@ func (r *spaceSessionRepository) openActiveItem(item SpaceIndexItem) error {
 		return err
 	}
 	r.active[item.ItemID] = active
+	r.refreshBusyLocked()
 	events, err := readSpaceShardRef(r.root, item.Shard)
 	if err != nil {
 		return err
@@ -1371,18 +1386,75 @@ func (r *spaceSessionRepository) recentEvents(afterSeq, beforeSeq int64, limit i
 	return events, nil
 }
 
+func (r *spaceSessionRepository) isBusy() bool {
+	return r.busy.Load()
+}
+
+func (s *spaceStore) touchRepoLocked(runKey string) {
+	s.dropRepoOrderLocked(runKey)
+	s.repoOrder = append(s.repoOrder, runKey)
+}
+
+func (s *spaceStore) dropRepoOrderLocked(runKey string) {
+	for i, cur := range s.repoOrder {
+		if cur == runKey {
+			s.repoOrder = append(s.repoOrder[:i], s.repoOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *spaceStore) evictReposLocked() []*spaceSessionRepository {
+	limit := s.maxRepos
+	if limit <= 0 {
+		limit = defaultMaxSpaceRepos
+	}
+	if len(s.repos) <= limit {
+		return nil
+	}
+	var evicted []*spaceSessionRepository
+	kept := s.repoOrder[:0]
+	for _, rk := range s.repoOrder {
+		repo, ok := s.repos[rk]
+		if !ok {
+			continue
+		}
+		if len(s.repos) > limit && !repo.isBusy() {
+			delete(s.repos, rk)
+			evicted = append(evicted, repo)
+			continue
+		}
+		kept = append(kept, rk)
+	}
+	s.repoOrder = kept
+	return evicted
+}
+
+func (s *spaceStore) closeAllRepos() {
+	s.mu.Lock()
+	repos := make([]*spaceSessionRepository, 0, len(s.repos))
+	for rk, repo := range s.repos {
+		repos = append(repos, repo)
+		delete(s.repos, rk)
+	}
+	s.repoOrder = nil
+	s.mu.Unlock()
+	for _, repo := range repos {
+		_ = repo.close()
+	}
+}
+
 func (s *spaceStore) repositoryForRunKey(runKey string, create bool) (*spaceSessionRepository, error) {
 	spaceID, sessionID := splitSpaceRunKey(runKey)
 	s.mu.Lock()
 	if existing := s.repos[runKey]; existing != nil {
-		s.mu.Unlock()
 		if !create || existing.storageState() == SpaceStorageV2 {
+			s.touchRepoLocked(runKey)
+			s.mu.Unlock()
 			return existing, nil
 		}
-		s.mu.Lock()
-		if s.repos[runKey] == existing {
-			delete(s.repos, runKey)
-		}
+		delete(s.repos, runKey)
+		s.dropRepoOrderLocked(runKey)
 		s.mu.Unlock()
 		_ = existing.close()
 		return s.openSpaceRepository(runKey, spaceID, sessionID, true)
@@ -1413,13 +1485,18 @@ func (s *spaceStore) openSpaceRepository(runKey, spaceID, sessionID string, crea
 		return nil, errors.New("协作会话不存在")
 	}
 	s.mu.Unlock()
+	migrated := false
 	if create {
 		s.legacyGate.Lock()
 		defer s.legacyGate.Unlock()
 		s.flush()
 		s.mu.Lock()
+		_, stillExists := s.spaces[spaceID]
 		existing := s.repos[runKey]
 		s.mu.Unlock()
+		if !stillExists {
+			return nil, errors.New("协作空间不存在")
+		}
 		if existing != nil && existing.storageState() == SpaceStorageV2 {
 			return existing, nil
 		}
@@ -1428,8 +1505,11 @@ func (s *spaceStore) openSpaceRepository(runKey, spaceID, sessionID string, crea
 			if err := migrateLegacySpaceSession(s, spaceID, sessionID, sess); err != nil {
 				logf("迁移协作会话失败，保留旧存储: %v", err)
 			} else {
+				migrated = true
 				s.mu.Lock()
 				delete(s.events, runKey)
+				delete(s.streams, runKey)
+				s.dropEventOrderLocked(runKey)
 				delete(s.seqs, runKey)
 				s.mu.Unlock()
 			}
@@ -1443,15 +1523,118 @@ func (s *spaceStore) openSpaceRepository(runKey, spaceID, sessionID string, crea
 		_ = repo.close()
 		return nil, nil
 	}
+	if migrated {
+		_, _ = repo.gcArtifacts()
+	}
 	s.mu.Lock()
+	if _, stillExists := s.spaces[spaceID]; !stillExists {
+		s.mu.Unlock()
+		_ = repo.close()
+		return nil, errors.New("协作空间不存在")
+	}
 	if existing := s.repos[runKey]; existing != nil {
+		s.touchRepoLocked(runKey)
 		s.mu.Unlock()
 		_ = repo.close()
 		return existing, nil
 	}
 	s.repos[runKey] = repo
+	s.touchRepoLocked(runKey)
+	evicted := s.evictReposLocked()
 	s.mu.Unlock()
+	for _, old := range evicted {
+		_ = old.close()
+	}
 	return repo, nil
+}
+
+// gcArtifacts scans all indexed shards and tool-detail files in this v2 session
+// and removes any unreferenced files in artifacts/, returning how many were deleted.
+func (r *spaceSessionRepository) gcArtifacts() (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.manifest.StorageState != SpaceStorageV2 {
+		return 0, nil
+	}
+	referenced := map[string]bool{}
+	collectRef := func(ref SpaceArtifactRef) error {
+		if ref.ArtifactID != "" {
+			referenced[ref.ArtifactID] = true
+		}
+		return nil
+	}
+	ignoreTool := func(string, string) error { return nil }
+	pageID := r.manifest.FirstPage
+	if pageID == "" && r.latestPage != nil {
+		pageID = r.latestPage.PageID
+	}
+	for pageID != "" {
+		page, err := r.readPage(pageID)
+		if err != nil {
+			return 0, err
+		}
+		for _, item := range page.Items {
+			locator, err := r.readLocator(item.ItemID)
+			if err != nil {
+				return 0, err
+			}
+			events, err := readSpaceShardRef(r.root, locator.Item.Shard)
+			if err != nil {
+				return 0, err
+			}
+			for _, ev := range events {
+				_ = walkSpaceMigrationRefs(ev, collectRef, ignoreTool)
+			}
+		}
+		pageID = page.NextPage
+	}
+	toolDir := filepath.Join(r.root, "tool-details")
+	if entries, err := os.ReadDir(toolDir); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+				continue
+			}
+			full, err := resolveSpaceSessionPath(r.root, path.Join("tool-details", entry.Name()))
+			if err != nil {
+				continue
+			}
+			if raw, err := os.ReadFile(full); err == nil {
+				var detail any
+				if json.Unmarshal(raw, &detail) == nil {
+					_ = walkSpaceMigrationRefs(detail, collectRef, ignoreTool)
+				}
+			}
+		}
+	}
+	artifactsDir := filepath.Join(r.root, "artifacts")
+	entries, err := os.ReadDir(artifactsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || len(name) != sha256.Size*2 {
+			continue
+		}
+		if _, err := hex.DecodeString(name); err != nil {
+			continue
+		}
+		if referenced[name] {
+			continue
+		}
+		full, err := resolveSpaceSessionPath(r.root, path.Join("artifacts", name))
+		if err != nil {
+			continue
+		}
+		if err := os.Remove(full); err == nil {
+			removed++
+		}
+	}
+	return removed, nil
 }
 
 func spaceSessionNeedsMigration(root string) bool {

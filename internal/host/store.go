@@ -22,8 +22,10 @@ type store struct {
 	flushMu sync.Mutex
 	mu      sync.Mutex
 	metas   map[string]*Meta
-	events  map[string][]Event // loaded transcripts
+	events  map[string][]Event // loaded transcripts (bounded by LRU)
 	streams map[string]*streamCompactState
+	evOrder []string // LRU order for loaded transcripts (oldest first)
+	maxEv   int      // max clean transcripts retained in memory
 	dirty   map[string]bool
 	/** Conversations deleted here, so a merge with the file doesn't bring them back. */
 	gone            map[string]bool
@@ -32,9 +34,10 @@ type store struct {
 }
 
 const (
-	indexKey        = "\x00index"
-	flushDelay      = 400 * time.Millisecond
-	flushRetryDelay = 2 * time.Second
+	indexKey                   = "\x00index"
+	flushDelay                 = 400 * time.Millisecond
+	flushRetryDelay            = 2 * time.Second
+	defaultMaxLoadedTranscript = 24
 )
 
 func openStore(dir string) (*store, error) {
@@ -46,6 +49,7 @@ func openStore(dir string) (*store, error) {
 		metas:   map[string]*Meta{},
 		events:  map[string][]Event{},
 		streams: map[string]*streamCompactState{},
+		maxEv:   defaultMaxLoadedTranscript,
 		dirty:   map[string]bool{},
 		gone:    map[string]bool{},
 	}
@@ -176,8 +180,10 @@ func (s *store) create(m Meta) {
 	s.metas[m.ID] = &cp
 	s.events[m.ID] = []Event{}
 	delete(s.streams, m.ID)
+	s.touchEventLocked(m.ID)
 	s.dirty[indexKey] = true
 	s.dirty[m.ID] = true
+	s.evictEventsLocked()
 	s.schedule(flushDelay)
 }
 
@@ -188,12 +194,50 @@ func (s *store) remove(id string) {
 	delete(s.metas, id)
 	delete(s.events, id)
 	delete(s.streams, id)
+	s.dropEventOrderLocked(id)
 	delete(s.dirty, id)
 	s.gone[id] = true
 	s.dirty[indexKey] = true
 	s.schedule(flushDelay)
 	s.mu.Unlock()
 	_ = os.Remove(s.path(id))
+}
+
+func (s *store) touchEventLocked(id string) {
+	s.dropEventOrderLocked(id)
+	s.evOrder = append(s.evOrder, id)
+}
+
+func (s *store) dropEventOrderLocked(id string) {
+	for i, cur := range s.evOrder {
+		if cur == id {
+			s.evOrder = append(s.evOrder[:i], s.evOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *store) evictEventsLocked() {
+	limit := s.maxEv
+	if limit <= 0 {
+		limit = defaultMaxLoadedTranscript
+	}
+	if len(s.events) <= limit {
+		return
+	}
+	kept := s.evOrder[:0]
+	for _, id := range s.evOrder {
+		if _, ok := s.events[id]; !ok {
+			continue
+		}
+		if len(s.events) > limit && !s.dirty[id] {
+			delete(s.events, id)
+			delete(s.streams, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	s.evOrder = kept
 }
 
 func (s *store) path(id string) string {
@@ -232,6 +276,7 @@ func (s *store) transcript(id string) []Event {
 
 func (s *store) loadLocked(id string) []Event {
 	if ev, ok := s.events[id]; ok {
+		s.touchEventLocked(id)
 		return ev
 	}
 	var ev []Event
@@ -242,6 +287,8 @@ func (s *store) loadLocked(id string) []Event {
 		ev = []Event{}
 	}
 	s.events[id] = ev
+	s.touchEventLocked(id)
+	s.evictEventsLocked()
 	return ev
 }
 
@@ -344,6 +391,9 @@ func (s *store) flushPending(generation uint64) {
 		}
 	}
 	if len(failed) == 0 {
+		s.mu.Lock()
+		s.evictEventsLocked()
+		s.mu.Unlock()
 		return
 	}
 	s.mu.Lock()

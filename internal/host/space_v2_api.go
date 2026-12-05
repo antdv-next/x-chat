@@ -21,6 +21,9 @@ func spaceToolDetailPath(toolCallID string) (string, error) {
 }
 
 func externalizeSpaceToolEvent(event Event, root string, write func(string, []byte) error) error {
+	if spaceEventType(event) == "permission_request" {
+		return nil
+	}
 	call, _ := event["toolCall"].(map[string]any)
 	if call == nil {
 		return nil
