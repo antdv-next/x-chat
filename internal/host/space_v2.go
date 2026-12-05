@@ -2234,12 +2234,7 @@ func writeSpaceAtomicDurable(filePath string, data []byte) error {
 		return err
 	}
 	cleanup = false
-	dir, err := os.Open(parent)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return dir.Sync()
+	return syncDir(parent)
 }
 
 func openSpaceActiveFile(root, rel string) (*os.File, error) {
