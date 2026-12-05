@@ -19,14 +19,15 @@ import (
 type store struct {
 	dir string
 
-	flushMu sync.Mutex
-	mu      sync.Mutex
-	metas   map[string]*Meta
-	events  map[string][]Event // loaded transcripts (bounded by LRU)
-	streams map[string]*streamCompactState
-	evOrder []string // LRU order for loaded transcripts (oldest first)
-	maxEv   int      // max clean transcripts retained in memory
-	dirty   map[string]bool
+	flushMu   sync.Mutex
+	mu        sync.Mutex
+	metas     map[string]*Meta
+	events    map[string][]Event // loaded transcripts (bounded by LRU)
+	streams   map[string]*streamCompactState
+	streaming map[string]bool // conversations between user_message and turn_end
+	evOrder   []string        // LRU order for loaded transcripts (oldest first)
+	maxEv     int             // max clean transcripts retained in memory
+	dirty     map[string]bool
 	/** Conversations deleted here, so a merge with the file doesn't bring them back. */
 	gone            map[string]bool
 	timer           *time.Timer
@@ -45,13 +46,14 @@ func openStore(dir string) (*store, error) {
 		return nil, err
 	}
 	s := &store{
-		dir:     dir,
-		metas:   map[string]*Meta{},
-		events:  map[string][]Event{},
-		streams: map[string]*streamCompactState{},
-		maxEv:   defaultMaxLoadedTranscript,
-		dirty:   map[string]bool{},
-		gone:    map[string]bool{},
+		dir:       dir,
+		metas:     map[string]*Meta{},
+		events:    map[string][]Event{},
+		streams:   map[string]*streamCompactState{},
+		streaming: map[string]bool{},
+		maxEv:     defaultMaxLoadedTranscript,
+		dirty:     map[string]bool{},
+		gone:      map[string]bool{},
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "index.json"))
 	if err == nil {
@@ -194,6 +196,7 @@ func (s *store) remove(id string) {
 	delete(s.metas, id)
 	delete(s.events, id)
 	delete(s.streams, id)
+	delete(s.streaming, id)
 	s.dropEventOrderLocked(id)
 	delete(s.dirty, id)
 	s.gone[id] = true
@@ -230,7 +233,7 @@ func (s *store) evictEventsLocked() {
 		if _, ok := s.events[id]; !ok {
 			continue
 		}
-		if len(s.events) > limit && !s.dirty[id] {
+		if len(s.events) > limit && !s.dirty[id] && !s.streaming[id] {
 			delete(s.events, id)
 			delete(s.streams, id)
 			continue
@@ -321,6 +324,11 @@ func (s *store) append(id string, events ...Event) {
 	st := s.streamStateLocked(id)
 	for _, e := range events {
 		ev = st.compact(ev, e, false)
+		if e["type"] == "turn_end" {
+			delete(s.streaming, id)
+		} else {
+			s.streaming[id] = true
+		}
 	}
 	s.events[id] = ev
 	s.dirty[id] = true

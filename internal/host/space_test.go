@@ -28,6 +28,7 @@ func newTestSpaceHost(t *testing.T) (*Host, *API) {
 		t.Fatal(err)
 	}
 	t.Cleanup(spSt.flush)
+	t.Cleanup(spSt.closeAllRepos)
 	s := loadSettings(dir)
 	s.Bots = []Bot{
 		{ID: "bot-lead", Name: "架构师", Description: "负责架构拆解与最终把关", AgentID: "claude-code", Enabled: true},
@@ -1121,6 +1122,7 @@ func TestSpaceAppendNormalizesPersistedAndPushedEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(reopened.closeAllRepos)
 	reopenedRepo, err := reopened.repositoryForRunKey(runKey, false)
 	if err != nil {
 		t.Fatalf("reopen v2 repository: %v", err)

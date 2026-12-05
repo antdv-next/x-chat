@@ -639,6 +639,7 @@ func (r *spaceSessionRepository) upsertItemLocked(item SpaceIndexItem) error {
 	page.SeqEnd = spaceIndexPageSeqEnd(page)
 	if page != r.latestPage && page.Sealed {
 		page.SHA256 = spaceIndexPageHash(page)
+		page.Ref.SHA256 = page.SHA256
 		if err := r.persistPageLocked(page); err != nil {
 			return err
 		}
@@ -647,6 +648,19 @@ func (r *spaceSessionRepository) upsertItemLocked(item SpaceIndexItem) error {
 		}
 	}
 	return nil
+}
+
+// itemPageIDLocked reports the page that owns itemID without scanning. The
+// locator's PageID is informational, but it should not claim the head page for
+// an item that lives on an older page.
+func (r *spaceSessionRepository) itemPageIDLocked(itemID string) string {
+	if pageID := r.itemPage[itemID]; pageID != "" {
+		return pageID
+	}
+	if r.latestPage != nil {
+		return r.latestPage.PageID
+	}
+	return ""
 }
 
 // itemPageForLocked locates the page that owns itemID. The hint map is filled
@@ -1246,7 +1260,7 @@ func (r *spaceSessionRepository) persistLocatorLocked(item SpaceIndexItem) error
 	locator := spaceItemLocator{
 		SpaceID:   r.spaceID,
 		SessionID: r.sessionID,
-		PageID:    r.latestPage.PageID,
+		PageID:    r.itemPageIDLocked(item.ItemID),
 		Item:      item,
 	}
 	b, err := json.Marshal(locator)
@@ -1267,14 +1281,10 @@ func (r *spaceSessionRepository) readLocator(itemID string) (spaceItemLocator, e
 	if active := r.active[itemID]; active != nil {
 		item := active.item
 		item.Shard = active.shardRef()
-		pageID := ""
-		if r.latestPage != nil {
-			pageID = r.latestPage.PageID
-		}
 		return spaceItemLocator{
 			SpaceID:   r.spaceID,
 			SessionID: r.sessionID,
-			PageID:    pageID,
+			PageID:    r.itemPageIDLocked(item.ItemID),
 			Item:      item,
 		}, nil
 	}

@@ -192,6 +192,7 @@ func TestWorkspaceSearchResolvesSymlinkedRoot(t *testing.T) {
 	if err := os.Symlink(realRoot, linkRoot); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
+	t.Cleanup(func() { _ = os.Remove(linkRoot) })
 
 	res, err := searchWorkspaceContent(context.Background(), linkRoot, "needle", WorkspaceSearchOptions{})
 	if err != nil {
@@ -274,6 +275,13 @@ func TestWorkspaceReadWriteRejectsSymlinkEscape(t *testing.T) {
 	if err := os.Symlink(inside, filepath.Join(root, "internal-link.txt")); err != nil {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
+	// Windows cannot remove a non-empty directory through a dangling symlink
+	// during TempDir cleanup, so drop the links first.
+	t.Cleanup(func() {
+		for _, name := range []string{"escape-file.txt", "escape-dir", "internal-link.txt"} {
+			_ = os.Remove(filepath.Join(root, name))
+		}
+	})
 
 	// Reading through symlinks pointing outside root must be rejected.
 	if _, err := readWorkspaceFile(root, "escape-file.txt"); err == nil {
