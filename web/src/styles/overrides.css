@@ -512,6 +512,14 @@
 .xc-chevron.is-open {
   transform: rotate(0deg);
 }
+/* Space session rows: keep the preview line visible and rock-steady on hover;
+   only make room on the title line where the inline action icons appear. */
+.ss-title {
+  transition: padding-right 0.14s var(--ease);
+}
+.ss-row.has-actions:hover .ss-title {
+  padding-right: 20px;
+}
 .xc-bot-stack {
   display: inline-flex;
   align-items: center;
@@ -670,7 +678,6 @@
   color: var(--text-3);
   line-height: 15px;
   min-width: 0;
-  transition: opacity 0.14s var(--ease);
 }
 .xc-convs .conv-sub {
   display: inline-flex;
@@ -695,6 +702,8 @@
 }
 .xc-convs .conv-time {
   flex-shrink: 0;
+  min-width: 24px;
+  text-align: right;
   font-size: 10.5px;
   opacity: 0.7;
   padding-left: 4px;
@@ -764,11 +773,9 @@
 .xc-convs:not(.is-selecting) .antd-conversations-item:hover .st-pill,
 .xc-convs:not(.is-selecting) .antd-conversations-item:hover .st-done-ic,
 .xc-convs:not(.is-selecting) .antd-conversations-item:hover .conv-time,
-.xc-convs:not(.is-selecting) .antd-conversations-item:hover .conv-meta,
 .xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .st-pill,
 .xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .st-done-ic,
-.xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .conv-time,
-.xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .conv-meta {
+.xc-convs:not(.is-selecting) .antd-conversations-item:has(.ant-dropdown-open) .conv-time {
   opacity: 0;
   pointer-events: none;
 }
