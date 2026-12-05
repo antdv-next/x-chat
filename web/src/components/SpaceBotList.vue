@@ -871,17 +871,11 @@ async function onStopAll() {
                       </div>
                     </template>
                     <template #content>
-                      <div class="flex flex-col gap-1.5">
-                        <div v-if="splitSkillPrefix(turn.promptText).skill" class="xc-skill-chip">
-                          <span class="xc-skill-label mono">
-                            <span class="xc-skill-slash">/</span
-                            ><span class="xc-skill-name">{{ splitSkillPrefix(turn.promptText).skill }}</span>
-                          </span>
-                        </div>
-                        <div v-if="splitSkillPrefix(turn.promptText).rest" class="user-text whitespace-pre-wrap break-words">
-                          {{ splitSkillPrefix(turn.promptText).rest }}
-                        </div>
-                      </div>
+                      <div class="user-text whitespace-pre-wrap break-words"><span
+                        v-if="splitSkillPrefix(turn.promptText).skill"
+                        class="xc-skill-chip"
+                        :class="{ 'mr-1.5': Boolean(splitSkillPrefix(turn.promptText).rest) }"
+                      ><span class="xc-skill-label mono"><span class="xc-skill-slash">/</span><span class="xc-skill-name">{{ splitSkillPrefix(turn.promptText).skill }}</span></span></span>{{ splitSkillPrefix(turn.promptText).rest }}</div>
                     </template>
                   </Bubble>
                 </div>

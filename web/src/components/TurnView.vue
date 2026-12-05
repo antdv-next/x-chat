@@ -419,12 +419,11 @@ const actionItems = computed<ActionItemType[]>(() => {
                 class="max-w-[240px]"
               />
             </div>
-            <div v-if="userSkill.skill" class="xc-skill-chip">
-              <span class="xc-skill-label mono">
-                <span class="xc-skill-slash">/</span><span class="xc-skill-name">{{ userSkill.skill }}</span>
-              </span>
-            </div>
-            <div v-if="userSkill.rest" class="user-text whitespace-pre-wrap break-words">{{ userSkill.rest }}</div>
+            <div v-if="userSkill.skill || userSkill.rest" class="user-text whitespace-pre-wrap break-words"><span
+              v-if="userSkill.skill"
+              class="xc-skill-chip"
+              :class="{ 'mr-1.5': Boolean(userSkill.rest) }"
+            ><span class="xc-skill-label mono"><span class="xc-skill-slash">/</span><span class="xc-skill-name">{{ userSkill.skill }}</span></span></span>{{ userSkill.rest }}</div>
           </div>
         </template>
       </Bubble>

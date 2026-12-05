@@ -1403,7 +1403,7 @@
 .xc-skill-chip {
   display: inline-flex;
   align-items: center;
-  align-self: flex-start;
+  vertical-align: baseline;
   height: 21px;
   padding: 0 7px;
   border-radius: 6px;
