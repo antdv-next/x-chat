@@ -16,11 +16,11 @@ import {
 import { Think } from "@antdv-next/x";
 import { message } from "antdv-next";
 import { computed, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
-import { api, inApp } from "../api";
+import { api, inApp, spaceArtifactUrl } from "../api";
 import { activeMeta, activeSpace, openWorkspaceFile } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import type { Segment } from "../transcript";
-import type { ToolCall } from "../types";
+import type { SpaceToolDetail, ToolCall } from "../types";
 import DiffView from "./DiffView.vue";
 import TextBlock from "./TextBlock.vue";
 
@@ -37,6 +37,8 @@ const props = defineProps<{
    * `open`: compact clickable status row that emits `open` instead of expanding inline (Space main feed).
    */
   clickMode?: "expand" | "open";
+  spaceId?: string;
+  sessionId?: string;
 }>();
 
 const emit = defineEmits<{
@@ -102,8 +104,11 @@ function diffsOf(call: ToolCall) {
 function textOutputOf(call: ToolCall): string {
   const text: string[] = [];
   for (const c of call.content ?? []) {
-    if (c.type === "content" && c.content.type === "text" && c.content.text) {
-      text.push(c.content.text);
+    if (c.type === "content" && c.content.type === "text") {
+      const artifactId = c.content.artifactRef?.artifactId;
+      const fullText = artifactId ? artifactTexts.value[artifactKey(artifactId)] : undefined;
+      const value = fullText ?? c.content.text;
+      if (value) text.push(value);
     }
   }
   return text.join("\n").trim().slice(0, 6000);
@@ -111,11 +116,22 @@ function textOutputOf(call: ToolCall): string {
 
 function hasTextOutput(call: ToolCall): boolean {
   for (const c of call.content ?? []) {
-    if (c.type === "content" && c.content.type === "text" && c.content.text && c.content.text.trim()) {
+    if (c.type === "content" && c.content.type === "text" && c.content.text?.trim()) {
       return true;
     }
   }
   return false;
+}
+
+function artifactStateOf(call: ToolCall): "loading" | "error" | undefined {
+  for (const content of call.content ?? []) {
+    if (content.type !== "content" || content.content.type !== "text") continue;
+    const artifactId = content.content.artifactRef?.artifactId;
+    if (artifactId && artifactStates.value[artifactKey(artifactId)]) {
+      return artifactStates.value[artifactKey(artifactId)];
+    }
+  }
+  return undefined;
 }
 
 function hasDiff(call: ToolCall): boolean {
@@ -137,7 +153,7 @@ function rawInputJsonOf(call: ToolCall): string {
 }
 
 function hasDetail(call: ToolCall): boolean {
-  if (hasDiff(call) || hasTextOutput(call)) return true;
+  if (call.detailRef || hasDiff(call) || hasTextOutput(call)) return true;
   if (call.kind === "execute" && (commandOf(call) || titleOf(call).length > 60)) return true;
   if (call.rawInput != null) {
     if (typeof call.rawInput === "object") {
@@ -353,6 +369,114 @@ const headerTitle = computed(() => {
 const expandedKeys = ref<Set<string>>(new Set());
 const mountedKeys = ref<Set<string>>(new Set());
 const pendingExpand = new Set<string>();
+const artifactTexts = ref<Record<string, string>>({});
+const artifactStates = ref<Record<string, "loading" | "error">>({});
+const artifactPending = new Set<string>();
+const toolDetails = ref<Record<string, SpaceToolDetail["data"]>>({});
+const toolDetailStates = ref<Record<string, "loading" | "error">>({});
+const toolDetailPending = new Set<string>();
+
+function artifactKey(artifactId: string) {
+  return `${props.spaceId ?? ""}/${props.sessionId ?? ""}/${artifactId}`;
+}
+
+function loadToolArtifacts(call: ToolCall) {
+  if (!props.spaceId || !props.sessionId) return;
+  for (const content of call.content ?? []) {
+    if (content.type !== "content" || content.content.type !== "text") continue;
+    const artifactId = content.content.artifactRef?.artifactId;
+    if (!artifactId) continue;
+    const key = artifactKey(artifactId);
+    if (key in artifactTexts.value || key in artifactStates.value || artifactPending.has(key)) continue;
+    artifactPending.add(key);
+    artifactStates.value = { ...artifactStates.value, [key]: "loading" };
+    const request = inApp
+      ? api.getSpaceArtifact(props.spaceId, props.sessionId, artifactId).then((artifact) => {
+          const bytes = Uint8Array.from(atob(artifact.data), (char) => char.charCodeAt(0));
+          return new TextDecoder().decode(bytes);
+        })
+      : fetch(spaceArtifactUrl(props.spaceId, props.sessionId, artifactId)).then((response) => {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          return response.text();
+        });
+    void request
+      .then((text) => {
+        artifactTexts.value = { ...artifactTexts.value, [key]: text };
+        const states = { ...artifactStates.value };
+        delete states[key];
+        artifactStates.value = states;
+      })
+      .catch(() => {
+        artifactStates.value = { ...artifactStates.value, [key]: "error" };
+      })
+      .finally(() => artifactPending.delete(key));
+  }
+}
+
+function toolDetailKey(toolCallId: string) {
+  return `${props.spaceId ?? ""}/${props.sessionId ?? ""}/${toolCallId}`;
+}
+
+function toolDetailStateOf(call: ToolCall): "loading" | "error" | undefined {
+  return toolDetailStates.value[toolDetailKey(call.toolCallId)];
+}
+
+function loadToolDetail(call: ToolCall) {
+  if (!call.detailRef || !props.spaceId || !props.sessionId) return;
+  const id = call.toolCallId;
+  const key = toolDetailKey(id);
+  if (key in toolDetails.value || key in toolDetailStates.value || toolDetailPending.has(key)) return;
+  toolDetailPending.add(key);
+  toolDetailStates.value = { ...toolDetailStates.value, [key]: "loading" };
+  void api.getSpaceToolDetail(props.spaceId, props.sessionId, id)
+    .then((detail) => {
+      toolDetails.value = { ...toolDetails.value, [key]: detail.data };
+      const states = { ...toolDetailStates.value };
+      delete states[key];
+      toolDetailStates.value = states;
+    })
+    .catch(() => {
+      toolDetailStates.value = { ...toolDetailStates.value, [key]: "error" };
+    })
+    .finally(() => {
+      toolDetailPending.delete(key);
+    });
+}
+
+function toolDetailOutput(call: ToolCall): string {
+  const detail = toolDetails.value[toolDetailKey(call.toolCallId)];
+  if (!detail) return "";
+  if (typeof detail.rawOutput === "string" && detail.rawOutput) return detail.rawOutput;
+  if (Array.isArray(detail.content)) {
+    const texts = detail.content
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        if (entry && typeof entry === "object" && typeof (entry as { text?: unknown }).text === "string") {
+          return (entry as { text: string }).text;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (texts.length) return texts.join("\n");
+  } else if (typeof detail.content === "string" && detail.content) {
+    return detail.content;
+  }
+  const value = detail.rawOutput ?? detail.content ?? detail.rawInput;
+  if (typeof value === "string") return value;
+  if (value == null) return "";
+  try { return JSON.stringify(value, null, 2); } catch { return String(value); }
+}
+
+function loadExpandedArtifacts() {
+  for (const item of timelineItems.value) {
+    if (item.kind === "tool" && expandedKeys.value.has(item.id)) {
+      loadToolArtifacts(item.call);
+      loadToolDetail(item.call);
+    }
+  }
+}
+
+watch([expandedKeys, allToolCalls, () => props.spaceId, () => props.sessionId], loadExpandedArtifacts);
 
 function toggleStep(id: string) {
   if (expandedKeys.value.has(id) || pendingExpand.has(id)) {
@@ -616,8 +740,18 @@ function toggleStep(id: string) {
                       :path="d.path"
                     />
 
+                    <div
+                      v-if="artifactStateOf(item.call) || toolDetailStateOf(item.call)"
+                      class="text-[11px] text-ink-3 px-[10px]"
+                    >
+                      {{ (artifactStateOf(item.call) || toolDetailStateOf(item.call)) === "loading" ? "正在加载完整输出…" : "完整输出加载失败，当前显示预览" }}
+                    </div>
                     <pre
-                      v-if="textOutputOf(item.call)"
+                      v-if="toolDetailOutput(item.call)"
+                      class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
+                    >{{ toolDetailOutput(item.call) }}</pre>
+                    <pre
+                      v-else-if="textOutputOf(item.call)"
                       class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
                     >{{ textOutputOf(item.call) }}</pre>
                     <pre

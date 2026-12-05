@@ -19,12 +19,15 @@ import (
 type store struct {
 	dir string
 
-	flushMu sync.Mutex
-	mu      sync.Mutex
-	metas   map[string]*Meta
-	events  map[string][]Event // loaded transcripts
-	streams map[string]*streamCompactState
-	dirty   map[string]bool
+	flushMu   sync.Mutex
+	mu        sync.Mutex
+	metas     map[string]*Meta
+	events    map[string][]Event // loaded transcripts (bounded by LRU)
+	streams   map[string]*streamCompactState
+	streaming map[string]bool // conversations between user_message and turn_end
+	evOrder   []string        // LRU order for loaded transcripts (oldest first)
+	maxEv     int             // max clean transcripts retained in memory
+	dirty     map[string]bool
 	/** Conversations deleted here, so a merge with the file doesn't bring them back. */
 	gone            map[string]bool
 	timer           *time.Timer
@@ -32,9 +35,10 @@ type store struct {
 }
 
 const (
-	indexKey        = "\x00index"
-	flushDelay      = 400 * time.Millisecond
-	flushRetryDelay = 2 * time.Second
+	indexKey                   = "\x00index"
+	flushDelay                 = 400 * time.Millisecond
+	flushRetryDelay            = 2 * time.Second
+	defaultMaxLoadedTranscript = 24
 )
 
 func openStore(dir string) (*store, error) {
@@ -42,12 +46,14 @@ func openStore(dir string) (*store, error) {
 		return nil, err
 	}
 	s := &store{
-		dir:     dir,
-		metas:   map[string]*Meta{},
-		events:  map[string][]Event{},
-		streams: map[string]*streamCompactState{},
-		dirty:   map[string]bool{},
-		gone:    map[string]bool{},
+		dir:       dir,
+		metas:     map[string]*Meta{},
+		events:    map[string][]Event{},
+		streams:   map[string]*streamCompactState{},
+		streaming: map[string]bool{},
+		maxEv:     defaultMaxLoadedTranscript,
+		dirty:     map[string]bool{},
+		gone:      map[string]bool{},
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "index.json"))
 	if err == nil {
@@ -176,8 +182,10 @@ func (s *store) create(m Meta) {
 	s.metas[m.ID] = &cp
 	s.events[m.ID] = []Event{}
 	delete(s.streams, m.ID)
+	s.touchEventLocked(m.ID)
 	s.dirty[indexKey] = true
 	s.dirty[m.ID] = true
+	s.evictEventsLocked()
 	s.schedule(flushDelay)
 }
 
@@ -188,12 +196,51 @@ func (s *store) remove(id string) {
 	delete(s.metas, id)
 	delete(s.events, id)
 	delete(s.streams, id)
+	delete(s.streaming, id)
+	s.dropEventOrderLocked(id)
 	delete(s.dirty, id)
 	s.gone[id] = true
 	s.dirty[indexKey] = true
 	s.schedule(flushDelay)
 	s.mu.Unlock()
 	_ = os.Remove(s.path(id))
+}
+
+func (s *store) touchEventLocked(id string) {
+	s.dropEventOrderLocked(id)
+	s.evOrder = append(s.evOrder, id)
+}
+
+func (s *store) dropEventOrderLocked(id string) {
+	for i, cur := range s.evOrder {
+		if cur == id {
+			s.evOrder = append(s.evOrder[:i], s.evOrder[i+1:]...)
+			return
+		}
+	}
+}
+
+func (s *store) evictEventsLocked() {
+	limit := s.maxEv
+	if limit <= 0 {
+		limit = defaultMaxLoadedTranscript
+	}
+	if len(s.events) <= limit {
+		return
+	}
+	kept := s.evOrder[:0]
+	for _, id := range s.evOrder {
+		if _, ok := s.events[id]; !ok {
+			continue
+		}
+		if len(s.events) > limit && !s.dirty[id] && !s.streaming[id] {
+			delete(s.events, id)
+			delete(s.streams, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	s.evOrder = kept
 }
 
 func (s *store) path(id string) string {
@@ -224,6 +271,17 @@ func (s *store) materializeLocked(id string) []Event {
 	return ev
 }
 
+// materializeForFlushLocked snapshots a dirty transcript without touching its
+// LRU position. Counting the flush pass as an access would reorder evOrder by
+// map iteration order and evict an arbitrary conversation.
+func (s *store) materializeForFlushLocked(id string) []Event {
+	ev := s.loadWithTouchLocked(id, false)
+	if st := s.streams[id]; st != nil {
+		st.materialize(ev)
+	}
+	return ev
+}
+
 func (s *store) transcript(id string) []Event {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -231,7 +289,14 @@ func (s *store) transcript(id string) []Event {
 }
 
 func (s *store) loadLocked(id string) []Event {
+	return s.loadWithTouchLocked(id, true)
+}
+
+func (s *store) loadWithTouchLocked(id string, touch bool) []Event {
 	if ev, ok := s.events[id]; ok {
+		if touch {
+			s.touchEventLocked(id)
+		}
 		return ev
 	}
 	var ev []Event
@@ -242,6 +307,8 @@ func (s *store) loadLocked(id string) []Event {
 		ev = []Event{}
 	}
 	s.events[id] = ev
+	s.touchEventLocked(id)
+	s.evictEventsLocked()
 	return ev
 }
 
@@ -257,6 +324,11 @@ func (s *store) append(id string, events ...Event) {
 	st := s.streamStateLocked(id)
 	for _, e := range events {
 		ev = st.compact(ev, e, false)
+		if e["type"] == "turn_end" {
+			delete(s.streaming, id)
+		} else {
+			s.streaming[id] = true
+		}
 	}
 	s.events[id] = ev
 	s.dirty[id] = true
@@ -300,7 +372,7 @@ func (s *store) flushPending(generation uint64) {
 			needIndex = true
 			continue
 		}
-		ev := s.materializeLocked(id)
+		ev := s.materializeForFlushLocked(id)
 		snaps[id] = flushSnapshot{events: append([]Event(nil), ev...)}
 	}
 	if needIndex {
@@ -344,6 +416,9 @@ func (s *store) flushPending(generation uint64) {
 		}
 	}
 	if len(failed) == 0 {
+		s.mu.Lock()
+		s.evictEventsLocked()
+		s.mu.Unlock()
 		return
 	}
 	s.mu.Lock()
@@ -391,6 +466,10 @@ func writeAtomic(path string, b []byte) error {
 		}
 	}()
 	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
 		_ = f.Close()
 		return err
 	}

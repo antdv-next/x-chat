@@ -17,7 +17,7 @@ import {
   UndoOutlined,
 } from "@antdv-next/icons";
 import { App, Spin, Tooltip, message } from "antdv-next";
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { api, inApp } from "../api";
 import { renderFileIcon } from "../fileIcons";
 import { isDark, isMac, revealWorkspaceFileInTree, setFileViewerMode, store } from "../store";
@@ -38,9 +38,10 @@ import {
   workspaceEditor,
   type EditorTab,
 } from "../workspaceEditor";
-import CodeEditor from "./CodeEditor.vue";
-import FilePreview from "./FilePreview.vue";
 import WindowControls from "./WindowControls.vue";
+
+const CodeEditor = defineAsyncComponent(() => import("./CodeEditor.vue"));
+const FilePreview = defineAsyncComponent(() => import("./FilePreview.vue"));
 
 const props = withDefaults(
   defineProps<{

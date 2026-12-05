@@ -94,11 +94,7 @@ func sidecarScript(cacheDir string) (string, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, src, 0o644); err != nil {
-		return "", err
-	}
-	return path, os.Rename(tmp, path)
+	return path, writeAtomic(path, src)
 }
 
 func startSidecar(node, script string, env []string, onNotify func(method string, params json.RawMessage), onCall func(method string, params json.RawMessage) (any, error)) (*sidecarProc, error) {

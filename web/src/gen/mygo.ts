@@ -389,13 +389,39 @@ export interface Space {
   sessions?: SpaceSession[];
 }
 
-/** SpaceDetail is a space with one session's transcript and live member states. */
+/** SpaceArtifact is the desktop/API representation of a lazily loaded artifact. */
+export interface SpaceArtifact {
+  ref: SpaceArtifactRef;
+  data: string;
+}
+
+/** SpaceArtifactRef identifies a large payload stored outside the event stream. */
+export interface SpaceArtifactRef {
+  artifactId: string;
+  path: string;
+  mimeType: string;
+  size: number;
+  sha256: string;
+  compression?: string;
+  preview?: string;
+}
+
+/** SpaceDetail is a space with one session's paged transcript metadata and live member states. */
 export interface SpaceDetail {
   space: Space;
   session: SpaceSession;
   sessions: SpaceSession[];
-  events: Record<string, unknown>[];
   members: SpaceMemberLive[];
+  manifest?: SpaceSessionManifest;
+  indexPage?: SpaceIndexPage;
+  items?: SpaceIndexItem[];
+  latestSeq: number;
+  indexHead?: string;
+  hasMore: boolean;
+  nextBeforeSeq?: number;
+  storageState?: SpaceStorageState;
+  /** legacy/failed compatibility only */
+  events?: Record<string, unknown>[];
 }
 
 /** SpaceFiles holds a space's on-disk SOUL.md, MEMORY.md and auto-generated ROSTER.md. */
@@ -408,6 +434,47 @@ export interface SpaceFiles {
   soulPath: string;
   memoryPath: string;
   rosterPath: string;
+}
+
+/** SpaceIndexItem summarizes one independently displayable transcript item. */
+export interface SpaceIndexItem {
+  itemId: string;
+  /** user | bot_run | notice */
+  kind: string;
+  seqStart: number;
+  seqEnd: number;
+  t: number;
+  updatedAt: number;
+  botId?: string;
+  botName?: string;
+  preview?: string;
+  status?: string;
+  shard: SpaceShardRef;
+  hasArtifacts?: boolean;
+}
+
+/** SpaceIndexPage is a bounded, ordered page of top-level item summaries. */
+export interface SpaceIndexPage {
+  pageId: string;
+  spaceId: string;
+  sessionId: string;
+  seqStart: number;
+  seqEnd: number;
+  prevPage?: string;
+  nextPage?: string;
+  items: SpaceIndexItem[];
+  sealed: boolean;
+  sha256?: string;
+  ref: SpaceShardRef;
+}
+
+/** SpaceIndexPageResult is a cursor-based index query response. */
+export interface SpaceIndexPageResult {
+  page?: SpaceIndexPage;
+  items: SpaceIndexItem[];
+  latestSeq: number;
+  hasMore: boolean;
+  nextBeforeSeq?: number;
 }
 
 /** SpaceInput carries user-editable fields when creating or updating a Space. */
@@ -444,6 +511,36 @@ export interface SpaceMemberLive {
   activeRunId?: string;
 }
 
+/** SpaceOpenRun is the bounded manifest summary of an unfinished bot run. */
+export interface SpaceOpenRun {
+  runId: string;
+  botId?: string;
+  botName?: string;
+  itemId: string;
+  seqStart: number;
+  updatedAt: number;
+}
+
+/** SpacePendingPermission keeps unresolved permissions independent of rendering. */
+export interface SpacePendingPermission {
+  requestId: string;
+  runId?: string;
+  botId?: string;
+  toolCallId?: string;
+  title?: string;
+  updatedAt: number;
+}
+
+/** SpaceResumeResult returns complete canonical items changed after a cursor. */
+export interface SpaceResumeResult {
+  latestSeq: number;
+  items: SpaceIndexItem[];
+  shards: SpaceShard[];
+  nextAfterSeq?: number;
+  complete: boolean;
+  resetRequired?: boolean;
+}
+
 /**
  * SpaceSession is one collaboration thread inside a space: its own transcript
  * and fresh member agent contexts, while the space's members / SOUL / MEMORY
@@ -456,6 +553,54 @@ export interface SpaceSession {
   archived?: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+/** SpaceSessionManifest is the small, authoritative entry point for a v2 session. */
+export interface SpaceSessionManifest {
+  schemaVersion: number;
+  spaceId: string;
+  sessionId: string;
+  name: string;
+  preview?: string;
+  archived?: boolean;
+  createdAt: number;
+  updatedAt: number;
+  latestSeq: number;
+  latestItemId?: string;
+  indexHead?: string;
+  firstPage?: string;
+  openRuns?: SpaceOpenRun[];
+  pendingPermissions?: SpacePendingPermission[];
+  storageState: SpaceStorageState;
+  persistenceError?: string;
+}
+
+/** SpaceShard is the canonical event set for one index item. */
+export interface SpaceShard {
+  item: SpaceIndexItem;
+  events: Record<string, unknown>[];
+}
+
+/** SpaceShardRef points at a session-relative immutable or active shard. */
+export interface SpaceShardRef {
+  path: string;
+  size: number;
+  sha256?: string;
+  encoding: string;
+  schemaVersion: number;
+  sealed: boolean;
+  parts?: SpaceShardRef[];
+  offset?: number;
+  length?: number;
+}
+
+/** SpaceStorageState identifies the authoritative transcript format for a session. */
+export type SpaceStorageState = "legacy" | "migrating" | "v2" | "failed";
+
+/** SpaceToolDetail is the lazily loaded payload for one tool call. */
+export interface SpaceToolDetail {
+  toolCallId: string;
+  data: Record<string, unknown>;
 }
 
 /** TermExit reports that a PTY terminal session exited. */
@@ -640,8 +785,14 @@ export const Host = {
   editorTakePending: bind<[], EditorOpenRequest[]>("Host.EditorTakePending", () => []),
   /** GetBotFiles returns a bot's on-disk SOUL.md and MEMORY.md, creating defaults if missing. */
   getBotFiles: bind<[string], BotFiles>("Host.GetBotFiles", (botID: string) => [botID]),
+  /** GetSpaceArtifact loads one lazily stored payload from a space session. */
+  getSpaceArtifact: bind<[string, string, string], SpaceArtifact>("Host.GetSpaceArtifact", (id: string, sessionID: string, artifactID: string) => [id, sessionID, artifactID]),
   /** GetSpaceFiles returns a space's on-disk SOUL.md, MEMORY.md, and ROSTER.md. */
   getSpaceFiles: bind<[string], SpaceFiles>("Host.GetSpaceFiles", (id: string) => [id]),
+  getSpaceIndexPage: bind<[string, string, string], SpaceIndexPageResult>("Host.GetSpaceIndexPage", (id: string, sessionID: string, pageID: string) => [id, sessionID, pageID]),
+  getSpaceIndexPageBySeq: bind<[string, string, number], SpaceIndexPageResult>("Host.GetSpaceIndexPageBySeq", (id: string, sessionID: string, beforeSeq: number) => [id, sessionID, beforeSeq]),
+  getSpaceShard: bind<[string, string, string], SpaceShard>("Host.GetSpaceShard", (id: string, sessionID: string, itemID: string) => [id, sessionID, itemID]),
+  getSpaceToolDetail: bind<[string, string, string], SpaceToolDetail>("Host.GetSpaceToolDetail", (id: string, sessionID: string, toolCallID: string) => [id, sessionID, toolCallID]),
   /** GitCheckout switches the git repository at path to branch and returns updated info. */
   gitCheckout: bind<[string, string], GitInfo>("Host.GitCheckout", (path: string, branch: string) => [path, branch]),
   /** GitCreateBranch creates a new local branch at HEAD in path, checks it out, and returns updated info. */
@@ -717,6 +868,7 @@ export const Host = {
    * space session.
    */
   respondSpace: bind<[string, string, string, string, string], void>("Host.RespondSpace", (id: string, sessionID: string, botID: string, requestID: string, optionID: string) => [id, sessionID, botID, requestID, optionID]),
+  resumeSpaceStream: bind<[string, string, number], SpaceResumeResult>("Host.ResumeSpaceStream", (id: string, sessionID: string, afterSeq: number) => [id, sessionID, afterSeq]),
   /** Reveal shows a path in the file manager. */
   reveal: bind<[string], void>("Host.Reveal", (path: string) => [path]),
   /** SaveBotFiles writes a bot's SOUL.md and MEMORY.md atomically to disk. */

@@ -89,6 +89,7 @@ func Handler(api *API, hub *Hub, frontend fs.FS, token string) http.Handler {
 	})
 
 	mux.HandleFunc("GET /api/workspace/file", serveWorkspaceFile)
+	mux.HandleFunc("GET /api/space/artifact/{space}/{session}/{artifact}", api.serveSpaceArtifact)
 
 	mux.HandleFunc("GET /api/push", func(w http.ResponseWriter, r *http.Request) {
 		flusher, ok := w.(http.Flusher)

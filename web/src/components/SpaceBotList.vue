@@ -1063,6 +1063,8 @@ async function onStopAll() {
                             v-if="block.kind === 'process'"
                             :segments="block.segments"
                             :live="!turn.run.end && block.isLast"
+                            :space-id="space.id"
+                            :session-id="sessionId ?? undefined"
                           />
                           <PlanCard v-else-if="block.kind === 'plan'" :entries="block.entries" class="my-1.5" />
                           <div v-else-if="block.kind === 'text'" class="mb-[6px]">

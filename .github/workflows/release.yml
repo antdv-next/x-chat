@@ -90,6 +90,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build:sidecar
       - run: pnpm typecheck
+      - run: pnpm test:web
+      - run: pnpm test:props
       - run: go test ./...
 
   draft:

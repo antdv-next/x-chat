@@ -30,7 +30,29 @@ export default defineConfig({
   build: {
     outDir,
     emptyOutDir: true,
-    chunkSizeWarningLimit: 4000,
+    chunkSizeWarningLimit: 2500,
     target: "es2022",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (
+            (id.includes("@codemirror/") && !id.includes("@codemirror/lang-")) ||
+            id.includes("/codemirror/")
+          ) {
+            return "vendor-codemirror";
+          }
+          if (id.includes("@xterm/")) {
+            return "vendor-xterm";
+          }
+          if (id.includes("@aora-bot/")) {
+            return "vendor-aora";
+          }
+          if (id.includes("@antdv-next/x") || id.includes("antdv-next")) {
+            return "vendor-antdv";
+          }
+        },
+      },
+    },
   },
 });

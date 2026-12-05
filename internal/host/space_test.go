@@ -3,10 +3,14 @@ package host
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"unicode/utf8"
 )
@@ -24,6 +28,7 @@ func newTestSpaceHost(t *testing.T) (*Host, *API) {
 		t.Fatal(err)
 	}
 	t.Cleanup(spSt.flush)
+	t.Cleanup(spSt.closeAllRepos)
 	s := loadSettings(dir)
 	s.Bots = []Bot{
 		{ID: "bot-lead", Name: "架构师", Description: "负责架构拆解与最终把关", AgentID: "claude-code", Enabled: true},
@@ -47,6 +52,22 @@ func newTestSpaceHost(t *testing.T) (*Host, *API) {
 		h.Close()
 	})
 	return h, NewAPI(h)
+}
+
+func spaceTestTranscript(t *testing.T, api *API, detail SpaceDetail) []Event {
+	t.Helper()
+	if len(detail.Items) == 0 {
+		return detail.Events
+	}
+	var events []Event
+	for _, item := range detail.Items {
+		shard, err := api.GetSpaceShard(detail.Space.ID, detail.Session.ID, item.ItemID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = append(events, shard.Events...)
+	}
+	return events
 }
 
 func captureSpacePrompts(t *testing.T, h *Host) chan map[string]any {
@@ -156,7 +177,7 @@ func TestSpaceFilesInitAndRosterAutoSync(t *testing.T) {
 		t.Fatal(err)
 	}
 	foundNotice := false
-	for _, ev := range detail.Events {
+	for _, ev := range spaceTestTranscript(t, api, detail) {
 		if ev["type"] == "notice" {
 			txt, _ := ev["text"].(string)
 			if strings.Contains(txt, "加入 @测试") && strings.Contains(txt, "移除 @前端") && strings.Contains(txt, "Lead 切换为 @测试") {
@@ -741,15 +762,15 @@ func TestSpaceSessionMigrationAndIsolation(t *testing.T) {
 	if len(detail.Sessions) != 1 {
 		t.Fatalf("expected 1 migrated session, got %+v", detail.Sessions)
 	}
-	if len(detail.Events) != 1 || detail.Events[0]["id"] != "m1" {
-		t.Fatalf("legacy transcript not migrated: %+v", detail.Events)
+	if events := spaceTestTranscript(t, api, detail); len(events) != 1 || events[0]["id"] != "m1" {
+		t.Fatalf("legacy transcript not migrated: %+v", events)
 	}
 	migrated := detail.Session.ID
 	if detail.Space.ActiveSessionID != migrated {
 		t.Fatalf("active session id not set: %q vs %q", detail.Space.ActiveSessionID, migrated)
 	}
-	if _, err := os.Stat(h.spaces.legacyTranscriptPath(sp.ID)); !os.IsNotExist(err) {
-		t.Fatalf("legacy transcript should have been renamed away")
+	if data, err := os.ReadFile(h.spaces.legacyTranscriptPath(sp.ID)); err != nil || string(data) != legacyTranscript {
+		t.Fatalf("legacy transcript should be preserved: %q %v", data, err)
 	}
 
 	// A second session starts empty and stays isolated from the first.
@@ -761,19 +782,19 @@ func TestSpaceSessionMigrationAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(d2.Events) != 0 {
-		t.Fatalf("new session should be empty, got %+v", d2.Events)
+	if events := spaceTestTranscript(t, api, d2); len(events) != 0 {
+		t.Fatalf("new session should be empty, got %+v", events)
 	}
 	if err := api.SendSpace(context.Background(), sp.ID, sess2.ID, []Block{{"type": "text", "text": "第二轮任务"}}); err != nil {
 		t.Fatal(err)
 	}
 	d2b, _ := api.OpenSpace(sp.ID, sess2.ID)
-	if len(d2b.Events) == 0 {
+	if len(spaceTestTranscript(t, api, d2b)) == 0 {
 		t.Fatal("message not appended to session 2")
 	}
 	d1b, _ := api.OpenSpace(sp.ID, migrated)
-	if len(d1b.Events) != 1 {
-		t.Fatalf("session 1 transcript polluted: %+v", d1b.Events)
+	if events := spaceTestTranscript(t, api, d1b); len(events) != 1 {
+		t.Fatalf("session 1 transcript polluted: %+v", events)
 	}
 	if d2b.Session.Name != "第二轮任务" {
 		t.Fatalf("session not auto-named from first message: %q", d2b.Session.Name)
@@ -829,6 +850,355 @@ func TestNewSpaceSessionReusesEmptyAndPopulatesPreview(t *testing.T) {
 		t.Fatal(err)
 	}
 	if fresh.ID == initialID {
-		t.Fatalf("expected fresh session after previous session received messages")
+		t.Fatalf("expected fresh session after previous session received messages, got same id %s", initialID)
+	}
+}
+
+func stopSpaceFlushTimer(s *spaceStore) {
+	s.mu.Lock()
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	s.mu.Unlock()
+}
+
+func forceLegacySpaceTestSession(h *Host, spaceID, sessionID string) {
+	dir := h.spaces.sessionDir(spaceID, sessionID)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(h.spaces.transcriptPath(spaceRunKey(spaceID, sessionID)), []byte("[]"), 0o600); err != nil {
+		panic(err)
+	}
+}
+
+func TestSpaceFlushRetainsDirtyAfterWriteFailure(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "写盘重试", LeaderMode: "bot", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	forceLegacySpaceTestSession(h, sp.ID, sp.ActiveSessionID)
+	stopSpaceFlushTimer(h.spaces)
+	writes := 0
+	h.spaces.write = func(string, []byte) error {
+		writes++
+		return errors.New("disk full")
+	}
+	if _, err := h.spaces.appendLegacy(runKey, Event{"type": "user_message", "text": "first"}); err != nil {
+		t.Fatal(err)
+	}
+	stopSpaceFlushTimer(h.spaces)
+	h.spaces.flush()
+	if !h.spaces.dirty["ev:"+runKey] {
+		t.Fatalf("failed write cleared dirty transcript (writes=%d, dirty=%v)", writes, h.spaces.dirty)
+	}
+
+	stopSpaceFlushTimer(h.spaces)
+	h.spaces.write = writeAtomic
+	h.spaces.flush()
+	if h.spaces.dirty["ev:"+runKey] {
+		t.Fatal("successful retry left transcript dirty")
+	}
+	data, err := os.ReadFile(h.spaces.transcriptPath(runKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []Event
+	if err := json.Unmarshal(data, &events); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0]["text"] != "first" {
+		t.Fatalf("unexpected persisted events: %+v", events)
+	}
+}
+
+func TestSpaceFlushDoesNotClearConcurrentAppend(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "并发写入", LeaderMode: "bot", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	forceLegacySpaceTestSession(h, sp.ID, sp.ActiveSessionID)
+	stopSpaceFlushTimer(h.spaces)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	h.spaces.write = func(path string, data []byte) error {
+		if strings.HasSuffix(path, "transcript.json") {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		return writeAtomic(path, data)
+	}
+	if _, err := h.spaces.appendLegacy(runKey, Event{"type": "user_message", "text": "first"}); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		h.spaces.flush()
+		close(done)
+	}()
+	<-entered
+	if _, err := h.spaces.appendLegacy(runKey, Event{"type": "user_message", "text": "second"}); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	<-done
+	if !h.spaces.dirty["ev:"+runKey] {
+		t.Fatal("old flush cleared a newer append")
+	}
+	stopSpaceFlushTimer(h.spaces)
+	h.spaces.flush()
+	data, err := os.ReadFile(h.spaces.transcriptPath(runKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var events []Event
+	if err := json.Unmarshal(data, &events); err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[1]["text"] != "second" {
+		t.Fatalf("concurrent append was lost: %+v", events)
+	}
+}
+
+func TestSpaceArtifactStoreRoundTripAndHash(t *testing.T) {
+	root := t.TempDir()
+	store := &spaceArtifactStore{root: root}
+	data := []byte("artifact payload")
+	ref, err := store.Put(data, "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(ref.ArtifactID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(data) {
+		t.Fatalf("unexpected artifact data: %q", got)
+	}
+	if _, err := store.Put(data, "text/plain"); err != nil {
+		t.Fatalf("dedup put failed: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "artifacts", ref.ArtifactID), []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get(ref.ArtifactID); err == nil {
+		t.Fatal("expected hash mismatch")
+	}
+}
+
+func TestSpaceArtifactStoreRejectsSymlinkEscape(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "artifacts")); err != nil {
+		t.Fatal(err)
+	}
+	store := &spaceArtifactStore{root: root}
+	if _, err := store.Put([]byte("payload"), "text/plain"); err == nil {
+		t.Fatal("expected symlink escape to be rejected")
+	}
+	if _, err := os.Stat(filepath.Join(outside, sha256Hex([]byte("payload")))); !os.IsNotExist(err) {
+		t.Fatalf("artifact escaped session root: %v", err)
+	}
+}
+
+func TestNormalizeSpaceEventExternalizesLargePayloads(t *testing.T) {
+	store := &spaceArtifactStore{root: t.TempDir()}
+	longText := strings.Repeat("x", spaceArtifactInlineLimit+100)
+	image := []byte(strings.Repeat("image", 5000))
+	event := Event{
+		"type": "tool_call",
+		"toolCall": map[string]any{
+			"toolCallId": "tool-1",
+			"rawOutput":  "secret raw output",
+			"content": []any{
+				map[string]any{"type": "content", "content": map[string]any{"type": "text", "text": longText}},
+				map[string]any{"type": "content", "content": map[string]any{"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(image)}},
+			},
+		},
+	}
+	normalized, err := normalizeSpaceEvent(event, store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := normalized["toolCall"].(map[string]any)
+	if _, ok := call["rawOutput"]; ok {
+		t.Fatal("rawOutput was retained")
+	}
+	content := call["content"].([]any)
+	textContent := content[0].(map[string]any)["content"].(map[string]any)
+	textRef, ok := textContent["artifactRef"].(SpaceArtifactRef)
+	if !ok || textContent["textTruncated"] != true {
+		t.Fatalf("long text was not externalized: %+v", textContent)
+	}
+	gotText, err := store.Get(textRef.ArtifactID)
+	if err != nil || string(gotText) != longText {
+		t.Fatalf("text artifact round trip failed: %v", err)
+	}
+	imageContent := content[1].(map[string]any)["content"].(map[string]any)
+	imageRef, ok := imageContent["artifactRef"].(SpaceArtifactRef)
+	if !ok {
+		t.Fatalf("image was not externalized: %+v", imageContent)
+	}
+	if _, ok := imageContent["data"]; ok {
+		t.Fatal("inline image data was retained")
+	}
+	gotImage, err := store.Get(imageRef.ArtifactID)
+	if err != nil || string(gotImage) != string(image) {
+		t.Fatalf("image artifact round trip failed: %v", err)
+	}
+}
+
+func TestSpaceAppendNormalizesPersistedAndPushedEvents(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "产物规范化", LeaderMode: "bot", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pushes []Push
+	h.opts.Push = func(p Push) { pushes = append(pushes, p) }
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	image := []byte(strings.Repeat("pixel", 5000))
+	stamped, err := h.emitSpace(runKey, Event{
+		"type": "user_message",
+		"id":   "message-1",
+		"blocks": []Block{{
+			"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString(image),
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocks := stamped[0]["blocks"].([]any)
+	block := blocks[0].(map[string]any)
+	if _, ok := block["artifactRef"]; !ok {
+		t.Fatalf("pushed image was not normalized: %+v", block)
+	}
+	if len(pushes) != 1 || pushes[0].Kind != "space_events" {
+		t.Fatalf("unexpected pushes: %+v", pushes)
+	}
+	if _, err := h.emitSpace(runKey, Event{
+		"type": "tool_call",
+		"toolCall": map[string]any{
+			"toolCallId": "tool-1",
+			"rawOutput":  "raw secret",
+			"content":    []any{},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.emitSpace(runKey, Event{
+		"type": "tool_call_update",
+		"toolCall": map[string]any{
+			"toolCallId": "tool-1",
+			"status":     "completed",
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.spaces.flush()
+	persisted, err := json.Marshal(h.spaces.transcript(runKey))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(persisted), "rawOutput") || strings.Contains(string(persisted), `"data":"`) {
+		t.Fatalf("transcript retained large or raw payloads: %s", persisted)
+	}
+	repo, repoErr := h.spaces.repositoryForRunKey(runKey, false)
+	if repoErr != nil {
+		t.Fatal(repoErr)
+	}
+	if _, repoErr := repo.fullTranscript(); repoErr != nil {
+		t.Fatalf("v2 transcript before reopen: %v", repoErr)
+	}
+	reopened, err := openSpaceStore(h.opts.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reopened.closeAllRepos)
+	reopenedRepo, err := reopened.repositoryForRunKey(runKey, false)
+	if err != nil {
+		t.Fatalf("reopen v2 repository: %v", err)
+	}
+	if reopenedRepo == nil {
+		t.Fatal("reopen lost v2 repository")
+	}
+	if _, err := reopenedRepo.fullTranscript(); err != nil {
+		t.Fatalf("reopened v2 transcript: %v", err)
+	}
+	events := reopened.transcript(runKey)
+	if len(events) != 3 {
+		t.Fatalf("unexpected persisted event count: %d", len(events))
+	}
+	artifactID := events[0]["blocks"].([]any)[0].(map[string]any)["artifactRef"].(map[string]any)["artifactId"].(string)
+	artifact, err := api.GetSpaceArtifact(sp.ID, sp.ActiveSessionID, artifactID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := base64.StdEncoding.DecodeString(artifact.Data)
+	if err != nil || string(decoded) != string(image) {
+		t.Fatalf("artifact API round trip failed: %v", err)
+	}
+}
+
+func TestSpaceAppendArtifactFailureDoesNotAdvanceSeq(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "产物失败", LeaderMode: "bot", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	sessionDir := h.spaces.sessionDir(sp.ID, sp.ActiveSessionID)
+	if err := os.MkdirAll(sessionDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sessionDir, "artifacts"), []byte("blocked"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	seq := h.spaces.latestSeq(runKey)
+	_, err = h.spaces.append(runKey,
+		Event{"type": "notice", "text": "must roll back"},
+		Event{
+			"type": "user_message",
+			"blocks": []Block{{
+				"type": "image", "mimeType": "image/png", "data": base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 20000))),
+			}},
+		},
+	)
+	if err == nil {
+		t.Fatal("expected artifact write failure")
+	}
+	if got := h.spaces.latestSeq(runKey); got != seq {
+		t.Fatalf("failed event advanced seq from %d to %d", seq, got)
+	}
+	if got := len(h.spaces.events[runKey]); got != 0 {
+		t.Fatalf("failed batch persisted %d events", got)
+	}
+}
+
+func TestSpaceArtifactAPIRejectsOtherSession(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	first, err := api.CreateSpace(SpaceInput{Name: "空间一", LeaderMode: "bot", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := api.CreateSpace(SpaceInput{Name: "空间二", LeaderMode: "bot", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := &spaceArtifactStore{root: h.spaces.sessionDir(first.ID, first.ActiveSessionID)}
+	ref, err := store.Put([]byte("private"), "text/plain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := api.GetSpaceArtifact(second.ID, second.ActiveSessionID, ref.ArtifactID); err == nil {
+		t.Fatal("cross-session artifact read was not rejected")
 	}
 }

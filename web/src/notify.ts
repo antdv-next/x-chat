@@ -91,6 +91,46 @@ export function notifyTurnDone(ctx: NotifyContext, outcome: "done" | "error", er
   void api.notify(ctx.conversationId, title, subtitle, body, sound).catch(() => {});
 }
 
+export interface SpaceNotifyContext {
+  spaceId: string;
+  sessionId: string;
+  spaceName: string;
+  botName?: string;
+  viewing: boolean;
+  settings: Settings | null;
+}
+
+export function notifySpaceNeedYou(ctx: SpaceNotifyContext, detail?: string) {
+  if (!inApp) return;
+  if (ctx.settings && ctx.settings.notifyNeedYou === false) return;
+  if (isWindowFocused() && ctx.viewing) return;
+
+  const targetId = `space:${ctx.spaceId}/${ctx.sessionId}`;
+  const subtitle = ctx.botName ? `#${ctx.spaceName} (${ctx.botName})` : `#${ctx.spaceName}`;
+  const body = detail?.trim() || "协作空间成员正在等待你的确认";
+  const sound = ctx.settings?.notifySound !== false;
+
+  void api.notify(targetId, "需要你的确认", subtitle, body, sound).catch(() => {});
+}
+
+export function notifySpaceRunDone(ctx: SpaceNotifyContext, outcome: "done" | "error", errorMsg?: string) {
+  if (!inApp) return;
+  if (ctx.settings && ctx.settings.notifyTurnDone === false) return;
+  if (isWindowFocused() && ctx.viewing) return;
+
+  const targetId = `space:${ctx.spaceId}/${ctx.sessionId}`;
+  const actor = ctx.botName || "成员";
+  const isError = outcome === "error";
+  const title = isError ? "协作任务出错" : "协作回复已完成";
+  const subtitle = `#${ctx.spaceName} (${actor})`;
+  const body = isError
+    ? (errorMsg?.trim() || `${actor} 在「${ctx.spaceName}」中执行出错`)
+    : `${actor} 在「${ctx.spaceName}」中完成了回复`;
+  const sound = ctx.settings?.notifySound !== false;
+
+  void api.notify(targetId, title, subtitle, body, sound).catch(() => {});
+}
+
 export async function sendTestNotification(sound: boolean) {
   if (!inApp) return;
   await api.notify("", "测试通知", "x-chat", "待确认（Need You）与会话完成提醒已就绪", sound);

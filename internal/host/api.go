@@ -632,6 +632,11 @@ func (a *API) OpenSpace(id, sessionID string) (SpaceDetail, error) {
 	return a.h.openSpace(id, sessionID)
 }
 
+// GetSpaceArtifact loads one lazily stored payload from a space session.
+func (a *API) GetSpaceArtifact(id, sessionID, artifactID string) (SpaceArtifact, error) {
+	return a.h.getSpaceArtifact(id, sessionID, artifactID)
+}
+
 // SendSpace sends a user message to one session of a space, routing to
 // explicitly @-mentioned bots or the Lead Agent.
 func (a *API) SendSpace(ctx context.Context, id, sessionID string, blocks []Block) error {

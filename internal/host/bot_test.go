@@ -319,6 +319,7 @@ func TestBotOwnWorkspaceDoesNotMutateUserDefaultsAndReentrancy(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(st.flush)
+	t.Cleanup(st.flush)
 	s := loadSettings(dataDir)
 	s.DefaultAgent = "claude-code"
 	s.RecentDirs = []string{"/existing/project"}
@@ -388,6 +389,7 @@ func TestInjectBotContextOnlyOnFirstTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(st.flush)
+	t.Cleanup(st.flush)
 	s := loadSettings(dataDir)
 	s.Bots = []Bot{{ID: "bot-chat", Name: "助手", AgentID: "codex"}}
 	h := &Host{
@@ -426,6 +428,7 @@ func TestOpenBotChatReusesEmptyConversation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(st.flush)
 	t.Cleanup(st.flush)
 	s := loadSettings(dataDir)
 	s.Bots = []Bot{{ID: "bot-reuse", Name: "巡检", AgentID: "codex"}}
@@ -504,6 +507,7 @@ func TestSanitizeSessionTitleAndHealOnLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(st.flush)
 	h := &Host{
 		store: st,
 		opts:  Options{DataDir: dataDir, Push: func(Push) {}},

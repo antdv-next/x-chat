@@ -1,17 +1,5 @@
 <script setup lang="ts">
 import { indentWithTab } from "@codemirror/commands";
-import { css } from "@codemirror/lang-css";
-import { go } from "@codemirror/lang-go";
-import { html } from "@codemirror/lang-html";
-import { javascript } from "@codemirror/lang-javascript";
-import { json } from "@codemirror/lang-json";
-import { markdown } from "@codemirror/lang-markdown";
-import { python } from "@codemirror/lang-python";
-import { rust } from "@codemirror/lang-rust";
-import { sql } from "@codemirror/lang-sql";
-import { vue } from "@codemirror/lang-vue";
-import { xml } from "@codemirror/lang-xml";
-import { yaml } from "@codemirror/lang-yaml";
 import { syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState, StateEffect, StateField, type Extension } from "@codemirror/state";
 import { oneDarkHighlightStyle } from "@codemirror/theme-one-dark";
@@ -64,59 +52,122 @@ const jumpLineField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-function languageFor(filename: string): Extension {
+let langLoadSeq = 0;
+const loadedLanguages = new Map<string, Extension>();
+
+async function loadLanguageFor(filename: string): Promise<Extension> {
   const lower = filename.toLowerCase();
   const ext = lower.includes(".") ? lower.split(".").pop() || "" : "";
+  const cached = loadedLanguages.get(ext);
+  if (cached) return cached;
+  let loaded: Extension = [];
   switch (ext) {
     case "ts":
     case "mts":
-    case "cts":
-      return javascript({ typescript: true });
-    case "tsx":
-      return javascript({ typescript: true, jsx: true });
+    case "cts": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      loaded = javascript({ typescript: true });
+      break;
+    }
+    case "tsx": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      loaded = javascript({ typescript: true, jsx: true });
+      break;
+    }
     case "js":
     case "mjs":
-    case "cjs":
-      return javascript();
-    case "jsx":
-      return javascript({ jsx: true });
-    case "vue":
-      return vue();
-    case "go":
-      return go();
+    case "cjs": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      loaded = javascript();
+      break;
+    }
+    case "jsx": {
+      const { javascript } = await import("@codemirror/lang-javascript");
+      loaded = javascript({ jsx: true });
+      break;
+    }
+    case "vue": {
+      const { vue } = await import("@codemirror/lang-vue");
+      loaded = vue();
+      break;
+    }
+    case "go": {
+      const { go } = await import("@codemirror/lang-go");
+      loaded = go();
+      break;
+    }
     case "json":
     case "jsonc":
-    case "json5":
-      return json();
+    case "json5": {
+      const { json } = await import("@codemirror/lang-json");
+      loaded = json();
+      break;
+    }
     case "md":
     case "markdown":
-    case "mdx":
-      return markdown();
+    case "mdx": {
+      const { markdown } = await import("@codemirror/lang-markdown");
+      loaded = markdown();
+      break;
+    }
     case "css":
     case "scss":
     case "sass":
-    case "less":
-      return css();
+    case "less": {
+      const { css } = await import("@codemirror/lang-css");
+      loaded = css();
+      break;
+    }
     case "html":
-    case "htm":
-      return html();
+    case "htm": {
+      const { html } = await import("@codemirror/lang-html");
+      loaded = html();
+      break;
+    }
     case "yaml":
-    case "yml":
-      return yaml();
+    case "yml": {
+      const { yaml } = await import("@codemirror/lang-yaml");
+      loaded = yaml();
+      break;
+    }
     case "py":
-    case "pyi":
-      return python();
-    case "rs":
-      return rust();
-    case "sql":
-      return sql();
+    case "pyi": {
+      const { python } = await import("@codemirror/lang-python");
+      loaded = python();
+      break;
+    }
+    case "rs": {
+      const { rust } = await import("@codemirror/lang-rust");
+      loaded = rust();
+      break;
+    }
+    case "sql": {
+      const { sql } = await import("@codemirror/lang-sql");
+      loaded = sql();
+      break;
+    }
     case "xml":
     case "svg":
-    case "plist":
-      return xml();
+    case "plist": {
+      const { xml } = await import("@codemirror/lang-xml");
+      loaded = xml();
+      break;
+    }
     default:
       return [];
   }
+  loadedLanguages.set(ext, loaded);
+  return loaded;
+}
+
+function applyLanguage(filename: string) {
+  const seq = ++langLoadSeq;
+  void loadLanguageFor(filename)
+    .then((ext) => {
+      if (!view || seq !== langLoadSeq) return;
+      view.dispatch({ effects: langComp.reconfigure(ext) });
+    })
+    .catch(() => {});
 }
 
 function buildChromeTheme(dark: boolean): Extension {
@@ -334,13 +385,14 @@ onMounted(() => {
         saveKeymap,
         updateListener,
         jumpLineField,
-        langComp.of(languageFor(props.filename)),
+        langComp.of([]),
         themeComp.of(themeFor(props.dark)),
       ],
     }),
     parent: hostRef.value,
   });
 
+  applyLanguage(props.filename);
   emitCursor(view.state);
   requestAnimationFrame(() => applyJumpIfNeeded());
 });
@@ -372,7 +424,7 @@ watch(
 watch(
   () => props.filename,
   (next) => {
-    view?.dispatch({ effects: langComp.reconfigure(languageFor(next)) });
+    applyLanguage(next);
   },
 );
 

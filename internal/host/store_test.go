@@ -112,3 +112,78 @@ func TestOpenStoreHealsLegacyTruncatedAutoTitle(t *testing.T) {
 		t.Fatalf("expected locked title untouched, got %q", lockedMeta.Title)
 	}
 }
+
+func TestStoreTranscriptLRUEviction(t *testing.T) {
+	dir := t.TempDir()
+	st, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.flush)
+	st.maxEv = 2
+
+	for _, id := range []string{"c1", "c2", "c3"} {
+		st.create(Meta{ID: id, Title: id})
+		st.append(id,
+			Event{"type": "user_message", "text": "msg-" + id},
+			Event{"type": "turn_end", "stopReason": "end_turn"},
+		)
+	}
+	// Dirty transcripts are never evicted before flush.
+	st.mu.Lock()
+	if len(st.events) != 3 {
+		st.mu.Unlock()
+		t.Fatalf("expected dirty transcripts to remain resident, got %d", len(st.events))
+	}
+	st.mu.Unlock()
+
+	st.flush()
+	st.mu.Lock()
+	if len(st.events) != 2 {
+		st.mu.Unlock()
+		t.Fatalf("expected LRU eviction down to 2 after flush, got %d", len(st.events))
+	}
+	if _, stillLoaded := st.events["c1"]; stillLoaded {
+		st.mu.Unlock()
+		t.Fatal("expected oldest conversation c1 to be evicted")
+	}
+	st.mu.Unlock()
+
+	// Evicted conversation transparently reloads from disk on read.
+	evs := st.transcript("c1")
+	if len(evs) != 2 || evs[0]["text"] != "msg-c1" {
+		t.Fatalf("expected c1 to reload from disk, got %+v", evs)
+	}
+}
+
+func TestStoreKeepsStreamingTranscriptResident(t *testing.T) {
+	st, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(st.flush)
+	st.maxEv = 1
+	st.create(Meta{ID: "c1", Title: "c1"})
+	st.create(Meta{ID: "c2", Title: "c2"})
+	st.append("c1", Event{"type": "user_message", "text": "one"})
+	st.append("c2", Event{"type": "user_message", "text": "two"})
+	st.flush()
+
+	st.mu.Lock()
+	if len(st.events) != 2 {
+		st.mu.Unlock()
+		t.Fatalf("streaming transcripts were evicted after flush: %d", len(st.events))
+	}
+	st.mu.Unlock()
+
+	st.append("c1", Event{"type": "turn_end", "stopReason": "end_turn"})
+	st.flush()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if _, ok := st.events["c1"]; ok {
+		t.Fatal("turned-over transcript stayed pinned in memory")
+	}
+	if _, ok := st.events["c2"]; !ok {
+		t.Fatal("still-streaming transcript was evicted")
+	}
+}

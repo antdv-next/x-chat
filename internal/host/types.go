@@ -128,13 +128,171 @@ type SpaceMemberLive struct {
 	ActiveRunID string `json:"activeRunId,omitempty"`
 }
 
-// SpaceDetail is a space with one session's transcript and live member states.
+// SpaceArtifactRef identifies a large payload stored outside the event stream.
+type SpaceArtifactRef struct {
+	ArtifactID  string `json:"artifactId"`
+	Path        string `json:"path"`
+	MIMEType    string `json:"mimeType"`
+	Size        int64  `json:"size"`
+	SHA256      string `json:"sha256"`
+	Compression string `json:"compression,omitempty"`
+	Preview     string `json:"preview,omitempty"`
+}
+
+// SpaceArtifact is the desktop/API representation of a lazily loaded artifact.
+type SpaceArtifact struct {
+	Ref  SpaceArtifactRef `json:"ref"`
+	Data string           `json:"data"`
+}
+
+// SpaceStorageState identifies the authoritative transcript format for a session.
+type SpaceStorageState string
+
+const (
+	SpaceStorageLegacy    SpaceStorageState = "legacy"
+	SpaceStorageMigrating SpaceStorageState = "migrating"
+	SpaceStorageV2        SpaceStorageState = "v2"
+	SpaceStorageFailed    SpaceStorageState = "failed"
+)
+
+// SpaceSessionManifest is the small, authoritative entry point for a v2 session.
+type SpaceSessionManifest struct {
+	SchemaVersion      int                      `json:"schemaVersion"`
+	SpaceID            string                   `json:"spaceId"`
+	SessionID          string                   `json:"sessionId"`
+	Name               string                   `json:"name"`
+	Preview            string                   `json:"preview,omitempty"`
+	Archived           bool                     `json:"archived,omitempty"`
+	CreatedAt          int64                    `json:"createdAt"`
+	UpdatedAt          int64                    `json:"updatedAt"`
+	LatestSeq          int64                    `json:"latestSeq"`
+	LatestItemID       string                   `json:"latestItemId,omitempty"`
+	IndexHead          string                   `json:"indexHead,omitempty"`
+	FirstPage          string                   `json:"firstPage,omitempty"`
+	OpenRuns           []SpaceOpenRun           `json:"openRuns,omitempty"`
+	PendingPermissions []SpacePendingPermission `json:"pendingPermissions,omitempty"`
+	StorageState       SpaceStorageState        `json:"storageState"`
+	PersistenceError   string                   `json:"persistenceError,omitempty"`
+}
+
+// SpaceShardRef points at a session-relative immutable or active shard.
+type SpaceShardRef struct {
+	Path          string          `json:"path"`
+	Size          int64           `json:"size"`
+	SHA256        string          `json:"sha256,omitempty"`
+	Encoding      string          `json:"encoding"`
+	SchemaVersion int             `json:"schemaVersion"`
+	Sealed        bool            `json:"sealed"`
+	Parts         []SpaceShardRef `json:"parts,omitempty"`
+	Offset        int64           `json:"offset,omitempty"`
+	Length        int64           `json:"length,omitempty"`
+}
+
+// SpaceIndexItem summarizes one independently displayable transcript item.
+type SpaceIndexItem struct {
+	ItemID       string        `json:"itemId"`
+	Kind         string        `json:"kind"` // user | bot_run | notice
+	SeqStart     int64         `json:"seqStart"`
+	SeqEnd       int64         `json:"seqEnd"`
+	T            int64         `json:"t"`
+	UpdatedAt    int64         `json:"updatedAt"`
+	BotID        string        `json:"botId,omitempty"`
+	BotName      string        `json:"botName,omitempty"`
+	Preview      string        `json:"preview,omitempty"`
+	Status       string        `json:"status,omitempty"`
+	Shard        SpaceShardRef `json:"shard"`
+	HasArtifacts bool          `json:"hasArtifacts,omitempty"`
+}
+
+// SpaceIndexPage is a bounded, ordered page of top-level item summaries.
+type SpaceIndexPage struct {
+	PageID    string           `json:"pageId"`
+	SpaceID   string           `json:"spaceId"`
+	SessionID string           `json:"sessionId"`
+	SeqStart  int64            `json:"seqStart"`
+	SeqEnd    int64            `json:"seqEnd"`
+	PrevPage  string           `json:"prevPage,omitempty"`
+	NextPage  string           `json:"nextPage,omitempty"`
+	Items     []SpaceIndexItem `json:"items"`
+	Sealed    bool             `json:"sealed"`
+	SHA256    string           `json:"sha256,omitempty"`
+	Ref       SpaceShardRef    `json:"ref"`
+}
+
+// SpaceShard is the canonical event set for one index item.
+type SpaceShard struct {
+	Item   SpaceIndexItem `json:"item"`
+	Events []Event        `json:"events"`
+}
+
+// SpaceToolDetailRef identifies a large tool payload stored outside the shard.
+type SpaceToolDetailRef struct {
+	ToolCallID string `json:"toolCallId"`
+	Path       string `json:"path"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
+}
+
+// SpaceToolDetail is the lazily loaded payload for one tool call.
+type SpaceToolDetail struct {
+	ToolCallID string         `json:"toolCallId"`
+	Data       map[string]any `json:"data"`
+}
+
+// SpaceOpenRun is the bounded manifest summary of an unfinished bot run.
+type SpaceOpenRun struct {
+	RunID     string `json:"runId"`
+	BotID     string `json:"botId,omitempty"`
+	BotName   string `json:"botName,omitempty"`
+	ItemID    string `json:"itemId"`
+	SeqStart  int64  `json:"seqStart"`
+	UpdatedAt int64  `json:"updatedAt"`
+}
+
+// SpacePendingPermission keeps unresolved permissions independent of rendering.
+type SpacePendingPermission struct {
+	RequestID  string `json:"requestId"`
+	RunID      string `json:"runId,omitempty"`
+	BotID      string `json:"botId,omitempty"`
+	ToolCallID string `json:"toolCallId,omitempty"`
+	Title      string `json:"title,omitempty"`
+	UpdatedAt  int64  `json:"updatedAt"`
+}
+
+// SpaceIndexPageResult is a cursor-based index query response.
+type SpaceIndexPageResult struct {
+	Page          *SpaceIndexPage  `json:"page,omitempty"`
+	Items         []SpaceIndexItem `json:"items"`
+	LatestSeq     int64            `json:"latestSeq"`
+	HasMore       bool             `json:"hasMore"`
+	NextBeforeSeq int64            `json:"nextBeforeSeq,omitempty"`
+}
+
+// SpaceResumeResult returns complete canonical items changed after a cursor.
+type SpaceResumeResult struct {
+	LatestSeq     int64            `json:"latestSeq"`
+	Items         []SpaceIndexItem `json:"items"`
+	Shards        []SpaceShard     `json:"shards"`
+	NextAfterSeq  int64            `json:"nextAfterSeq,omitempty"`
+	Complete      bool             `json:"complete"`
+	ResetRequired bool             `json:"resetRequired,omitempty"`
+}
+
+// SpaceDetail is a space with one session's paged transcript metadata and live member states.
 type SpaceDetail struct {
-	Space    Space             `json:"space"`
-	Session  SpaceSession      `json:"session"`
-	Sessions []SpaceSession    `json:"sessions"`
-	Events   []Event           `json:"events"`
-	Members  []SpaceMemberLive `json:"members"`
+	Space         Space                 `json:"space"`
+	Session       SpaceSession          `json:"session"`
+	Sessions      []SpaceSession        `json:"sessions"`
+	Members       []SpaceMemberLive     `json:"members"`
+	Manifest      *SpaceSessionManifest `json:"manifest,omitempty"`
+	IndexPage     *SpaceIndexPage       `json:"indexPage,omitempty"`
+	Items         []SpaceIndexItem      `json:"items,omitempty"`
+	LatestSeq     int64                 `json:"latestSeq"`
+	IndexHead     string                `json:"indexHead,omitempty"`
+	HasMore       bool                  `json:"hasMore"`
+	NextBeforeSeq int64                 `json:"nextBeforeSeq,omitempty"`
+	StorageState  SpaceStorageState     `json:"storageState,omitempty"`
+	Events        []Event               `json:"events,omitempty"` // legacy/failed compatibility only
 }
 
 // SpaceMemberState tracks per-member ACP session and lazy sync cursors on disk.

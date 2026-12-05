@@ -20,7 +20,7 @@ import {
   SearchOutlined,
 } from "@antdv-next/icons";
 import { App, Input, Modal, Spin, Tooltip, Tree, message } from "antdv-next";
-import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { VNodeChild } from "vue";
 import { api, inApp } from "../api";
 import { renderFileIcon } from "../fileIcons";
@@ -37,11 +37,12 @@ import {
   useNativeEditorWindow,
   workspaceEditor,
 } from "../workspaceEditor";
-import FloatingCodeWindow from "./FloatingCodeWindow.vue";
-import SpaceBotList from "./SpaceBotList.vue";
-import TerminalPane from "./TerminalPane.vue";
-import WorkspaceChangesPane from "./WorkspaceChangesPane.vue";
-import WorkspaceSearchPane from "./WorkspaceSearchPane.vue";
+
+const FloatingCodeWindow = defineAsyncComponent(() => import("./FloatingCodeWindow.vue"));
+const SpaceBotList = defineAsyncComponent(() => import("./SpaceBotList.vue"));
+const TerminalPane = defineAsyncComponent(() => import("./TerminalPane.vue"));
+const WorkspaceChangesPane = defineAsyncComponent(() => import("./WorkspaceChangesPane.vue"));
+const WorkspaceSearchPane = defineAsyncComponent(() => import("./WorkspaceSearchPane.vue"));
 
 const DirectoryTree = Tree.DirectoryTree;
 

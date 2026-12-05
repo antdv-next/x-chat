@@ -20,7 +20,8 @@ X-Chat 是一个本地优先的桌面与 Web 工作台。它通过 [Agent Client
 - **在一个工作台使用多个 Agent。** 每个会话绑定一个工作目录。可按 Agent 的能力使用斜杠命令、选择模型和思考级别、添加图片附件。
 - **在输入框上方处理权限请求。** 可逐次确认、自动批准或授予完整访问权限。权限模式通过 ACP 实时同步给 Agent。
 - **实时查看并恢复会话。** 思考过程、计划、工具调用、差异和终端输出会流式显示。对话保存在本地，支持恢复的 Agent 可通过 `session/load` 继续会话。
-- **对话旁边就是编辑器和终端。** 文件树使用 Catppuccin 图标，编辑器使用 CodeMirror 6，按 `⌘S` 或 `Ctrl+S` 保存文件。
+- **Bot 角色与协作空间（Space）。** 可创建带独立 `SOUL.md` / `MEMORY.md` 的 Bot 角色，并组建多 Bot 协作空间，支持 `@` 提及、任务派发、`space_wake` 交接，以及分片分页会话存储。
+- **对话旁边就是编辑器、搜索和终端。** 文件树使用 Catppuccin 图标，支持工作区全文搜索、CodeMirror 6 编辑（支持停靠或独立代码窗口）与内置终端，按 `⌘S` 或 `Ctrl+S` 保存文件。
 - **同一份程序支持桌面和浏览器。** 应用内置前端和 sidecar，从 Dock 启动时也会读取登录 Shell 环境以查找命令。运行 `x-chat serve` 即可在局域网的浏览器中打开同一套界面。
 
 <p align="center">
@@ -35,8 +36,8 @@ X-Chat 是一个本地优先的桌面与 Web 工作台。它通过 [Agent Client
 在浏览器使用时，打开 `x-chat serve` 打印的网址。
 
 ```bash
-x-chat serve                                          # 本机 4310 端口，随机令牌
-x-chat serve -addr 0.0.0.0:4310 -token '<your-token>'  # 允许局域网访问
+x-chat serve                                          # 本机 4311 端口，随机令牌
+x-chat serve -addr 0.0.0.0:4311 -token '<your-token>'  # 允许局域网访问
 x-chat serve -no-auth                                 # 用于本地开发
 ```
 
@@ -76,10 +77,12 @@ pnpm build:sidecar                 # 打包到 internal/sidecar/dist
 pnpm dev                           # 桌面窗口 + Vite（5173 端口）
 ```
 
-只在浏览器中开发时，运行 `pnpm dev:web`，并在另一个终端启动 `go run . serve -no-auth`。Vite 会将 `/api` 代理至 `127.0.0.1:4310`。
+只在浏览器中开发时，运行 `pnpm dev:web`，并在另一个终端启动 `go run . serve -no-auth`。Vite 会将 `/api` 代理至 `127.0.0.1:4311`。
 
 ```bash
 pnpm typecheck
+pnpm test:web                      # 前端 Vitest 单元测试
+pnpm test:props                    # JS 属性测试
 go test ./...                      # 包含 Node.js sidecar 的 Agent 目录集成测试
 pnpm build:web && go build ./...   # 构建嵌入式前端并编译 Go 包
 pnpm build                        # 安装包输出到 build/<os>-<arch>/

@@ -1,0 +1,208 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { virtualRows } from "../spaceVirtual";
+
+const props = withDefaults(defineProps<{
+  itemIds: string[];
+  estimates: number[];
+  follow?: boolean;
+  overscan?: number;
+}>(), { follow: false, overscan: 700 });
+const emit = defineEmits<{
+  (e: "update:follow", value: boolean): void;
+  (e: "scroll", viewport: HTMLDivElement): void;
+  (e: "load-older"): void;
+  (e: "visible-items", ids: string[]): void;
+}>();
+
+const viewport = ref<HTMLDivElement | null>(null);
+const content = ref<HTMLDivElement | null>(null);
+const scrollTop = ref(0);
+const viewportHeight = ref(800);
+const heights = ref<Record<string, number>>({});
+const nodes = new Map<string, HTMLElement>();
+let observer: ResizeObserver | null = null;
+let adjusting = false;
+let anchor: { id: string; offset: number } | null = null;
+
+const heightsForIds = computed(() => props.itemIds.map((id, index) => heights.value[id] || props.estimates[index] || 160));
+const layout = computed(() => virtualRows(props.itemIds, heightsForIds.value, scrollTop.value, viewportHeight.value, props.overscan));
+const rowHeight = (id: string, index: number) => heights.value[id] || props.estimates[index] || 160;
+watch(() => layout.value.rows.map((row) => row.item), (ids) => emit("visible-items", ids), { immediate: true });
+
+function atBottom(): boolean {
+  const vp = viewport.value;
+  return Boolean(vp && vp.scrollHeight - vp.scrollTop - vp.clientHeight < 56);
+}
+
+function onScroll() {
+  const vp = viewport.value;
+  if (!vp || adjusting) return;
+  scrollTop.value = vp.scrollTop;
+  emit("update:follow", atBottom());
+  emit("scroll", vp);
+  if (vp.scrollTop < 500) emit("load-older");
+}
+
+function measure() {
+  const vp = viewport.value;
+  if (!vp) return;
+  viewportHeight.value = vp.clientHeight;
+  scrollTop.value = vp.scrollTop;
+}
+
+function setNode(id: string, el: unknown) {
+  const node = el as HTMLElement | null;
+  if (node) {
+    nodes.set(id, node);
+    observer?.observe(node);
+  } else {
+    const previous = nodes.get(id);
+    if (previous) observer?.unobserve(previous);
+    nodes.delete(id);
+  }
+}
+
+function onResize(entries: ResizeObserverEntry[]) {
+  const vp = viewport.value;
+  if (!vp) return;
+  let deltaAbove = 0;
+  const oldFirst = layout.value.rows.find((row) => row.top + row.height > scrollTop.value);
+  const oldTop = oldFirst?.top ?? 0;
+  const oldOffsets = new Map(layout.value.rows.map((row) => [row.item, row.top]));
+  const changed = new Set<string>();
+  for (const entry of entries) {
+    const id = (entry.target as HTMLElement).dataset.virtualId;
+    if (!id) continue;
+    const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
+    const previous = heights.value[id] || props.estimates[props.itemIds.indexOf(id)] || 160;
+    if (Math.abs(height - previous) < 1) continue;
+    heights.value = { ...heights.value, [id]: height };
+    changed.add(id);
+    const index = props.itemIds.indexOf(id);
+    if ((oldOffsets.get(id) ?? Infinity) < scrollTop.value) deltaAbove += height - previous;
+  }
+  if (!changed.size) return;
+  if (props.follow || atBottom()) vp.scrollTop = vp.scrollHeight;
+  else if (deltaAbove) {
+    adjusting = true;
+    vp.scrollTop += deltaAbove;
+    adjusting = false;
+  } else if (oldFirst && oldTop) {
+    const next = virtualRows(props.itemIds, heightsForIds.value, scrollTop.value, viewportHeight.value, props.overscan);
+    const nextRow = next.rows.find((r) => r.item === oldFirst.item);
+    if (nextRow && nextRow.top !== oldTop) {
+      adjusting = true;
+      vp.scrollTop += nextRow.top - oldTop;
+      adjusting = false;
+    }
+  }
+  scrollTop.value = vp.scrollTop;
+}
+
+watch(() => props.itemIds, (next, previous) => {
+  if (previous.length && next.length > previous.length && previous.every((id, i) => next[i + next.length - previous.length] === id)) {
+    const vp = viewport.value;
+    if (vp && !props.follow && !atBottom()) {
+      const firstId = previous.find((id) => {
+        const node = nodes.get(id);
+        if (!node) return false;
+        const rect = node.getBoundingClientRect();
+        return rect.bottom > vp.getBoundingClientRect().top;
+      });
+      const offset = firstId ? (nodes.get(firstId)?.getBoundingClientRect().top ?? 0) - vp.getBoundingClientRect().top : 0;
+      anchor = { id: firstId ?? previous[0], offset };
+      // Spacer height changes only after Vue patches; restore in updated.
+      nextTick(restoreAnchor);
+    }
+  }
+  const alive = new Set(next);
+  for (const id of Object.keys(heights.value)) if (!alive.has(id)) delete heights.value[id];
+});
+
+function restoreAnchor() {
+  const vp = viewport.value;
+  if (!vp || !anchor) return;
+  const node = nodes.get(anchor.id);
+  if (!node) return;
+  const top = node.getBoundingClientRect().top - vp.getBoundingClientRect().top;
+  if (Math.abs(top - anchor.offset) > 1) {
+    adjusting = true;
+    vp.scrollTop += top - anchor.offset;
+    adjusting = false;
+    scrollTop.value = vp.scrollTop;
+  }
+  anchor = null;
+}
+
+function scrollToEnd(behavior: ScrollBehavior = "auto") {
+  const vp = viewport.value;
+  if (!vp) return;
+  adjusting = true;
+  vp.scrollTo({ top: vp.scrollHeight, behavior });
+  scrollTop.value = vp.scrollTop;
+  requestAnimationFrame(() => { adjusting = false; });
+  emit("update:follow", true);
+}
+
+function scrollToItemStart(id: string, smooth = true, attempt = 0) {
+  const vp = viewport.value;
+  if (!vp) return;
+  const index = props.itemIds.indexOf(id);
+  if (index < 0) return;
+  const offsets = virtualRows(props.itemIds, heightsForIds.value, scrollTop.value, viewportHeight.value, props.overscan);
+  let top = 0;
+  for (let i = 0; i < index; i++) {
+    top += rowHeight(props.itemIds[i], i);
+  }
+  const targetTop = Math.max(0, top - 16);
+  const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+  const clampedTarget = Math.min(maxTop, targetTop);
+  const farAway = clampedTarget < scrollTop.value - viewportHeight.value || clampedTarget > scrollTop.value + viewportHeight.value;
+  if (farAway && attempt < 2) {
+    vp.scrollTo({ top: clampedTarget, behavior: "auto" });
+    scrollTop.value = vp.scrollTop;
+    void nextTick(() => scrollToItemStart(id, smooth, attempt + 1));
+    return;
+  }
+  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  vp.scrollTo({ top: clampedTarget, behavior: smooth && !reduced ? "smooth" : "auto" });
+  if (offsets.total - top > vp.clientHeight + 56) emit("update:follow", false);
+}
+
+onMounted(() => {
+  observer = new ResizeObserver(onResize);
+  for (const node of nodes.values()) observer.observe(node);
+  measure();
+  if (props.follow) scrollToEnd();
+  else if (anchor) nextTick(restoreAnchor);
+});
+onBeforeUnmount(() => observer?.disconnect());
+
+defineExpose({ viewportElement: viewport, contentElement: content, scrollToEnd, scrollToItemStart, measure });
+</script>
+
+<template>
+  <div
+    ref="viewport"
+    class="xc-space-viewport flex-1 min-h-0 overflow-y-auto overflow-x-hidden relative"
+    data-space-viewport
+    @scroll.passive="onScroll"
+  >
+    <div ref="content" class="max-w-[960px] mx-auto w-full px-3 pt-3 pb-4 min-h-full flex flex-col">
+      <slot name="before" />
+      <div :style="{ height: `${layout.top}px` }" class="flex-none" aria-hidden="true" />
+      <div
+        v-for="row in layout.rows"
+        :key="String(row.item)"
+        :ref="(el) => setNode(String(row.item), el)"
+        :data-virtual-id="row.item"
+        class="flex-none"
+      >
+        <slot :item="row.item" :index="row.index" />
+      </div>
+      <div :style="{ height: `${layout.bottom}px` }" class="flex-none" aria-hidden="true" />
+      <slot name="after" />
+    </div>
+  </div>
+</template>

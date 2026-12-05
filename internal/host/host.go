@@ -155,9 +155,11 @@ func (h *Host) Close() {
 	if sc != nil {
 		sc.stop()
 	}
+	h.stopSpaceRuns()
 	h.store.flush()
 	if h.spaces != nil {
 		h.spaces.flush()
+		h.spaces.closeAllRepos()
 	}
 }
 

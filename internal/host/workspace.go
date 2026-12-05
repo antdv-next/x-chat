@@ -288,7 +288,12 @@ func applyGitStatuses(nodes []WorkspaceNode, prefix string, statuses map[string]
 	return best
 }
 
-// resolveWorkspacePath validates that relPath resolves to a regular file strictly inside root.
+func pathWithinRoot(candidate, root string) bool {
+	return candidate == root || strings.HasPrefix(candidate, root+string(os.PathSeparator))
+}
+
+// resolveWorkspacePath validates that relPath resolves to a regular file strictly inside root,
+// rejecting both lexical traversal and symlink escapes outside root.
 func resolveWorkspacePath(root, relPath string) (string, os.FileInfo, error) {
 	dir := expandHome(strings.TrimSpace(root))
 	if dir == "" {
@@ -298,6 +303,10 @@ func resolveWorkspacePath(root, relPath string) (string, os.FileInfo, error) {
 	if err != nil {
 		return "", nil, err
 	}
+	evalRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return "", nil, fmt.Errorf("工作目录不可访问：%w", err)
+	}
 	rel := filepath.FromSlash(strings.TrimPrefix(strings.TrimSpace(relPath), "/"))
 	if rel == "" {
 		return "", nil, errors.New("文件路径不能为空")
@@ -306,17 +315,24 @@ func resolveWorkspacePath(root, relPath string) (string, os.FileInfo, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if fullPath != cleanRoot && !strings.HasPrefix(fullPath, cleanRoot+string(os.PathSeparator)) {
+	if !pathWithinRoot(fullPath, cleanRoot) {
 		return "", nil, errors.New("拒绝访问工作目录之外的文件")
 	}
 	info, err := os.Stat(fullPath)
 	if err != nil {
 		return "", nil, fmt.Errorf("无法读取文件：%w", err)
 	}
+	evalPath, err := filepath.EvalSymlinks(fullPath)
+	if err != nil {
+		return "", nil, fmt.Errorf("无法解析文件路径：%w", err)
+	}
+	if !pathWithinRoot(evalPath, evalRoot) {
+		return "", nil, errors.New("拒绝访问工作目录之外的文件")
+	}
 	if info.IsDir() {
 		return "", nil, errors.New("目标是一个目录")
 	}
-	return fullPath, info, nil
+	return evalPath, info, nil
 }
 
 // workspaceMimeType returns an explicit MIME type for common previewable extensions.
@@ -544,7 +560,8 @@ func readWorkspaceFile(root, relPath string) (string, error) {
 	return string(b), nil
 }
 
-// writeWorkspaceFile atomically writes UTF-8 text content strictly inside root.
+// writeWorkspaceFile atomically writes UTF-8 text content strictly inside root,
+// rejecting lexical traversal and symlink escapes outside root.
 func writeWorkspaceFile(root, relPath, content string) error {
 	dir := expandHome(strings.TrimSpace(root))
 	if dir == "" {
@@ -554,6 +571,10 @@ func writeWorkspaceFile(root, relPath, content string) error {
 	if err != nil {
 		return err
 	}
+	evalRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return fmt.Errorf("工作目录不可访问：%w", err)
+	}
 	rel := filepath.FromSlash(strings.TrimPrefix(strings.TrimSpace(relPath), "/"))
 	if rel == "" {
 		return errors.New("文件路径不能为空")
@@ -562,8 +583,27 @@ func writeWorkspaceFile(root, relPath, content string) error {
 	if err != nil {
 		return err
 	}
-	if fullPath != cleanRoot && !strings.HasPrefix(fullPath, cleanRoot+string(os.PathSeparator)) {
+	if !pathWithinRoot(fullPath, cleanRoot) {
 		return errors.New("拒绝写入工作目录之外的文件")
+	}
+	evalParent, err := filepath.EvalSymlinks(filepath.Dir(fullPath))
+	if err != nil {
+		return fmt.Errorf("父目录不可访问：%w", err)
+	}
+	if !pathWithinRoot(evalParent, evalRoot) {
+		return errors.New("拒绝写入工作目录之外的文件")
+	}
+	targetPath := filepath.Join(evalParent, filepath.Base(fullPath))
+	if linfo, err := os.Lstat(targetPath); err == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			evalTarget, err := filepath.EvalSymlinks(targetPath)
+			if err != nil || !pathWithinRoot(evalTarget, evalRoot) {
+				return errors.New("拒绝通过符号链接写入工作目录之外的文件")
+			}
+			targetPath = evalTarget
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
 	if len(content) > workspaceMaxBytes*2 {
 		return errors.New("文件内容过大，超出单次写入上限（1 MB）")
@@ -572,18 +612,23 @@ func writeWorkspaceFile(root, relPath, content string) error {
 		return errors.New("仅支持保存 UTF-8 文本文件")
 	}
 	mode := os.FileMode(0o644)
-	if info, err := os.Stat(fullPath); err == nil {
+	if info, err := os.Stat(targetPath); err == nil {
 		if info.IsDir() {
 			return errors.New("目标是一个目录，无法写入")
 		}
 		mode = info.Mode().Perm()
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(fullPath), ".x-chat-save-*")
+	tmp, err := os.CreateTemp(filepath.Dir(targetPath), ".x-chat-save-*")
 	if err != nil {
-		return os.WriteFile(fullPath, []byte(content), mode)
+		return os.WriteFile(targetPath, []byte(content), mode)
 	}
 	tmpName := tmp.Name()
 	if _, err := tmp.WriteString(content); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpName)
 		return err
@@ -597,9 +642,9 @@ func writeWorkspaceFile(root, relPath, content string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, fullPath); err != nil {
+	if err := os.Rename(tmpName, targetPath); err != nil {
 		_ = os.Remove(tmpName)
-		return os.WriteFile(fullPath, []byte(content), mode)
+		return os.WriteFile(targetPath, []byte(content), mode)
 	}
 	return nil
 }
