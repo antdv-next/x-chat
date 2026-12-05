@@ -15,7 +15,7 @@ import type {
 
 export interface SpaceTranscriptHost {
   openSpace(spaceId: string, sessionId: string): Promise<SpaceDetail>;
-  getSpaceIndexPage(spaceId: string, sessionId: string, pageId: string): Promise<SpaceIndexPage>;
+  getSpaceIndexPage(spaceId: string, sessionId: string, pageId: string): Promise<import("./types").SpaceIndexPageResult>;
   getSpaceIndexPageBySeq(spaceId: string, sessionId: string, beforeSeq: number): Promise<import("./types").SpaceIndexPageResult>;
   getSpaceShard(spaceId: string, sessionId: string, itemId: string): Promise<SpaceShard>;
   resumeSpaceStream(spaceId: string, sessionId: string, afterSeq: number): Promise<SpaceResumeResult>;
@@ -264,9 +264,21 @@ export class SpaceTranscriptSession {
 
   private mergeSummary(item: SpaceIndexItem): void {
     const previous = this.summaries.get(item.itemId);
-    this.summaries.set(item.itemId, previous ? { ...item, ...previous } : item);
-    this.state.latestSeq = Math.max(this.state.latestSeq, item.seqEnd);
-    this.state.nextBeforeSeq = Math.min(this.state.nextBeforeSeq || Number.MAX_SAFE_INTEGER, item.seqStart);
+    const merged: SpaceIndexItem = previous
+      ? {
+          ...previous,
+          ...item,
+          seqStart: Math.min(previous.seqStart, item.seqStart),
+          seqEnd: Math.max(previous.seqEnd, item.seqEnd),
+          botId: item.botId || previous.botId,
+          botName: item.botName || previous.botName,
+          preview: item.preview || previous.preview,
+          hasArtifacts: Boolean(previous.hasArtifacts || item.hasArtifacts),
+        }
+      : item;
+    this.summaries.set(item.itemId, merged);
+    this.state.latestSeq = Math.max(this.state.latestSeq, merged.seqEnd);
+    this.state.nextBeforeSeq = Math.min(this.state.nextBeforeSeq || Number.MAX_SAFE_INTEGER, merged.seqStart);
   }
 
   private acceptShard(shard: SpaceShard): void {
@@ -517,8 +529,13 @@ export class SpaceTranscriptSession {
   async ensurePage(pageId: string): Promise<void> {
     if (this.disposed || this.state.mode !== "v2" || this.pages.has(pageId)) return;
     const gen = this.generation;
-    const page = await this.host.getSpaceIndexPage(this.spaceId, this.sessionId, pageId);
-    if (this.current(gen)) this.acceptPage(page);
+    const result = await this.host.getSpaceIndexPage(this.spaceId, this.sessionId, pageId);
+    if (!this.current(gen)) return;
+    if (result.page) this.acceptPage(result.page);
+    else if (result.items?.length) {
+      for (const item of result.items) this.mergeSummary(item);
+      this.rebuild();
+    }
   }
 
   private clear(): void {

@@ -34,7 +34,7 @@ function detail(summary: SpaceIndexItem, events: SpaceEvent[], latestSeq: number
 function harness(initial: SpaceDetail, shards: Record<string, SpaceShard> = {}) {
   const host = {
     openSpace: vi.fn(async () => initial),
-    getSpaceIndexPage: vi.fn(async (_s: string, _ss: string, id: string) => page(id, [], 0, 0)),
+    getSpaceIndexPage: vi.fn(async (_s: string, _ss: string, id: string): Promise<SpaceIndexPageResult> => ({ page: page(id, [], 0, 0), items: [], latestSeq: initial.latestSeq, hasMore: false, nextBeforeSeq: 0 })),
     getSpaceIndexPageBySeq: vi.fn(async (): Promise<SpaceIndexPageResult> => ({ items: [] as SpaceIndexItem[], latestSeq: initial.latestSeq, hasMore: false, nextBeforeSeq: 0 })),
     getSpaceShard: vi.fn(async (_s: string, _ss: string, id: string) => shards[id]),
     resumeSpaceStream: vi.fn(async (_s: string, _ss: string, afterSeq: number): Promise<SpaceResumeResult> => ({ latestSeq: Math.max(initial.latestSeq, afterSeq), items: [], shards: [], nextAfterSeq: 0, complete: true })),
@@ -274,5 +274,31 @@ describe("space transcript sharding", () => {
     const run = session.state.items[0];
     expect(run.kind === "bot_run" && run.segments[0].kind === "text" && run.segments[0].text).toBe("legacy live");
     expect(reduceSpaceItem([start(1), delta(2, "one")])).toHaveLength(1);
+  });
+
+  it("updates stale summaries with newer status/seqEnd/preview and unwraps SpaceIndexPageResult in ensurePage", async () => {
+    const runningSummary: SpaceIndexItem = { ...item("run-1", 10), status: "running", preview: "" };
+    const initial = detail(runningSummary, [], 10);
+    const { session, host } = harness(initial, {
+      "run-1": {
+        item: { ...runningSummary, seqEnd: 15, status: "end_turn", preview: "Finished summary", shard: { ...ref, sealed: true } },
+        events: [start(10), delta(15, "Finished summary")],
+      },
+    });
+    await session.open(initial);
+    await session.ensureItem("run-1");
+    expect(session.state.index[0]).toMatchObject({ itemId: "run-1", seqStart: 10, seqEnd: 15, status: "end_turn", preview: "Finished summary" });
+    expect(session.state.index[0].shard.sealed).toBe(true);
+
+    const older = item("user-old", 2);
+    host.getSpaceIndexPage.mockResolvedValueOnce({
+      page: page("page-1", [older], 2, 2),
+      items: [older],
+      latestSeq: 15,
+      hasMore: false,
+      nextBeforeSeq: 0,
+    });
+    await session.ensurePage("page-1");
+    expect(session.state.index.map((i) => i.itemId)).toEqual(["user-old", "run-1"]);
   });
 });

@@ -95,6 +95,14 @@ const anyRunning = computed(() => runningMembers.value.length > 0 || Boolean(tra
 const artifactImageUrls = ref<Record<string, string>>({});
 const artifactImagePending = new Set<string>();
 
+watch(
+  () => `${space.value.id}/${sessionId.value}`,
+  () => {
+    artifactImageUrls.value = {};
+    artifactImagePending.clear();
+  },
+);
+
 function artifactImageKey(spaceId: string, sessionId: string, artifactId: string) {
   return `${spaceId}/${sessionId}/${artifactId}`;
 }
@@ -121,6 +129,7 @@ watch(
         void api
           .getSpaceArtifact(space.value.id, sessionId.value, artifactId)
           .then((artifact) => {
+            if (artifactImageKey(space.value.id, sessionId.value, artifactId) !== key) return;
             artifactImageUrls.value = {
               ...artifactImageUrls.value,
               [key]: `data:${block.mimeType};base64,${artifact.data}`,
@@ -1864,17 +1873,31 @@ async function confirmDelete() {
         </SpaceTranscriptScroller>
         <nav
           v-if="scrollerItems.length > 1"
-          class="absolute right-3 top-3 bottom-3 w-[150px] z-5 overflow-y-auto rounded-[10px] border border-line bg-surface/90 glass-sm p-1.5 flex flex-col gap-0.5"
+          class="hidden md:flex group absolute right-2 top-1/2 -translate-y-1/2 max-h-[68%] z-10 flex-col items-end"
           aria-label="我的消息"
         >
-          <button
-            v-for="entry in scrollerItems"
-            :key="entry.id"
-            type="button"
-            class="text-left px-2 py-1.5 rounded-[6px] border-0 bg-transparent text-ink-3 text-[11px] truncate cursor-pointer hover:bg-hover hover:text-ink"
-            :title="`${entry.title} ${entry.description ?? ''}`"
-            @click="onRailItemSelect(entry.id)"
-          >{{ entry.title }}</button>
+          <div
+            class="flex flex-col gap-[5px] py-2 px-1.5 rounded-full bg-surface/70 glass-sm border border-solid border-line/70 shadow-card transition-opacity duration-150 group-hover:opacity-0 group-hover:pointer-events-none"
+          >
+            <span
+              v-for="entry in scrollerItems.slice(-16)"
+              :key="`tick-${entry.id}`"
+              class="block w-[10px] h-[2px] rounded-full bg-ink-3/60"
+            />
+          </div>
+          <div
+            class="pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 absolute right-0 top-1/2 -translate-y-1/2 w-[196px] max-h-[360px] overflow-y-auto rounded-[11px] border border-solid border-line-strong bg-surface-strong/95 glass p-1.5 shadow-pop flex flex-col gap-0.5 transition-opacity duration-150"
+          >
+            <div class="px-2 py-1 text-[10.5px] fw-560 text-ink-3 select-none">我的消息 ({{ scrollerItems.length }})</div>
+            <button
+              v-for="entry in scrollerItems"
+              :key="entry.id"
+              type="button"
+              class="text-left px-2 py-1.5 rounded-[7px] border-0 bg-transparent text-ink-2 text-[11.5px] truncate cursor-pointer hover:bg-hover hover:text-ink"
+              :title="`${entry.title} ${entry.description ?? ''}`"
+              @click="onRailItemSelect(entry.id)"
+            >{{ entry.title }}</button>
+          </div>
         </nav>
       </div>
 

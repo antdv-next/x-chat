@@ -503,6 +503,12 @@ func TestSpaceV2ToolDetailAndArtifactRange(t *testing.T) {
 	if rec.Code != http.StatusPartialContent || rec.Body.String() != "2345" {
 		t.Fatalf("artifact range failed: %d %q", rec.Code, rec.Body.String())
 	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header: %q", rec.Header().Get("X-Content-Type-Options"))
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Fatalf("missing restrictive CSP header: %q", rec.Header().Get("Content-Security-Policy"))
+	}
 }
 
 func TestSpaceV2CorruptionAndOpenState(t *testing.T) {

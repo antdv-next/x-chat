@@ -111,7 +111,7 @@ export const api = {
   deleteSpace: (id: string) => call<void>("DeleteSpace", id),
   openSpace: (id: string, sessionId?: string) => call<SpaceDetail>("OpenSpace", id, sessionId ?? ""),
   getSpaceIndexPage: (spaceId: string, sessionId: string, pageId: string) =>
-    call<SpaceIndexPage>("GetSpaceIndexPage", spaceId, sessionId, pageId),
+    call<SpaceIndexPageResult>("GetSpaceIndexPage", spaceId, sessionId, pageId),
   getSpaceIndexPageBySeq: (spaceId: string, sessionId: string, beforeSeq: number) =>
     call<SpaceIndexPageResult>("GetSpaceIndexPageBySeq", spaceId, sessionId, beforeSeq),
   getSpaceShard: (spaceId: string, sessionId: string, itemId: string) =>

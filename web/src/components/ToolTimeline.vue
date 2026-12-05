@@ -413,26 +413,54 @@ function loadToolArtifacts(call: ToolCall) {
   }
 }
 
+function toolDetailKey(toolCallId: string) {
+  return `${props.spaceId ?? ""}/${props.sessionId ?? ""}/${toolCallId}`;
+}
+
+function toolDetailStateOf(call: ToolCall): "loading" | "error" | undefined {
+  return toolDetailStates.value[toolDetailKey(call.toolCallId)];
+}
+
 function loadToolDetail(call: ToolCall) {
   if (!call.detailRef || !props.spaceId || !props.sessionId) return;
   const id = call.toolCallId;
-  if (id in toolDetails.value || id in toolDetailStates.value || toolDetailPending.has(id)) return;
-  toolDetailPending.add(id);
-  toolDetailStates.value = { ...toolDetailStates.value, [id]: "loading" };
+  const key = toolDetailKey(id);
+  if (key in toolDetails.value || key in toolDetailStates.value || toolDetailPending.has(key)) return;
+  toolDetailPending.add(key);
+  toolDetailStates.value = { ...toolDetailStates.value, [key]: "loading" };
   void api.getSpaceToolDetail(props.spaceId, props.sessionId, id)
-    .then((detail) => { toolDetails.value = { ...toolDetails.value, [id]: detail.data }; })
-    .catch(() => { toolDetailStates.value = { ...toolDetailStates.value, [id]: "error" }; })
-    .finally(() => {
-      toolDetailPending.delete(id);
+    .then((detail) => {
+      toolDetails.value = { ...toolDetails.value, [key]: detail.data };
       const states = { ...toolDetailStates.value };
-      delete states[id];
+      delete states[key];
       toolDetailStates.value = states;
+    })
+    .catch(() => {
+      toolDetailStates.value = { ...toolDetailStates.value, [key]: "error" };
+    })
+    .finally(() => {
+      toolDetailPending.delete(key);
     });
 }
 
 function toolDetailOutput(call: ToolCall): string {
-  const detail = toolDetails.value[call.toolCallId];
+  const detail = toolDetails.value[toolDetailKey(call.toolCallId)];
   if (!detail) return "";
+  if (typeof detail.rawOutput === "string" && detail.rawOutput) return detail.rawOutput;
+  if (Array.isArray(detail.content)) {
+    const texts = detail.content
+      .map((entry) => {
+        if (typeof entry === "string") return entry;
+        if (entry && typeof entry === "object" && typeof (entry as { text?: unknown }).text === "string") {
+          return (entry as { text: string }).text;
+        }
+        return "";
+      })
+      .filter(Boolean);
+    if (texts.length) return texts.join("\n");
+  } else if (typeof detail.content === "string" && detail.content) {
+    return detail.content;
+  }
   const value = detail.rawOutput ?? detail.content ?? detail.rawInput;
   if (typeof value === "string") return value;
   if (value == null) return "";
@@ -713,10 +741,10 @@ function toggleStep(id: string) {
                     />
 
                     <div
-                      v-if="artifactStateOf(item.call) || toolDetailStates[item.call.toolCallId]"
+                      v-if="artifactStateOf(item.call) || toolDetailStateOf(item.call)"
                       class="text-[11px] text-ink-3 px-[10px]"
                     >
-                      {{ (artifactStateOf(item.call) || toolDetailStates[item.call.toolCallId]) === "loading" ? "正在加载完整输出…" : "完整输出加载失败，当前显示预览" }}
+                      {{ (artifactStateOf(item.call) || toolDetailStateOf(item.call)) === "loading" ? "正在加载完整输出…" : "完整输出加载失败，当前显示预览" }}
                     </div>
                     <pre
                       v-if="toolDetailOutput(item.call)"
