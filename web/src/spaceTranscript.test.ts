@@ -302,3 +302,58 @@ describe("space transcript sharding", () => {
     expect(session.state.index.map((i) => i.itemId)).toEqual(["user-old", "run-1"]);
   });
 });
+
+describe("space transcript permission folding", () => {
+  it("merges a live resolution into its request instead of replacing it", () => {
+    const canonical = new Map<string, SpaceEvent>();
+    const request: SpaceEvent = {
+      type: "permission_request", eventId: "permission-event", seq: 3, runId: "run-1", botId: "worker",
+      requestId: "perm-1", toolCall: { toolCallId: "call-1", title: "write", status: "pending" }, options: [],
+    };
+    putCanonicalEvent(canonical, request);
+    putCanonicalEvent(canonical, {
+      type: "permission_resolved", eventId: "permission-event", seq: 4, runId: "run-1", botId: "worker",
+      requestId: "perm-1", optionId: "allow", auto: false,
+    });
+    expect(canonical.size).toBe(1);
+    const merged = canonical.get("permission-event");
+    expect(merged).toMatchObject({
+      type: "permission_request",
+      requestId: "perm-1",
+      toolCall: { toolCallId: "call-1", title: "write" },
+      resolved: { optionId: "allow", auto: false },
+    });
+  });
+});
+
+describe("space transcript permission resolution", () => {
+  it("keeps the permission card and clears the pending request on live resolution", async () => {
+    const summary = item("run-1", 1);
+    const request: SpaceEvent = {
+      type: "permission_request", eventId: "permission-event", seq: 2, runId: "run-1", botId: "worker",
+      requestId: "perm-1", toolCall: { toolCallId: "call-1", title: "write", status: "pending" }, options: [],
+    };
+    const initial = detail(summary, [], 2);
+    const { session } = harness(initial, { "run-1": { item: summary, events: [start(1), request] } });
+    await session.open(initial);
+    await session.ensureItem("run-1");
+    expect(session.state.pendingPermissions.map((p) => p.requestId)).toEqual(["perm-1"]);
+
+    session.push([{
+      type: "permission_resolved", eventId: "permission-event", seq: 3, runId: "run-1", botId: "worker",
+      requestId: "perm-1", optionId: "allow", auto: false,
+    }]);
+    session.flush();
+
+    expect(session.state.pendingPermissions).toEqual([]);
+    const run = session.state.items[0];
+    expect(run.kind).toBe("bot_run");
+    if (run.kind !== "bot_run") return;
+    const permission = run.segments.find((segment) => segment.kind === "permission");
+    expect(permission).toMatchObject({
+      requestId: "perm-1",
+      toolCall: { toolCallId: "call-1", title: "write" },
+      resolved: { optionId: "allow", auto: false },
+    });
+  });
+});

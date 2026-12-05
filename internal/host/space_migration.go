@@ -315,8 +315,10 @@ func readSpaceMigrationLegacy(store *spaceStore, spaceID, sessionID, legacyPath 
 		return nil, nil, 0, fmt.Errorf("read legacy space transcript: %w", err)
 	}
 	var events []Event
-	if err := json.Unmarshal(data, &events); err != nil {
-		return nil, nil, 0, fmt.Errorf("decode legacy space transcript: %w", err)
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, &events); err != nil {
+			return nil, nil, 0, fmt.Errorf("decode legacy space transcript: %w", err)
+		}
 	}
 	if events == nil {
 		events = []Event{}
@@ -482,24 +484,26 @@ func writeSpaceMigrationOpenRun(repo *spaceSessionRepository, group *spaceMigrat
 			EventID: spaceString(event, "eventId"), Event: event,
 		}
 		if err := repo.appendRecordLocked(active, record); err != nil {
-			_ = file.Close()
+			_ = active.file.Close()
 			return err
 		}
 	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
+	// A long open run may have rotated while appending, closing the original
+	// handle; the active item now points at the newest part.
+	if err := active.file.Sync(); err != nil {
+		_ = active.file.Close()
 		return err
 	}
-	info, err := file.Stat()
+	info, err := active.file.Stat()
 	if err != nil {
-		_ = file.Close()
+		_ = active.file.Close()
 		return err
 	}
-	if err := file.Close(); err != nil {
+	if err := active.file.Close(); err != nil {
 		return err
 	}
 	active.ref.Size = info.Size()
-	group.item.Shard = active.ref
+	group.item.Shard = active.shardRef()
 	return nil
 }
 

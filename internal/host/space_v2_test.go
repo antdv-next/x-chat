@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestSpaceV2CanonicalShardAndResume(t *testing.T) {
@@ -300,6 +302,23 @@ func TestSpaceV2RestartsActiveRunFromOlderPage(t *testing.T) {
 	shard, err := repo.shard("long-run")
 	if err != nil || len(shard.Events) != 3 || shard.Events[1]["text"] != "after restart" {
 		t.Fatalf("unexpected recovered run shard: %+v err=%v", shard, err)
+	}
+	seen := map[string]bool{}
+	page := repo.latestPage
+	for page != nil {
+		for _, item := range page.Items {
+			if seen[item.ItemID] {
+				t.Fatalf("item %s indexed more than once across pages", item.ItemID)
+			}
+			seen[item.ItemID] = true
+		}
+		if page.PrevPage == "" {
+			break
+		}
+		page, err = repo.readPage(page.PrevPage)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	transcript, err := repo.fullTranscript()
 	if err != nil {
@@ -750,5 +769,208 @@ func TestSpaceV2ArtifactGC(t *testing.T) {
 	}
 	if got, err := artifacts.Get(keptID); err != nil || string(got) != bigText {
 		t.Fatalf("referenced artifact was damaged or removed: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestSpaceV2PageChainSurvivesRestart(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "页链重启", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	const count = spaceV2IndexMaxItems + 5
+	for i := range count {
+		if _, err := h.spaces.append(runKey, Event{"type": "user_message", "id": fmt.Sprintf("chain-%04d", i), "text": "message"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	repo, err := h.spaces.repositoryForRunKey(runKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.close(); err != nil {
+		t.Fatal(err)
+	}
+	h.spaces.mu.Lock()
+	delete(h.spaces.repos, runKey)
+	h.spaces.mu.Unlock()
+
+	reopened, err := h.spaces.repositoryForRunKey(runKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := reopened.fullTranscript()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != count {
+		t.Fatalf("reopened transcript has %d events, want %d", len(events), count)
+	}
+	pageID := reopened.manifest.FirstPage
+	pages := 0
+	for pageID != "" {
+		page, err := reopened.readPage(pageID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages++
+		pageID = page.NextPage
+	}
+	if pages != 2 {
+		t.Fatalf("forward page chain has %d pages, want 2", pages)
+	}
+}
+
+func TestSpaceV2FailedBatchDoesNotReuseSequence(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "批次失败", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	repo, err := h.spaces.repositoryForRunKey(runKey, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	locator := filepath.Join(h.spaces.sessionDir(sp.ID, sp.ActiveSessionID), "shards", spaceItemKey("broken")+".ref.json")
+	if err := os.MkdirAll(filepath.Dir(locator), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(locator, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.append(
+		Event{"type": "user_message", "id": "batch-first", "text": "first"},
+		Event{"type": "message_delta", "runId": "broken", "text": "boom"},
+	); err == nil {
+		t.Fatal("corrupt locator did not fail the batch")
+	}
+	if _, err := repo.append(Event{"type": "user_message", "id": "batch-next", "text": "next"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.flush(); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.close(); err != nil {
+		t.Fatal(err)
+	}
+	h.spaces.mu.Lock()
+	delete(h.spaces.repos, runKey)
+	h.spaces.mu.Unlock()
+	reopened, err := h.spaces.repositoryForRunKey(runKey, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events, err := reopened.fullTranscript()
+	if err != nil {
+		t.Fatalf("transcript unreadable after failed batch: %v", err)
+	}
+	seen := map[int64]bool{}
+	for _, event := range events {
+		seq := eventSeq(event)
+		if seen[seq] {
+			t.Fatalf("sequence %d was reused after a failed batch", seq)
+		}
+		seen[seq] = true
+	}
+	if !seen[1] || !seen[3] {
+		t.Fatalf("unexpected recovered sequences: %#v", seen)
+	}
+}
+
+func TestSpaceV2StoreLockOrderDoesNotDeadlock(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "锁序", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	repo, err := h.spaces.repositoryForRunKey(runKey, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalWrite := repo.write
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	repo.write = func(filename string, data []byte) error {
+		if strings.HasSuffix(filename, ".ref.json") {
+			once.Do(func() { close(entered) })
+			<-release
+		}
+		return originalWrite(filename, data)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := repo.append(Event{"type": "notice", "id": "lock-notice", "text": "x"})
+		done <- err
+	}()
+	<-entered
+	readDone := make(chan struct{})
+	go func() {
+		_, _ = h.spaces.repositoryForRunKey(runKey, true)
+		close(readDone)
+	}()
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("deadlock: repository reader locked out the writer")
+	}
+	select {
+	case <-readDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reader did not finish")
+	}
+}
+
+func TestSpaceOpenLegacyAfterMigrationFailureServesLegacyEvents(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "迁移失败回退", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	h.spaces.flush()
+	h.spaces.mu.Lock()
+	delete(h.spaces.events, runKey)
+	delete(h.spaces.streams, runKey)
+	delete(h.spaces.seqs, runKey)
+	h.spaces.mu.Unlock()
+	sessDir := h.spaces.sessionDir(sp.ID, sp.ActiveSessionID)
+	if err := os.Remove(filepath.Join(sessDir, "session.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	legacy := []Event{{"type": "user_message", "id": "u-legacy", "seq": int64(1), "t": int64(100), "blocks": []any{map[string]any{"type": "text", "text": "legacy survives"}}}}
+	raw, _ := json.Marshal(legacy)
+	if err := os.WriteFile(filepath.Join(sessDir, "transcript.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	originalWrite := spaceMigrationAtomicWrite
+	t.Cleanup(func() { spaceMigrationAtomicWrite = originalWrite })
+	spaceMigrationAtomicWrite = func(filename string, data []byte) error {
+		if filepath.Base(filename) == "session.json" && bytes.Contains(data, []byte(`"storageState": "v2"`)) {
+			return errors.New("synthetic migration failure")
+		}
+		return originalWrite(filename, data)
+	}
+	repo, err := h.spaces.repositoryForRunKey(runKey, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repo.storageState() != SpaceStorageLegacy {
+		t.Fatalf("failed migration published a %q repository", repo.storageState())
+	}
+	detail, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.StorageState != SpaceStorageLegacy || len(detail.Events) != 1 || detail.Events[0]["id"] != "u-legacy" {
+		t.Fatalf("open lost legacy events after migration failure: state=%q events=%+v", detail.StorageState, detail.Events)
 	}
 }

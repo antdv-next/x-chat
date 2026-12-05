@@ -133,6 +133,17 @@ export function putCanonicalEvent(target: Map<string, SpaceEvent>, event: SpaceE
   // more text than that individual frame.
   if (fingerprints.get(key) === fingerprint) return false;
   fingerprints.set(key, fingerprint);
+  // The host folds permission_resolved into the request under the same
+  // eventId. Live pushes arrive as separate frames, so merge them the same way
+  // instead of letting the resolution replace the request (and its options).
+  if (previous && previous.type === "permission_request" && event.type === "permission_resolved") {
+    target.set(key, { ...previous, resolved: { optionId: event.optionId, auto: event.auto } });
+    return true;
+  }
+  if (previous && previous.type === "permission_resolved" && event.type === "permission_request") {
+    target.set(key, { ...event, resolved: { optionId: previous.optionId, auto: previous.auto } });
+    return true;
+  }
   if (previous && (event.type === "message_delta" || event.type === "thought_delta")) {
     const advances = event.seq === undefined || previous.seq === undefined || event.seq > previous.seq;
     if (advances) {
@@ -250,7 +261,7 @@ export class SpaceTranscriptSession {
       for (const event of events.values()) {
         if (event.type !== "permission_request") continue;
         const request = event as Extract<SpaceEvent, { type: "permission_request" }>;
-        if (resolved.has(request.requestId)) continue;
+        if (request.resolved || resolved.has(request.requestId)) continue;
         const summary = this.summaries.get(itemId);
         permissions.set(request.requestId, {
           requestId: request.requestId, runId: request.runId, botId: request.botId ?? summary?.botId,

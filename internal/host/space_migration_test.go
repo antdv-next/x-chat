@@ -484,3 +484,97 @@ func TestSpaceMigrationRejectsCorruptLegacyArtifact(t *testing.T) {
 		t.Fatalf("legacy changed after artifact rollback: %v", err)
 	}
 }
+
+func TestSpaceMigrationEmptyLegacyTranscript(t *testing.T) {
+	store, sess, root, _ := newSpaceMigrationFixture(t, []Event{})
+	if err := os.WriteFile(filepath.Join(root, "transcript.json"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateLegacySpaceSession(store, "space-synthetic", sess.ID, sess); err != nil {
+		t.Fatalf("empty legacy transcript should migrate: %v", err)
+	}
+	repo, err := newSpaceSessionRepository(store, "space-synthetic", sess.ID, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.close()
+	events, err := repo.fullTranscript()
+	if err != nil || len(events) != 0 {
+		t.Fatalf("unexpected transcript after empty migration: %d %v", len(events), err)
+	}
+	if _, err := repo.append(Event{"type": "user_message", "id": "u-after", "text": "after empty migration"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSpaceMigrationRotatedOpenRunKeepsAllParts(t *testing.T) {
+	events := []Event{{"type": "bot_run_start", "runId": "long-open", "seq": 1, "botId": "bot-1"}}
+	chunk := strings.Repeat("x", 1024)
+	for i := range 3000 {
+		events = append(events, Event{"type": "message_delta", "runId": "long-open", "seq": int64(i + 2), "text": chunk})
+	}
+	store, sess, root, _ := newSpaceMigrationFixture(t, events)
+	if err := migrateLegacySpaceSession(store, "space-synthetic", sess.ID, sess); err != nil {
+		t.Fatalf("rotated open run did not migrate: %v", err)
+	}
+	repo, err := newSpaceSessionRepository(store, "space-synthetic", sess.ID, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.close()
+	shard, err := repo.shard("long-open")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shard.Item.Shard.Sealed {
+		t.Fatal("open run was sealed during migration")
+	}
+	if len(shard.Item.Shard.Parts) == 0 {
+		t.Fatalf("rotated open run dropped sealed parts: %+v", shard.Item.Shard)
+	}
+	if _, err := repo.append(Event{"type": "message_delta", "runId": "long-open", "text": "after migration"}); err != nil {
+		t.Fatalf("migrated open run is not appendable: %v", err)
+	}
+	if _, err := repo.append(Event{"type": "bot_run_end", "runId": "long-open", "stopReason": "end_turn"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = root
+}
+
+func TestSpaceMigrationFailureBacksOffRetries(t *testing.T) {
+	store, sess, root, _ := newSpaceMigrationFixture(t, []Event{
+		{"type": "user_message", "id": "u-1", "seq": 1, "text": "kept"},
+	})
+	originalWrite := spaceMigrationAtomicWrite
+	t.Cleanup(func() { spaceMigrationAtomicWrite = originalWrite })
+	spaceMigrationAtomicWrite = func(filename string, data []byte) error {
+		if filepath.Base(filename) == "session.json" && bytes.Contains(data, []byte(`"storageState": "v2"`)) {
+			return errors.New("synthetic commit failure")
+		}
+		return originalWrite(filename, data)
+	}
+	runKey := spaceRunKey("space-synthetic", sess.ID)
+	repo, err := store.repositoryForRunKey(runKey, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repo.storageState() != SpaceStorageLegacy {
+		t.Fatalf("failed migration produced a %q repository", repo.storageState())
+	}
+	var metadata spaceMigrationMetadata
+	readSpaceMigrationTestJSON(t, filepath.Join(root, "migration.json"), &metadata)
+	if metadata.Attempt != 1 {
+		t.Fatalf("unexpected initial attempt count: %d", metadata.Attempt)
+	}
+	repo, err = store.repositoryForRunKey(runKey, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if repo.storageState() != SpaceStorageLegacy {
+		t.Fatalf("retry published a %q repository", repo.storageState())
+	}
+	readSpaceMigrationTestJSON(t, filepath.Join(root, "migration.json"), &metadata)
+	if metadata.Attempt != 1 {
+		t.Fatalf("failed migration was retried immediately: attempt=%d", metadata.Attempt)
+	}
+}

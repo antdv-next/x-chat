@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 const (
@@ -80,10 +81,12 @@ type spaceSessionRepository struct {
 	active     map[string]*spaceActiveItem
 	dirtyItems map[string]*spaceActiveItem
 	itemByRun  map[string]string
+	itemPage   map[string]string // itemID -> page carrying its index entry, filled at open
 	seq        int64
 	pageSeq    uint64
 	dirty      bool
 	busy       atomic.Bool
+	state      atomic.Bool // manifest.StorageState == SpaceStorageV2, fixed at open
 	closed     bool
 	write      func(string, []byte) error
 }
@@ -104,11 +107,13 @@ func newSpaceSessionRepository(s *spaceStore, spaceID, sessionID string, sess Sp
 		active:     map[string]*spaceActiveItem{},
 		dirtyItems: map[string]*spaceActiveItem{},
 		itemByRun:  map[string]string{},
+		itemPage:   map[string]string{},
 		write:      writeSpaceAtomicDurable,
 	}
 	if err := r.open(sess); err != nil {
 		return nil, err
 	}
+	r.state.Store(r.manifest.StorageState == SpaceStorageV2)
 	return r, nil
 }
 
@@ -137,11 +142,12 @@ func (r *spaceSessionRepository) open(sess SpaceSession) error {
 			r.pages[page.PageID] = page
 			r.touchPageLocked(page.PageID)
 			for _, item := range page.Items {
+				r.itemPage[item.ItemID] = page.PageID
 				if item.Kind == "bot_run" {
 					r.itemByRun[item.ItemID] = item.ItemID
 				}
 				if !item.Shard.Sealed {
-					if err := r.openActiveItem(item); err != nil {
+					if err := r.openActiveItem(item, page.PageID); err != nil {
 						return err
 					}
 				}
@@ -156,8 +162,11 @@ func (r *spaceSessionRepository) open(sess SpaceSession) error {
 			if err != nil {
 				return err
 			}
+			if locator.PageID != "" {
+				r.itemPage[run.ItemID] = locator.PageID
+			}
 			if !locator.Item.Shard.Sealed {
-				if err := r.openActiveItem(locator.Item); err != nil {
+				if err := r.openActiveItem(locator.Item, locator.PageID); err != nil {
 					return err
 				}
 			}
@@ -220,10 +229,14 @@ func (r *spaceSessionRepository) newPageLocked() *SpaceIndexPage {
 	}
 }
 
+// storageState is fixed when the repository opens. Reading it must never take
+// r.mu: callers hold s.mu and repository writes call back into the store, so a
+// lock here inverts the two locks and deadlocks.
 func (r *spaceSessionRepository) storageState() SpaceStorageState {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.manifest.StorageState
+	if r.state.Load() {
+		return SpaceStorageV2
+	}
+	return SpaceStorageLegacy
 }
 
 func (r *spaceSessionRepository) append(events ...Event) ([]Event, error) {
@@ -256,7 +269,6 @@ func (r *spaceSessionRepository) append(events ...Event) ([]Event, error) {
 		}
 		normalizedEvents = append(normalizedEvents, normalized)
 	}
-	baseSeq := r.seq
 	stamped := make([]Event, 0, len(normalizedEvents))
 	for _, normalized := range normalizedEvents {
 		r.seq++
@@ -274,7 +286,9 @@ func (r *spaceSessionRepository) append(events ...Event) ([]Event, error) {
 		wasActive := r.active[spaceEventItemID(event)] != nil
 		active, err := r.applyEventLocked(event)
 		if err != nil {
-			r.seq = baseSeq
+			// Some records of this batch may already be durable. Keep the
+			// sequence monotonic and let the flush loop reconcile the index.
+			r.markPersistenceErrorLocked(err)
 			return nil, err
 		}
 		if active != nil {
@@ -451,7 +465,7 @@ func (r *spaceSessionRepository) createActiveItemLocked(itemID string, event Eve
 	}
 	r.active[itemID] = active
 	r.refreshBusyLocked()
-	if err := r.upsertItemLocked(item); err != nil {
+	if err := r.insertItemLocked(item); err != nil {
 		return nil, err
 	}
 	return active, nil
@@ -574,22 +588,13 @@ func (r *spaceSessionRepository) updateItemSummaryLocked(active *spaceActiveItem
 	}
 }
 
-func (r *spaceSessionRepository) upsertItemLocked(item SpaceIndexItem) error {
+// insertItemLocked indexes a brand-new item on the head page.
+func (r *spaceSessionRepository) insertItemLocked(item SpaceIndexItem) error {
 	if r.latestPage == nil {
 		r.latestPage = r.newPageLocked()
 	}
-	for i := range r.latestPage.Items {
-		if r.latestPage.Items[i].ItemID == item.ItemID {
-			r.latestPage.Items[i] = item
-			r.pages[r.latestPage.PageID] = r.latestPage
-			return nil
-		}
-	}
 	if r.shouldRotatePageLocked(item) {
-		if err := r.rotatePageLocked(item); err != nil {
-			return err
-		}
-		return nil
+		return r.rotatePageLocked(item)
 	}
 	r.latestPage.Items = append(r.latestPage.Items, item)
 	if item.SeqStart < r.latestPage.SeqStart {
@@ -599,7 +604,97 @@ func (r *spaceSessionRepository) upsertItemLocked(item SpaceIndexItem) error {
 		r.latestPage.SeqEnd = item.SeqEnd
 	}
 	r.pages[r.latestPage.PageID] = r.latestPage
+	r.itemPage[item.ItemID] = r.latestPage.PageID
 	return nil
+}
+
+// upsertItemLocked updates an existing index entry in place. An item keeps the
+// page it was first indexed on; moving it to the head page would duplicate the
+// entry (and its shard) across the page chain.
+func (r *spaceSessionRepository) upsertItemLocked(item SpaceIndexItem) error {
+	if r.latestPage == nil {
+		return r.insertItemLocked(item)
+	}
+	for i := range r.latestPage.Items {
+		if r.latestPage.Items[i].ItemID == item.ItemID {
+			r.latestPage.Items[i] = item
+			r.pages[r.latestPage.PageID] = r.latestPage
+			r.itemPage[item.ItemID] = r.latestPage.PageID
+			return nil
+		}
+	}
+	page, err := r.itemPageForLocked(item.ItemID)
+	if err != nil {
+		return err
+	}
+	if page == nil {
+		return r.insertItemLocked(item)
+	}
+	for i := range page.Items {
+		if page.Items[i].ItemID == item.ItemID {
+			page.Items[i] = item
+			break
+		}
+	}
+	page.SeqEnd = spaceIndexPageSeqEnd(page)
+	if page != r.latestPage && page.Sealed {
+		page.SHA256 = spaceIndexPageHash(page)
+		if err := r.persistPageLocked(page); err != nil {
+			return err
+		}
+		if info, err := os.Stat(filepath.Join(r.root, filepath.FromSlash(page.Ref.Path))); err == nil {
+			page.Ref.Size = info.Size()
+		}
+	}
+	return nil
+}
+
+// itemPageForLocked locates the page that owns itemID. The hint map is filled
+// at open and on insert; unchanged sessions never need the fallback scan.
+func (r *spaceSessionRepository) itemPageForLocked(itemID string) (*SpaceIndexPage, error) {
+	if pageID := r.itemPage[itemID]; pageID != "" {
+		if page, err := r.readPage(pageID); err == nil {
+			for i := range page.Items {
+				if page.Items[i].ItemID == itemID {
+					return page, nil
+				}
+			}
+		}
+		delete(r.itemPage, itemID)
+	}
+	page := r.latestPage
+	seen := map[string]bool{}
+	for page != nil {
+		if seen[page.PageID] {
+			return nil, errors.New("space index page cycle")
+		}
+		seen[page.PageID] = true
+		for i := range page.Items {
+			if page.Items[i].ItemID == itemID {
+				r.itemPage[itemID] = page.PageID
+				return page, nil
+			}
+		}
+		if page.PrevPage == "" {
+			return nil, nil
+		}
+		previous, err := r.readPage(page.PrevPage)
+		if err != nil {
+			return nil, err
+		}
+		page = previous
+	}
+	return nil, nil
+}
+
+func spaceIndexPageSeqEnd(page *SpaceIndexPage) int64 {
+	var end int64
+	for i := range page.Items {
+		if page.Items[i].SeqEnd > end {
+			end = page.Items[i].SeqEnd
+		}
+	}
+	return end
 }
 
 func (r *spaceSessionRepository) shouldRotatePageLocked(item SpaceIndexItem) bool {
@@ -619,6 +714,11 @@ func (r *spaceSessionRepository) shouldRotatePageLocked(item SpaceIndexItem) boo
 
 func (r *spaceSessionRepository) rotatePageLocked(item SpaceIndexItem) error {
 	old := r.latestPage
+	next := r.newPageLocked()
+	// Both links must exist before the sealed page is persisted: the sealed
+	// file is authoritative and a missing NextPage truncates forward walks.
+	next.PrevPage = old.PageID
+	old.NextPage = next.PageID
 	kept := old.Items[:0]
 	for _, existing := range old.Items {
 		if existing.ItemID != item.ItemID {
@@ -628,22 +728,21 @@ func (r *spaceSessionRepository) rotatePageLocked(item SpaceIndexItem) error {
 	old.Items = kept
 	if len(old.Items) > 0 {
 		old.SeqStart = old.Items[0].SeqStart
-		old.SeqEnd = old.Items[len(old.Items)-1].SeqEnd
+		old.SeqEnd = spaceIndexPageSeqEnd(old)
 	}
 	if err := r.sealPageLocked(old); err != nil {
 		return err
 	}
-	r.latestPage = r.newPageLocked()
-	r.latestPage.PrevPage = old.PageID
-	old.NextPage = r.latestPage.PageID
-	r.latestPage.Items = []SpaceIndexItem{item}
-	r.latestPage.SeqStart = item.SeqStart
-	r.latestPage.SeqEnd = item.SeqEnd
-	r.manifest.IndexHead = r.latestPage.PageID
+	r.latestPage = next
+	next.Items = []SpaceIndexItem{item}
+	next.SeqStart = item.SeqStart
+	next.SeqEnd = item.SeqEnd
+	r.manifest.IndexHead = next.PageID
 	if r.manifest.FirstPage == "" {
 		r.manifest.FirstPage = old.PageID
 	}
-	r.pages[r.latestPage.PageID] = r.latestPage
+	r.pages[next.PageID] = next
+	r.itemPage[item.ItemID] = next.PageID
 	return nil
 }
 
@@ -873,7 +972,7 @@ func (r *spaceSessionRepository) appendRecordLocked(active *spaceActiveItem, rec
 	return nil
 }
 
-func (r *spaceSessionRepository) openActiveItem(item SpaceIndexItem) error {
+func (r *spaceSessionRepository) openActiveItem(item SpaceIndexItem, pageID string) error {
 	if item.Shard.Sealed {
 		return nil
 	}
@@ -915,6 +1014,9 @@ func (r *spaceSessionRepository) openActiveItem(item SpaceIndexItem) error {
 		return err
 	}
 	r.active[item.ItemID] = active
+	if pageID != "" {
+		r.itemPage[item.ItemID] = pageID
+	}
 	r.refreshBusyLocked()
 	events, err := readSpaceShardRef(r.root, item.Shard)
 	if err != nil {
@@ -1291,16 +1393,12 @@ func (r *spaceSessionRepository) fullTranscript() ([]Event, error) {
 	if r.manifest.StorageState != SpaceStorageV2 {
 		return nil, errors.New("legacy space session has no v2 transcript")
 	}
-	pageID := r.manifest.FirstPage
-	if pageID == "" && r.latestPage != nil {
-		pageID = r.latestPage.PageID
+	pages, err := r.pageChainLocked()
+	if err != nil {
+		return nil, err
 	}
 	var events []Event
-	for pageID != "" {
-		page, err := r.readPage(pageID)
-		if err != nil {
-			return nil, err
-		}
+	for _, page := range pages {
 		for _, item := range page.Items {
 			locator, err := r.readLocator(item.ItemID)
 			if err != nil {
@@ -1312,12 +1410,49 @@ func (r *spaceSessionRepository) fullTranscript() ([]Event, error) {
 			}
 			events = append(events, shardEvents...)
 		}
-		pageID = page.NextPage
 	}
 	sort.SliceStable(events, func(i, j int) bool {
 		return eventSeq(events[i]) < eventSeq(events[j])
 	})
 	return events, nil
+}
+
+// pageChainLocked walks PrevPage from the head and returns pages oldest-first.
+// PrevPage is written when the successor page is created, so it survives the
+// rotation order; NextPage is only needed for forward UI paging.
+func (r *spaceSessionRepository) pageChainLocked() ([]*SpaceIndexPage, error) {
+	page := r.latestPage
+	if page == nil {
+		if r.manifest.IndexHead == "" {
+			return nil, nil
+		}
+		loaded, err := r.readPage(r.manifest.IndexHead)
+		if err != nil {
+			return nil, err
+		}
+		page = loaded
+	}
+	var pages []*SpaceIndexPage
+	seen := map[string]bool{}
+	for page != nil {
+		if seen[page.PageID] {
+			return nil, errors.New("space index page cycle")
+		}
+		seen[page.PageID] = true
+		pages = append(pages, page)
+		if page.PrevPage == "" {
+			break
+		}
+		previous, err := r.readPage(page.PrevPage)
+		if err != nil {
+			return nil, err
+		}
+		page = previous
+	}
+	for i, j := 0, len(pages)-1; i < j; i, j = i+1, j-1 {
+		pages[i], pages[j] = pages[j], pages[i]
+	}
+	return pages, nil
 }
 
 func (s *spaceStore) recentTranscript(runKey string, afterSeq, beforeSeq int64, limit int) []Event {
@@ -1453,6 +1588,14 @@ func (s *spaceStore) repositoryForRunKey(runKey string, create bool) (*spaceSess
 			s.mu.Unlock()
 			return existing, nil
 		}
+		// A legacy repository is fully usable. Only retry migration on an
+		// explicit open, and back off after a failure so every append does not
+		// re-run a doomed migration.
+		if time.Now().Before(s.migrationRetry[runKey]) {
+			s.touchRepoLocked(runKey)
+			s.mu.Unlock()
+			return existing, nil
+		}
 		delete(s.repos, runKey)
 		s.dropRepoOrderLocked(runKey)
 		s.mu.Unlock()
@@ -1504,9 +1647,13 @@ func (s *spaceStore) openSpaceRepository(runKey, spaceID, sessionID string, crea
 		if spaceSessionNeedsMigration(root) {
 			if err := migrateLegacySpaceSession(s, spaceID, sessionID, sess); err != nil {
 				logf("迁移协作会话失败，保留旧存储: %v", err)
+				s.mu.Lock()
+				s.migrationRetry[runKey] = time.Now().Add(spaceMigrationRetryDelay)
+				s.mu.Unlock()
 			} else {
 				migrated = true
 				s.mu.Lock()
+				delete(s.migrationRetry, runKey)
 				delete(s.events, runKey)
 				delete(s.streams, runKey)
 				s.dropEventOrderLocked(runKey)
@@ -1564,15 +1711,11 @@ func (r *spaceSessionRepository) gcArtifacts() (int, error) {
 		return nil
 	}
 	ignoreTool := func(string, string) error { return nil }
-	pageID := r.manifest.FirstPage
-	if pageID == "" && r.latestPage != nil {
-		pageID = r.latestPage.PageID
+	pages, err := r.pageChainLocked()
+	if err != nil {
+		return 0, err
 	}
-	for pageID != "" {
-		page, err := r.readPage(pageID)
-		if err != nil {
-			return 0, err
-		}
+	for _, page := range pages {
 		for _, item := range page.Items {
 			locator, err := r.readLocator(item.ItemID)
 			if err != nil {
@@ -1586,7 +1729,6 @@ func (r *spaceSessionRepository) gcArtifacts() (int, error) {
 				_ = walkSpaceMigrationRefs(ev, collectRef, ignoreTool)
 			}
 		}
-		pageID = page.NextPage
 	}
 	toolDir := filepath.Join(r.root, "tool-details")
 	if entries, err := os.ReadDir(toolDir); err == nil {

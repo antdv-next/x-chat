@@ -245,7 +245,7 @@ func (h *Host) spaceSessionRepository(spaceID, sessionID string) (*spaceSessionR
 		return nil, SpaceSession{}, err
 	}
 	repo, err := h.spaces.repositoryForRunKey(spaceRunKey(spaceID, sess.ID), false)
-	if err != nil || repo == nil {
+	if err != nil || repo == nil || repo.storageState() != SpaceStorageV2 {
 		return nil, sess, errors.New("会话尚未迁移到分片存储")
 	}
 	return repo, sess, nil
@@ -378,8 +378,11 @@ func (r *spaceSessionRepository) resume(afterSeq int64) SpaceResumeResult {
 		result.NextAfterSeq = afterSeq
 		return result
 	}
-	page := r.latestPage
-	for page.PrevPage != "" {
+	// Collect newest-first via PrevPage, which is durable before a page is
+	// sealed, then replay oldest-first. NextPage is not authoritative.
+	pages := []*SpaceIndexPage{r.latestPage}
+	seen := map[string]bool{r.latestPage.PageID: true}
+	for page := r.latestPage; page.PrevPage != ""; {
 		boundary := false
 		for _, item := range page.Items {
 			if item.SeqStart <= afterSeq {
@@ -391,15 +394,18 @@ func (r *spaceSessionRepository) resume(afterSeq int64) SpaceResumeResult {
 			break
 		}
 		previous, err := r.readPage(page.PrevPage)
-		if err != nil {
+		if err != nil || seen[previous.PageID] {
 			result.Complete = false
 			result.ResetRequired = true
 			return result
 		}
+		seen[previous.PageID] = true
+		pages = append(pages, previous)
 		page = previous
 	}
 	newItems := 0
-	for page != nil {
+	for index := len(pages) - 1; index >= 0; index-- {
+		page := pages[index]
 		for i := range page.Items {
 			item := page.Items[i]
 			if item.SeqEnd <= afterSeq {
@@ -432,16 +438,6 @@ func (r *spaceSessionRepository) resume(afterSeq int64) SpaceResumeResult {
 				newItems++
 			}
 		}
-		if page.NextPage == "" {
-			break
-		}
-		next, err := r.readPage(page.NextPage)
-		if err != nil {
-			result.Complete = false
-			result.ResetRequired = true
-			return result
-		}
-		page = next
 	}
 	sortSpaceShards(result.Shards)
 	result.NextAfterSeq = result.LatestSeq

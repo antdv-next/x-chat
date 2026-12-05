@@ -19,15 +19,16 @@ import (
 )
 
 const (
-	spaceKeyPrefix          = "space:"
-	spaceLeaderBotID        = "__leader__"
-	maxSpaceHops            = 6
-	maxSpaceQueue           = 8  // per-bot pending invokes before new ones are dropped
-	maxSpaceChainWakes      = 12 // space_wake handoffs per user turn before the chain is stopped
-	currentSpaceCancelGen   = -1 // user-initiated invokes adopt the generation at claim time
-	spaceFlushRetry         = time.Second
-	defaultMaxSpaceEvents   = 16
-	defaultMaxSpaceRepos    = 16
+	spaceKeyPrefix           = "space:"
+	spaceLeaderBotID         = "__leader__"
+	maxSpaceHops             = 6
+	maxSpaceQueue            = 8  // per-bot pending invokes before new ones are dropped
+	maxSpaceChainWakes       = 12 // space_wake handoffs per user turn before the chain is stopped
+	currentSpaceCancelGen    = -1 // user-initiated invokes adopt the generation at claim time
+	spaceFlushRetry          = time.Second
+	defaultMaxSpaceEvents    = 16
+	defaultMaxSpaceRepos     = 16
+	spaceMigrationRetryDelay = 30 * time.Second
 )
 
 func effectiveLeaderMode(sp Space) string {
@@ -108,28 +109,29 @@ func splitSpaceRunKey(runKey string) (spaceID, sessionID string) {
 type spaceStore struct {
 	dir string
 
-	flushMu    sync.Mutex
-	mu         sync.Mutex
-	legacyGate sync.RWMutex
-	spaces     map[string]*Space
-	sessions   map[string][]*SpaceSession             // spaceID -> sessions (creation order)
-	events     map[string][]Event                     // runKey -> legacy events (bounded by LRU)
-	streams    map[string]*streamCompactState         // runKey -> O(1) streaming compactor
-	evOrder    []string                               // LRU order for legacy events
-	maxEv      int                                    // max clean legacy transcripts in memory
-	seqs       map[string]int64                       // runKey -> legacy last seq
-	repos      map[string]*spaceSessionRepository     // runKey -> v2 sharded repository (bounded by LRU)
-	repoOrder  []string                               // LRU order for open v2 repositories
-	maxRepos   int                                    // max idle v2 repositories in memory
-	migrating  map[string]bool                        // runKeys with in-flight background migration
-	states     map[string]map[string]SpaceMemberState // runKey -> botID -> member state
-	dirty      map[string]bool                        // "\x00index", "ev:<runKey>", "st:<runKey>", "ss:<spaceID>"
-	dirtyRev   map[string]uint64
-	revision   uint64
-	gone       map[string]bool
-	timer      *time.Timer
-	timerGen   uint64
-	write      func(string, []byte) error
+	flushMu        sync.Mutex
+	mu             sync.Mutex
+	legacyGate     sync.RWMutex
+	spaces         map[string]*Space
+	sessions       map[string][]*SpaceSession             // spaceID -> sessions (creation order)
+	events         map[string][]Event                     // runKey -> legacy events (bounded by LRU)
+	streams        map[string]*streamCompactState         // runKey -> O(1) streaming compactor
+	evOrder        []string                               // LRU order for legacy events
+	maxEv          int                                    // max clean legacy transcripts in memory
+	seqs           map[string]int64                       // runKey -> legacy last seq
+	repos          map[string]*spaceSessionRepository     // runKey -> v2 sharded repository (bounded by LRU)
+	repoOrder      []string                               // LRU order for open v2 repositories
+	maxRepos       int                                    // max idle v2 repositories in memory
+	migrating      map[string]bool                        // runKeys with in-flight background migration
+	migrationRetry map[string]time.Time                   // runKey -> earliest retry after a failed migration
+	states         map[string]map[string]SpaceMemberState // runKey -> botID -> member state
+	dirty          map[string]bool                        // "\x00index", "ev:<runKey>", "st:<runKey>", "ss:<spaceID>"
+	dirtyRev       map[string]uint64
+	revision       uint64
+	gone           map[string]bool
+	timer          *time.Timer
+	timerGen       uint64
+	write          func(string, []byte) error
 }
 
 func openSpaceStore(dir string) (*spaceStore, error) {
@@ -137,21 +139,22 @@ func openSpaceStore(dir string) (*spaceStore, error) {
 		return nil, err
 	}
 	s := &spaceStore{
-		dir:       dir,
-		spaces:    map[string]*Space{},
-		sessions:  map[string][]*SpaceSession{},
-		events:    map[string][]Event{},
-		streams:   map[string]*streamCompactState{},
-		maxEv:     defaultMaxSpaceEvents,
-		seqs:      map[string]int64{},
-		repos:     map[string]*spaceSessionRepository{},
-		maxRepos:  defaultMaxSpaceRepos,
-		migrating: map[string]bool{},
-		states:    map[string]map[string]SpaceMemberState{},
-		dirty:     map[string]bool{},
-		dirtyRev:  map[string]uint64{},
-		gone:      map[string]bool{},
-		write:     writeAtomic,
+		dir:            dir,
+		spaces:         map[string]*Space{},
+		sessions:       map[string][]*SpaceSession{},
+		events:         map[string][]Event{},
+		streams:        map[string]*streamCompactState{},
+		maxEv:          defaultMaxSpaceEvents,
+		seqs:           map[string]int64{},
+		repos:          map[string]*spaceSessionRepository{},
+		maxRepos:       defaultMaxSpaceRepos,
+		migrating:      map[string]bool{},
+		migrationRetry: map[string]time.Time{},
+		states:         map[string]map[string]SpaceMemberState{},
+		dirty:          map[string]bool{},
+		dirtyRev:       map[string]uint64{},
+		gone:           map[string]bool{},
+		write:          writeAtomic,
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "spaces_index.json"))
 	if err == nil {
@@ -1696,7 +1699,7 @@ func (h *Host) openSpace(id, sessionID string) (SpaceDetail, error) {
 		Sessions: dec.Sessions,
 		Members:  h.spaceMembersLive(sp, sess.ID),
 	}
-	if repo, err := h.spaces.repositoryForRunKey(spaceRunKey(id, sess.ID), false); err == nil && repo != nil {
+	if repo, err := h.spaces.repositoryForRunKey(spaceRunKey(id, sess.ID), false); err == nil && repo != nil && repo.storageState() == SpaceStorageV2 {
 		manifest, page, items, hasMore, nextBefore := repo.openSummary()
 		detail.Manifest = manifest
 		detail.IndexPage = page
@@ -1766,7 +1769,7 @@ func (h *Host) healSpaceTranscript(spaceID, sessionID string) {
 	}
 	h.spaceMu.Unlock()
 
-	if repo, err := h.spaces.repositoryForRunKey(runKey, false); err == nil && repo != nil {
+	if repo, err := h.spaces.repositoryForRunKey(runKey, false); err == nil && repo != nil && repo.storageState() == SpaceStorageV2 {
 		manifest, _, _, _, _ := repo.openSummary()
 		liveRuns := manifest.OpenRuns
 		for i := len(liveRuns) - 1; i >= 0; i-- {
