@@ -1499,7 +1499,16 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 	h.applySpaceAutoAllowLive(updated)
 
 	h.pushSpaceMeta(updated)
-	h.pushSpaceLive(id, updated.ActiveSessionID)
+	pushed := map[string]bool{}
+	if updated.ActiveSessionID != "" {
+		h.pushSpaceLive(id, updated.ActiveSessionID)
+		pushed[updated.ActiveSessionID] = true
+	}
+	for _, sess := range h.spaces.sessionsOf(id) {
+		if !pushed[sess.ID] {
+			h.pushSpaceLive(id, sess.ID)
+		}
+	}
 	return h.decorateSpace(updated), nil
 }
 

@@ -15,7 +15,7 @@ import {
   workspaceEditor,
   type FileViewerMode,
 } from "./workspaceEditor";
-import { initNotifications, notifyNeedYou, notifyTurnDone } from "./notify";
+import { initNotifications, notifyNeedYou, notifySpaceNeedYou, notifySpaceRunDone, notifyTurnDone } from "./notify";
 import { SpaceTranscriptSession } from "./spaceTranscript";
 import {
   apply,
@@ -625,6 +625,17 @@ function onPush(p: Push) {
       }
       return;
     case "focus":
+      if (p.conversationId?.startsWith("space:")) {
+        const rest = p.conversationId.slice("space:".length);
+        const slash = rest.indexOf("/");
+        const spaceId = slash >= 0 ? rest.slice(0, slash) : rest;
+        const sessionId = slash >= 0 ? rest.slice(slash + 1) : "";
+        if (spaceId && store.spaces[spaceId]) {
+          if (sessionId) void selectSpaceSession(spaceId, sessionId);
+          else void selectSpace(spaceId, true);
+        }
+        return;
+      }
       if (p.conversationId && store.metas[p.conversationId]) {
         void select(p.conversationId);
       }
@@ -655,22 +666,43 @@ function onPush(p: Push) {
     case "space_events": {
       const sid = p.sessionId ?? "";
       const tr = sid ? store.spaceTranscripts[sid] : undefined;
-      if (tr && !store.spaceTranscriptSessions[sid]) applySpace(tr, p.events);
-      if (sid && p.spaceId && p.events?.length) {
-        const session = (store.spaceTranscriptSessions[sid] ??= markRaw(new SpaceTranscriptSession(p.spaceId, sid)));
-        session.push(p.events);
+      const existingSession = sid ? store.spaceTranscriptSessions[sid] : undefined;
+      if (existingSession && p.events?.length) {
+        existingSession.push(p.events);
+      } else if (tr) {
+        applySpace(tr, p.events);
       }
+      const viewing =
+        store.navMode === "space" &&
+        store.activeSpaceId === p.spaceId &&
+        store.activeSpaceSessionId === sid;
+      const spaceName = store.spaces[p.spaceId]?.name || "协作空间";
+      const settled = new Set(
+        p.events.filter((e) => e.type === "permission_resolved").map((e) => e.requestId),
+      );
       for (const ev of p.events) {
-        if (ev.type === "bot_run_end") {
+        if (ev.type === "permission_request" && !ev.resolved && !settled.has(ev.requestId)) {
+          const detail = ev.toolCall?.title || ev.toolCall?.kind;
+          notifySpaceNeedYou(
+            { spaceId: p.spaceId, sessionId: sid, spaceName, botName: ev.botName, viewing, settings: store.settings },
+            detail,
+          );
+        } else if (ev.type === "bot_run_end") {
           const reason = String(ev.stopReason ?? "");
-          if (reason === "error" || Boolean(ev.error)) {
+          const errMsg = ev.error || (reason === "max_tokens" ? "回答超长被截断" : undefined);
+          if (reason === "error" || reason === "max_tokens" || reason === "refusal" || Boolean(errMsg)) {
             store.spaceOutcome[sid] = "error";
+            notifySpaceRunDone(
+              { spaceId: p.spaceId, sessionId: sid, spaceName, botName: ev.botName, viewing, settings: store.settings },
+              "error",
+              errMsg,
+            );
           } else if (reason === "end_turn") {
-            const viewing =
-              store.navMode === "space" &&
-              store.activeSpaceId === p.spaceId &&
-              store.activeSpaceSessionId === sid;
             store.spaceOutcome[sid] = viewing ? "done" : "unseen";
+            notifySpaceRunDone(
+              { spaceId: p.spaceId, sessionId: sid, spaceName, botName: ev.botName, viewing, settings: store.settings },
+              "done",
+            );
           }
         }
       }
@@ -687,12 +719,7 @@ function onPush(p: Push) {
       return;
     case "space_session_removed": {
       const sid = p.sessionId;
-      delete store.spaceTranscripts[sid];
-      store.spaceTranscriptSessions[sid]?.dispose();
-      delete store.spaceTranscriptSessions[sid];
-      delete store.spaceMembers[sid];
-      delete store.spaceDrafts[sid];
-      delete store.spaceOutcome[sid];
+      evictSpaceSession(sid);
       if (store.activeSpaceSessionId === sid) {
         const next = store.spaces[p.spaceId]?.activeSessionId ?? "";
         store.activeSpaceSessionId = next || null;
@@ -702,10 +729,7 @@ function onPush(p: Push) {
     }
     case "space_removed": {
       for (const s of store.spaces[p.spaceId]?.sessions ?? []) {
-        delete store.spaceTranscripts[s.id];
-        delete store.spaceMembers[s.id];
-        delete store.spaceDrafts[s.id];
-        delete store.spaceOutcome[s.id];
+        evictSpaceSession(s.id);
       }
       delete store.spaces[p.spaceId];
       if (store.activeSpaceId === p.spaceId) {
@@ -1301,6 +1325,17 @@ function trimSpaceSessionCache() {
   }
 }
 
+function evictSpaceSession(sid: string) {
+  const idx = spaceSessionOrder.indexOf(sid);
+  if (idx >= 0) spaceSessionOrder.splice(idx, 1);
+  store.spaceTranscriptSessions[sid]?.dispose();
+  delete store.spaceTranscriptSessions[sid];
+  delete store.spaceTranscripts[sid];
+  delete store.spaceMembers[sid];
+  delete store.spaceDrafts[sid];
+  delete store.spaceOutcome[sid];
+}
+
 function touchSpaceSession(sid: string) {
   const idx = spaceSessionOrder.indexOf(sid);
   if (idx >= 0) spaceSessionOrder.splice(idx, 1);
@@ -1427,10 +1462,7 @@ export async function deleteSpaceSession(spaceId: string, sessionId: string) {
     sp.sessions = (sp.sessions ?? []).filter((s) => s.id !== sessionId);
     if (sp.activeSessionId === sessionId) sp.activeSessionId = sp.sessions[0]?.id ?? "";
   }
-  delete store.spaceTranscripts[sessionId];
-  delete store.spaceMembers[sessionId];
-  delete store.spaceDrafts[sessionId];
-  delete store.spaceOutcome[sessionId];
+  evictSpaceSession(sessionId);
   if (store.activeSpaceSessionId === sessionId) {
     const next = sp?.activeSessionId ?? "";
     store.activeSpaceSessionId = next || null;
@@ -1442,26 +1474,19 @@ export async function createSpace(input: SpaceInput) {
   const sp = await api.createSpace(input);
   store.spaces[sp.id] = sp;
   await selectSpace(sp.id, true);
-  await loadSpace(sp.id, sp.activeSessionId);
   return sp;
 }
 
 export async function updateSpace(id: string, input: SpaceInput) {
   const sp = await api.updateSpace(id, input);
   store.spaces[sp.id] = sp;
-  if (store.activeSpaceId === id) {
-    void loadSpace(id, store.activeSpaceSessionId ?? undefined);
-  }
   return sp;
 }
 
 export async function deleteSpace(id: string) {
   await api.deleteSpace(id);
   for (const s of store.spaces[id]?.sessions ?? []) {
-    delete store.spaceTranscripts[s.id];
-    delete store.spaceMembers[s.id];
-    delete store.spaceDrafts[s.id];
-    delete store.spaceOutcome[s.id];
+    evictSpaceSession(s.id);
   }
   delete store.spaces[id];
   if (store.activeSpaceId === id) {

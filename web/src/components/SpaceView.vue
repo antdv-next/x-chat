@@ -716,6 +716,21 @@ function onFollowUpdate(next: boolean) {
   following.value = next;
 }
 
+function flashLocatedMessage(id: string) {
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  if (reducedMotion) return;
+  const content = scroller.value?.contentElement;
+  if (!content) return;
+  const el = Array.from(content.querySelectorAll<HTMLElement>("[data-message-id]")).find(
+    (node) => node.getAttribute("data-message-id") === id,
+  );
+  if (!el) return;
+  el.classList.remove("xc-locate-flash");
+  void el.offsetWidth;
+  el.classList.add("xc-locate-flash");
+  window.setTimeout(() => el.classList.remove("xc-locate-flash"), 1300);
+}
+
 function scrollToItemStart(itemId: string | number, smooth = true, highlight = false) {
   const vp = scroller.value?.viewportElement;
   const content = scroller.value?.contentElement;
@@ -724,13 +739,27 @@ function scrollToItemStart(itemId: string | number, smooth = true, highlight = f
   const el = Array.from(content.querySelectorAll<HTMLElement>("[data-message-id]")).find(
     (node) => node.getAttribute("data-message-id") === id,
   );
-  if (!el) return;
+  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+  if (!el) {
+    // Item may be virtualized out of the current window or not yet hydrated.
+    if (paged.value && sessionId.value) {
+      void ensureSpaceItem(space.value.id, sessionId.value, id);
+    }
+    jumpLockUntil = performance.now() + (smooth && !reducedMotion ? 450 : 120);
+    following.value = false;
+    scroller.value?.scrollToItemStart(id, smooth);
+    if (highlight) {
+      void nextTick(() => {
+        window.setTimeout(() => flashLocatedMessage(id), smooth && !reducedMotion ? 220 : 40);
+      });
+    }
+    return;
+  }
   const vpRect = vp.getBoundingClientRect();
   const elRect = el.getBoundingClientRect();
   const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
   const targetTop = Math.min(maxTop, Math.max(0, vp.scrollTop + elRect.top - vpRect.top - 16));
   const atBottom = maxTop - targetTop <= 56;
-  const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
   const behavior: ScrollBehavior = smooth && !reducedMotion ? "smooth" : "auto";
 
   if (!atBottom) {
@@ -742,11 +771,8 @@ function scrollToItemStart(itemId: string | number, smooth = true, highlight = f
 
   vp.scrollTo({ top: targetTop, behavior });
 
-  if (highlight && !reducedMotion) {
-    el.classList.remove("xc-locate-flash");
-    void el.offsetWidth;
-    el.classList.add("xc-locate-flash");
-    window.setTimeout(() => el.classList.remove("xc-locate-flash"), 1300);
+  if (highlight) {
+    flashLocatedMessage(id);
   }
 }
 

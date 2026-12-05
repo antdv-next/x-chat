@@ -145,22 +145,28 @@ function scrollToEnd(behavior: ScrollBehavior = "auto") {
   emit("update:follow", true);
 }
 
-function scrollToItemStart(id: string, smooth = true) {
+function scrollToItemStart(id: string, smooth = true, attempt = 0) {
   const vp = viewport.value;
   if (!vp) return;
   const index = props.itemIds.indexOf(id);
   if (index < 0) return;
   const offsets = virtualRows(props.itemIds, heightsForIds.value, scrollTop.value, viewportHeight.value, props.overscan);
   let top = 0;
-  for (const item of props.itemIds.slice(0, index)) top += rowHeight(item, props.itemIds.indexOf(item));
-  if (top < scrollTop.value - viewportHeight.value || top > scrollTop.value + viewportHeight.value) {
-    vp.scrollTo({ top: Math.max(0, top - 16), behavior: "auto" });
+  for (let i = 0; i < index; i++) {
+    top += rowHeight(props.itemIds[i], i);
+  }
+  const targetTop = Math.max(0, top - 16);
+  const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+  const clampedTarget = Math.min(maxTop, targetTop);
+  const farAway = clampedTarget < scrollTop.value - viewportHeight.value || clampedTarget > scrollTop.value + viewportHeight.value;
+  if (farAway && attempt < 2) {
+    vp.scrollTo({ top: clampedTarget, behavior: "auto" });
     scrollTop.value = vp.scrollTop;
-    void nextTick(() => scrollToItemStart(id, smooth));
+    void nextTick(() => scrollToItemStart(id, smooth, attempt + 1));
     return;
   }
   const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-  vp.scrollTo({ top: Math.max(0, top - 16), behavior: smooth && !reduced ? "smooth" : "auto" });
+  vp.scrollTo({ top: clampedTarget, behavior: smooth && !reduced ? "smooth" : "auto" });
   if (offsets.total - top > vp.clientHeight + 56) emit("update:follow", false);
 }
 
