@@ -186,10 +186,6 @@ function toggle(id: string) {
           <CloseCircleOutlined v-else-if="call.status === 'failed' || !live" />
           <LoadingOutlined v-else spin />
         </span>
-        <span
-          v-if="idx < calls.length - 1"
-          class="flex-1 w-0 min-h-1 mt-[2px] -mb-[2px] border-0 border-l border-dashed border-line-tool"
-        />
       </div>
 
       <!-- Right content: left-aligned header + smooth CSS Grid collapse drawer -->
