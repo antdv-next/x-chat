@@ -23,7 +23,9 @@
     "serve": "pnpm build:web && go run . serve",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json",
     "test:web": "vitest run --environment node",
-    "test": "go test ./..."
+    "test:props": "node scripts/property-tests.mjs",
+    "test": "go test ./...",
+    "check": "pnpm typecheck && pnpm test:web && pnpm test:props && go test ./..."
   },
   "dependencies": {
     "@antdv-next/icons": "^1.0.6",

@@ -20,7 +20,8 @@ X-Chat is a local-first desktop and web workbench for Claude Code, Codex, Antigr
 - **Multiple agents in one workspace.** Each conversation has a working directory. Use slash commands, choose models and thinking levels, and attach images where the agent supports them.
 - **Permission controls next to the composer.** Respond to tool requests as they arrive, or switch between asking each time, auto-approval, and full access. Permission modes sync to the agent over ACP.
 - **Live, resumable conversations.** Plans, thinking, tool calls, diffs, and terminal output stream into the transcript. Conversations are saved locally and resume through `session/load` when the agent supports it.
-- **Editor and terminal side by side.** Browse the file tree with Catppuccin icons, edit files in CodeMirror 6, and run a terminal next to the conversation. Save with `⌘S` or `Ctrl+S`.
+- **Bots & Collaboration Spaces.** Create reusable Bot personas (`SOUL.md` / `MEMORY.md`) and multi-bot Collaboration Spaces with `@` mentions, task dispatch, `space_wake` handoffs, and sharded/paged transcripts.
+- **Editor, search, and terminal side by side.** Browse the file tree with Catppuccin icons, search across workspace files, edit in CodeMirror 6 (docked or detached window), and run a terminal next to the conversation. Save with `⌘S` or `Ctrl+S`.
 - **Desktop and browser from one binary.** The frontend and sidecar ship with the app. X-Chat reads the login shell environment to find tools even when opened from the Dock. Use `x-chat serve` to open the same UI from a browser on your LAN.
 
 <p align="center">
@@ -35,8 +36,8 @@ Clone the repository and run `pnpm install`. Start the desktop app with `pnpm de
 To use the same UI in a browser, open the URL printed by `x-chat serve`:
 
 ```bash
-x-chat serve                                          # localhost:4310, random token
-x-chat serve -addr 0.0.0.0:4310 -token '<your-token>'  # listen on the LAN
+x-chat serve                                          # localhost:4311, random token
+x-chat serve -addr 0.0.0.0:4311 -token '<your-token>'  # listen on the LAN
 x-chat serve -no-auth                                 # local development
 ```
 
@@ -76,10 +77,12 @@ pnpm build:sidecar                 # bundle into internal/sidecar/dist
 pnpm dev                           # desktop window + Vite on port 5173
 ```
 
-For browser-only development, run `pnpm dev:web` and start `go run . serve -no-auth` in another terminal. Vite proxies `/api` to `127.0.0.1:4310`.
+For browser-only development, run `pnpm dev:web` and start `go run . serve -no-auth` in another terminal. Vite proxies `/api` to `127.0.0.1:4311`.
 
 ```bash
 pnpm typecheck
+pnpm test:web                      # frontend Vitest unit tests
+pnpm test:props                    # JS property-based tests
 go test ./...                      # includes Node.js sidecar catalog integration
 pnpm build:web && go build ./...   # build the embedded UI and compile Go packages
 pnpm build                        # package installers under build/<os>-<arch>/
