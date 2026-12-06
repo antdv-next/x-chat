@@ -1,0 +1,62 @@
+name: Deploy Remote Web (GitHub Pages)
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "remote-web/**"
+      - "web/src/remote/**"
+      - "web/src/transcript.ts"
+      - "web/src/types.ts"
+      - "web/src/theme.ts"
+      - "web/src/styles/tokens.css"
+      - "vite.remote.config.ts"
+      - "uno.config.ts"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - ".github/workflows/pages-remote.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages-remote
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build remote-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build:remote
+      - run: touch dist-remote/.nojekyll
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist-remote
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
