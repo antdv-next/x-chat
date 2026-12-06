@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.7
+
+### English
+
+- Zero-server E2EE remote control & multi-host switching: pair and control any x-chat host from desktop, mobile, or browser with end-to-end encryption (pure-JS E2EE fallback over LAN HTTP, direct/Tailscale HTTPS, Cloudflare Tunnel, or blind relay with cryptographic device-ID binding). Switch between local and multiple paired machines from the sidebar footer host switcher with live reachability probing, multi-route editing, and active remote status banners; headless Linux servers can enable remote mode and approve pairings interactively via `x-chat serve -remote -pair`.
+- Unified single UI & mobile workbench: consolidated Desktop App, local `x-chat serve`, LAN remote listener, and GitHub Pages onto the single `web/` workbench (removing the separate `remote-web` bundle), with full mobile viewport adaptation for drawers, modals, iOS Safari input zoom prevention, and virtual keyboard resizing.
+- Bot & Space model/thinking alignment: unified model flattening, provider disambiguation, and credit-tier badges across Chat, Bots, and Spaces; added thinking/reasoning effort (`thought_level`) configuration for Bots and Space Leaders, synced cached options with Chat, and applied them consistently on session connect.
+- Space v2 storage & UI responsiveness: migrated Space transcripts to sharded, paged v2 storage with lazy artifact loading, normalized non-monotonic legacy compacted `seq` during migration, added bundle splitting and async skeleton screens, and fixed lazy-mounted dialog open watchers.
+
+### 简体中文
+
+- 零服务器端到端加密远程控制与多主机切换：支持通过桌面端、手机或浏览器配对并远程控制任意 x-chat 主机（支持纯 JS E2EE 局域网直连、Tailscale HTTPS、Cloudflare Tunnel 与带设备 ID 密码学防劫持绑定的盲中继）。侧边栏底部新增多主机切换器，支持实时连通性探测、多路由编辑与当前远程状态横幅；无桌面 Linux 服务器可通过 `x-chat serve -remote -pair` 开启远程模式并在终端交互式审批配对。
+- 统一单一前端界面与移动端适配：桌面端、本地 `x-chat serve`、局域网远程监听与 GitHub Pages 全部统一为同一套 `web/` 工作台界面（移除独立的 `remote-web` 产物），并完成移动端视口下的抽屉、弹窗、iOS Safari 聚焦防自动缩放与虚拟键盘高度适配。
+- Bot 与协作空间模型及思考档位对齐：Chat、Bot 与协作空间统一使用同一套模型展开、重名消歧与额度标签规则；为 Bot 与空间 Leader 补齐思考深度（`thought_level`）配置并与 Chat 共享缓存，在建立会话与切换设置时一致生效。
+- 协作空间 v2 分片存储与界面流畅度：协作空间消息记录升级为分片分页的 v2 存储结构并按需懒加载产物，迁移时自动修复历史非单调 `seq`；新增前端分包与异步骨架屏，并修复懒加载弹窗首次打开时监听未立即触发的问题。
+
 ## 0.0.6
 
 ### English
