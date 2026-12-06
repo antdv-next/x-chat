@@ -3,6 +3,8 @@ build/
 .mygo/
 internal/webdist/dist/*
 !internal/webdist/dist/.gitkeep
+internal/remotedist/dist/*
+!internal/remotedist/dist/.gitkeep
 internal/sidecar/dist/*
 !internal/sidecar/dist/.gitkeep
 *.log

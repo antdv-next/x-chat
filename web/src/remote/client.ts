@@ -214,7 +214,7 @@ export class RemoteConnection {
         fail(new Error(`连接 ${ep.label || ep.url} 超时`));
       }, 8000);
 
-      let ephPriv: CryptoKey | null = null;
+      let ephPriv: Uint8Array<ArrayBuffer> | null = null;
       let ephPubRaw: Uint8Array<ArrayBuffer> | null = null;
       let clientNonce: Uint8Array<ArrayBuffer> | null = null;
 

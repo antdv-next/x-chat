@@ -11,10 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,6 +24,8 @@ import (
 	"time"
 
 	"golang.org/x/net/websocket"
+
+	"github.com/antdv-next/x-chat/internal/remotedist"
 )
 
 const (
@@ -342,6 +346,25 @@ func (rm *RemoteManager) startListener(addr string) error {
 	}
 	mux := http.NewServeMux()
 	rm.MountRoutes(mux)
+	// Serve the embedded standalone remote-web console directly on the remote
+	// listener so LAN phones can scan http://<lan-ip>:<port>/?pair=... and
+	// connect over same-origin E2EE WebSocket with zero external tunnels.
+	remoteUI := remotedist.FS()
+	files := http.FileServerFS(remoteUI)
+	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
+		p := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
+		if p == "" {
+			p = "index.html"
+		}
+		if _, err := fs.Stat(remoteUI, p); err != nil {
+			r = r.Clone(r.Context())
+			r.URL.Path = "/"
+		}
+		if strings.HasPrefix(p, "assets/") {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		files.ServeHTTP(w, r)
+	})
 	srv := &http.Server{Handler: mux}
 
 	rm.mu.Lock()
@@ -584,17 +607,43 @@ func compactEndpointsForQR(endpoints []RemoteEndpoint) []RemoteEndpoint {
 }
 
 func (rm *RemoteManager) buildPairSessionLocked(ap *activePairEntry, endpoints []RemoteEndpoint) *ActivePairSession {
+	qrEndpoints := compactEndpointsForQR(endpoints)
 	pp := pairPayload{
 		Version:    1,
 		DeviceID:   rm.deviceID,
 		DeviceName: rm.deviceName(),
 		HostPubKey: rm.hostPubB64,
 		PairCode:   ap.code,
-		Endpoints:  compactEndpointsForQR(endpoints),
+		Endpoints:  qrEndpoints,
 	}
 	raw, _ := json.Marshal(pp)
 	encoded := b64uEncode(raw)
-	shareURL := rm.webAppBaseURL() + "/?pair=" + encoded
+
+	hasWSS := false
+	lanBase := ""
+	for _, ep := range qrEndpoints {
+		if strings.HasPrefix(ep.URL, "wss://") {
+			hasWSS = true
+		} else if lanBase == "" && strings.HasPrefix(ep.URL, "ws://") {
+			trimmed := strings.TrimSuffix(ep.URL, "/api/remote/ws")
+			lanBase = "http://" + strings.TrimPrefix(trimmed, "ws://")
+		}
+	}
+
+	customWebApp := strings.TrimRight(strings.TrimSpace(rm.h.getSettings().Remote.WebAppURL), "/")
+	var base string
+	if hasWSS {
+		base = rm.webAppBaseURL()
+	} else if lanBase != "" {
+		// Pure LAN mode: point QR directly at this desktop's embedded remote-web UI
+		// so same-Wi-Fi phones connect over E2EE WebSocket with zero external tunnels.
+		base = lanBase
+	} else if customWebApp != "" {
+		base = customWebApp
+	} else {
+		base = defaultRemoteWebAppURL
+	}
+	shareURL := base + "/?pair=" + encoded
 	return &ActivePairSession{
 		Code:      ap.code,
 		ExpiresAt: ap.expiresAt.UnixMilli(),

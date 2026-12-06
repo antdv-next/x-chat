@@ -391,13 +391,13 @@ function formatTime(ms?: number): string {
 
       <div
         v-if="!hasSecureEndpoint"
-        class="rounded-[9px] border border-solid border-line bg-warn-soft px-3 py-2 text-[12px] text-ink flex items-center justify-between gap-2 flex-wrap"
+        class="rounded-[9px] border border-solid border-line bg-modal px-3 py-2 text-[12px] text-ink-2 flex items-center justify-between gap-2 flex-wrap"
       >
         <div class="min-w-0 flex-1">
-          <strong>需要先开启 HTTPS / WSS 通道：</strong>线上控制端为 HTTPS 网页，浏览器禁止连接明文局域网 <code class="font-mono">ws://</code>。请先开启下方临时公网隧道、Tailscale Serve HTTPS 或自部署 Relay 后再扫码。
+          <strong class="text-ink">局域网直连模式：</strong>同 Wi-Fi 下手机扫码会直接打开本机内置的加密控制页，无需公网隧道即可连接；出门用 5G 时再开启下方临时公网或 Relay。
         </div>
-        <Button size="small" type="primary" :loading="busyTunnel" @click="toggleTunnel">
-          一键开启临时公网
+        <Button size="small" :loading="busyTunnel" @click="toggleTunnel">
+          开启公网隧道
         </Button>
       </div>
 

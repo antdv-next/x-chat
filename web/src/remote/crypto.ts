@@ -1,6 +1,13 @@
-// End-to-end encryption primitives for x-chat-remote/v1 (WebCrypto).
-// Byte-for-byte compatible with internal/host/remote_crypto.go.
+// End-to-end encryption primitives for x-chat-remote/v1 using audited pure-JS
+// @noble crypto (Ed25519 + X25519 + HKDF-SHA256 + AES-256-GCM).
+// Byte-for-byte compatible with internal/host/remote_crypto.go and works in BOTH
+// HTTPS (GitHub Pages / Cloudflare / Tailscale) AND plain HTTP LAN browsers
+// where window.crypto.subtle is unavailable.
 
+import { gcm } from "@noble/ciphers/aes.js";
+import { ed25519, x25519 } from "@noble/curves/ed25519.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import type { RemotePairPayload } from "../types";
 
 export const REMOTE_PROTOCOL = "x-chat-remote/v1";
@@ -9,7 +16,7 @@ const te = new TextEncoder();
 const td = new TextDecoder();
 
 export function hasWebCrypto(): boolean {
-  return typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.subtle !== "undefined";
+  return typeof globalThis.crypto !== "undefined" && typeof globalThis.crypto.getRandomValues === "function";
 }
 
 export function b64uEncode(bytes: Uint8Array): string {
@@ -34,9 +41,15 @@ export function b64Decode(str: string): Uint8Array<ArrayBuffer> {
   return out;
 }
 
+function toArrayBufferBytes(src: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(src.byteLength));
+  out.set(src);
+  return out;
+}
+
 export function randomBytes(len: number): Uint8Array<ArrayBuffer> {
   const out = new Uint8Array(new ArrayBuffer(len));
-  crypto.getRandomValues(out);
+  globalThis.crypto.getRandomValues(out);
   return out;
 }
 
@@ -52,8 +65,8 @@ function concatBytes(...parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   return out;
 }
 
-export async function remoteFingerprint(pubRaw: Uint8Array<ArrayBuffer>): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", pubRaw));
+export async function remoteFingerprint(pubRaw: Uint8Array): Promise<string> {
+  const digest = sha256(pubRaw);
   let hex = "";
   for (let i = 0; i < 6; i++) hex += digest[i].toString(16).padStart(2, "0");
   const u = hex.toUpperCase();
@@ -87,55 +100,55 @@ export async function computeRemoteTranscript(
     serverEph,
     serverNonce,
   );
-  return new Uint8Array(await crypto.subtle.digest("SHA-256", buf));
+  return toArrayBufferBytes(sha256(buf));
 }
 
 export async function signTranscript(
-  privateKey: CryptoKey,
+  privateKey: Uint8Array,
   role: "client" | "server",
   transcript: Uint8Array,
 ): Promise<Uint8Array<ArrayBuffer>> {
   const msg = concatBytes(te.encode(`${role}:`), transcript);
-  const sig = await crypto.subtle.sign("Ed25519", privateKey, msg);
-  return new Uint8Array(sig);
+  return toArrayBufferBytes(ed25519.sign(msg, privateKey));
 }
 
 export async function verifyTranscript(
-  pubRaw: Uint8Array<ArrayBuffer>,
+  pubRaw: Uint8Array,
   role: "client" | "server",
   transcript: Uint8Array,
-  sig: Uint8Array<ArrayBuffer>,
+  sig: Uint8Array,
 ): Promise<boolean> {
   if (pubRaw.byteLength !== 32 || sig.byteLength !== 64) return false;
-  const key = await crypto.subtle.importKey("raw", pubRaw, "Ed25519", false, ["verify"]);
   const msg = concatBytes(te.encode(`${role}:`), transcript);
-  return crypto.subtle.verify("Ed25519", key, sig, msg);
+  try {
+    return ed25519.verify(sig, msg, pubRaw);
+  } catch {
+    return false;
+  }
 }
 
 export async function generateEphemeralX25519(): Promise<{
-  privateKey: CryptoKey;
+  privateKey: Uint8Array<ArrayBuffer>;
   publicKeyRaw: Uint8Array<ArrayBuffer>;
 }> {
-  const kp = (await crypto.subtle.generateKey("X25519", true, ["deriveBits"])) as CryptoKeyPair;
-  const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
-  return { privateKey: kp.privateKey, publicKeyRaw: pubRaw };
+  const priv = toArrayBufferBytes(x25519.utils.randomSecretKey());
+  const pubRaw = toArrayBufferBytes(x25519.getPublicKey(priv));
+  return { privateKey: priv, publicKeyRaw: pubRaw };
 }
 
 export interface ClientIdentity {
-  privateKey: CryptoKey;
-  publicKey: CryptoKey;
+  privateKey: Uint8Array<ArrayBuffer>;
   pubRaw: Uint8Array<ArrayBuffer>;
   pubB64: string;
   fingerprint: string;
 }
 
-export async function generateClientIdentity(extractable = false): Promise<ClientIdentity> {
-  const kp = (await crypto.subtle.generateKey("Ed25519", extractable, ["sign", "verify"])) as CryptoKeyPair;
-  const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey));
+export async function generateClientIdentity(_extractable = false): Promise<ClientIdentity> {
+  const priv = toArrayBufferBytes(ed25519.utils.randomSecretKey());
+  const pubRaw = toArrayBufferBytes(ed25519.getPublicKey(priv));
   const fingerprint = await remoteFingerprint(pubRaw);
   return {
-    privateKey: kp.privateKey,
-    publicKey: kp.publicKey,
+    privateKey: priv,
     pubRaw,
     pubB64: b64uEncode(pubRaw),
     fingerprint,
@@ -144,7 +157,8 @@ export async function generateClientIdentity(extractable = false): Promise<Clien
 
 const IDB_NAME = "x-chat-remote-e2ee";
 const IDB_STORE = "identity";
-const IDB_KEY = "client-ed25519-v1";
+const IDB_SEED_KEY = "client-ed25519-seed-v2";
+const LS_SEED_KEY = "x-chat-remote.ed25519-seed.v2";
 
 function openIdentityDB(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === "undefined") return Promise.resolve(null);
@@ -166,98 +180,101 @@ function openIdentityDB(): Promise<IDBDatabase | null> {
 
 let cachedIdentity: ClientIdentity | null = null;
 
-/** Loads the persistent non-extractable Ed25519 client identity from IndexedDB (or generates one). */
+async function identityFromSeed(seed: Uint8Array): Promise<ClientIdentity> {
+  const priv = toArrayBufferBytes(seed);
+  const pubRaw = toArrayBufferBytes(ed25519.getPublicKey(priv));
+  const fingerprint = await remoteFingerprint(pubRaw);
+  return { privateKey: priv, pubRaw, pubB64: b64uEncode(pubRaw), fingerprint };
+}
+
+/** Loads the persistent Ed25519 client identity from IndexedDB / localStorage (or generates one). */
 export async function loadOrCreateClientIdentity(): Promise<ClientIdentity> {
   if (cachedIdentity) return cachedIdentity;
   if (!hasWebCrypto()) {
-    throw new Error("当前页面不是安全上下文（需要 HTTPS 或 localhost），无法启用端到端加密");
+    throw new Error("当前运行环境缺少安全随机数生成器，无法启用端到端加密");
   }
+
+  // 1. Try IndexedDB first.
   const db = await openIdentityDB();
   if (db) {
     try {
-      const saved = await new Promise<{ privateKey: CryptoKey; publicKey: CryptoKey } | undefined>((resolve) => {
+      const saved = await new Promise<unknown>((resolve) => {
         const tx = db.transaction(IDB_STORE, "readonly");
-        const req = tx.objectStore(IDB_STORE).get(IDB_KEY);
+        const req = tx.objectStore(IDB_STORE).get(IDB_SEED_KEY);
         req.onsuccess = () => resolve(req.result);
         req.onerror = () => resolve(undefined);
       });
-      if (saved?.privateKey && saved?.publicKey) {
-        const pubRaw = new Uint8Array(await crypto.subtle.exportKey("raw", saved.publicKey));
-        const fingerprint = await remoteFingerprint(pubRaw);
-        cachedIdentity = {
-          privateKey: saved.privateKey,
-          publicKey: saved.publicKey,
-          pubRaw,
-          pubB64: b64uEncode(pubRaw),
-          fingerprint,
-        };
+      if (saved instanceof Uint8Array && saved.byteLength === 32) {
+        cachedIdentity = await identityFromSeed(saved);
         db.close();
         return cachedIdentity;
       }
     } catch {
-      /* regenerate below */
+      /* fall through */
     }
   }
 
+  // 2. Fallback to localStorage (reliable across plain HTTP LAN sessions).
+  try {
+    if (typeof localStorage !== "undefined") {
+      const b64 = localStorage.getItem(LS_SEED_KEY);
+      if (b64) {
+        const seed = b64uDecode(b64);
+        if (seed.byteLength === 32) {
+          cachedIdentity = await identityFromSeed(seed);
+          db?.close();
+          return cachedIdentity;
+        }
+      }
+    }
+  } catch {
+    /* fall through */
+  }
+
+  // 3. Generate fresh persistent identity and save.
   const id = await generateClientIdentity(false);
   if (db) {
     try {
       await new Promise<void>((resolve) => {
         const tx = db.transaction(IDB_STORE, "readwrite");
-        tx.objectStore(IDB_STORE).put({ privateKey: id.privateKey, publicKey: id.publicKey }, IDB_KEY);
+        tx.objectStore(IDB_STORE).put(id.privateKey, IDB_SEED_KEY);
         tx.oncomplete = () => resolve();
         tx.onerror = () => resolve();
       });
     } catch {
-      /* ignore persistence errors */
+      /* ignore */
     }
     db.close();
+  }
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(LS_SEED_KEY, b64uEncode(id.privateKey));
+    }
+  } catch {
+    /* ignore */
   }
   cachedIdentity = id;
   return id;
 }
 
 export interface SessionCipherKeys {
-  sendKey: CryptoKey;
+  sendKey: Uint8Array<ArrayBuffer>;
   sendIvBase: Uint8Array<ArrayBuffer>;
-  recvKey: CryptoKey;
+  recvKey: Uint8Array<ArrayBuffer>;
   recvIvBase: Uint8Array<ArrayBuffer>;
 }
 
-async function hkdfExpand(
-  ikm: CryptoKey,
-  salt: Uint8Array<ArrayBuffer>,
-  info: string,
-  lengthBytes: number,
-): Promise<Uint8Array<ArrayBuffer>> {
-  const bits = await crypto.subtle.deriveBits(
-    { name: "HKDF", hash: "SHA-256", salt, info: te.encode(info) },
-    ikm,
-    lengthBytes * 8,
-  );
-  return new Uint8Array(bits);
-}
-
 export async function deriveClientSessionKeys(
-  myEphPriv: CryptoKey,
-  peerEphRaw: Uint8Array<ArrayBuffer>,
-  transcript: Uint8Array<ArrayBuffer>,
+  myEphPriv: Uint8Array,
+  peerEphRaw: Uint8Array,
+  transcript: Uint8Array,
 ): Promise<SessionCipherKeys> {
-  const peerKey = await crypto.subtle.importKey("raw", peerEphRaw, "X25519", false, []);
-  const sharedBits = await crypto.subtle.deriveBits({ name: "X25519", public: peerKey }, myEphPriv, 256);
-  const ikm = await crypto.subtle.importKey("raw", sharedBits, "HKDF", false, ["deriveBits"]);
-
-  const [c2sRaw, s2cRaw, c2sIv, s2cIv] = await Promise.all([
-    hkdfExpand(ikm, transcript, `${REMOTE_PROTOCOL}/c2s`, 32),
-    hkdfExpand(ikm, transcript, `${REMOTE_PROTOCOL}/s2c`, 32),
-    hkdfExpand(ikm, transcript, `${REMOTE_PROTOCOL}/c2s-iv`, 12),
-    hkdfExpand(ikm, transcript, `${REMOTE_PROTOCOL}/s2c-iv`, 12),
-  ]);
-  const [sendKey, recvKey] = await Promise.all([
-    crypto.subtle.importKey("raw", c2sRaw, { name: "AES-GCM" }, false, ["encrypt"]),
-    crypto.subtle.importKey("raw", s2cRaw, { name: "AES-GCM" }, false, ["decrypt"]),
-  ]);
-  return { sendKey, sendIvBase: c2sIv, recvKey, recvIvBase: s2cIv };
+  const shared = x25519.getSharedSecret(myEphPriv, peerEphRaw);
+  const c2sRaw = toArrayBufferBytes(hkdf(sha256, shared, transcript, te.encode(`${REMOTE_PROTOCOL}/c2s`), 32));
+  const s2cRaw = toArrayBufferBytes(hkdf(sha256, shared, transcript, te.encode(`${REMOTE_PROTOCOL}/s2c`), 32));
+  const c2sIv = toArrayBufferBytes(hkdf(sha256, shared, transcript, te.encode(`${REMOTE_PROTOCOL}/c2s-iv`), 12));
+  const s2cIv = toArrayBufferBytes(hkdf(sha256, shared, transcript, te.encode(`${REMOTE_PROTOCOL}/s2c-iv`), 12));
+  return { sendKey: c2sRaw, sendIvBase: c2sIv, recvKey: s2cRaw, recvIvBase: s2cIv };
 }
 
 function makeFrameNonce(base: Uint8Array, seq: bigint): Uint8Array<ArrayBuffer> {
@@ -282,22 +299,20 @@ export class E2EECipher {
     this.keys = keys;
   }
 
-  async seal(plaintext: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  async seal(plaintext: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
     const seq = this.sendSeq;
     this.sendSeq += 1n;
     const aad = new Uint8Array(new ArrayBuffer(8));
     new DataView(aad.buffer).setBigUint64(0, seq, false);
     const nonce = makeFrameNonce(this.keys.sendIvBase, seq);
-    const ct = new Uint8Array(
-      await crypto.subtle.encrypt({ name: "AES-GCM", iv: nonce, additionalData: aad }, this.keys.sendKey, plaintext),
-    );
+    const ct = gcm(this.keys.sendKey, nonce, aad).encrypt(plaintext);
     const out = new Uint8Array(new ArrayBuffer(8 + ct.byteLength));
     out.set(aad, 0);
     out.set(ct, 8);
     return out;
   }
 
-  async open(frame: Uint8Array<ArrayBuffer>): Promise<Uint8Array<ArrayBuffer>> {
+  async open(frame: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {
     if (frame.byteLength < 24) {
       throw new Error("Encrypted frame too short");
     }
@@ -306,22 +321,17 @@ export class E2EECipher {
     if (seq !== this.recvSeq) {
       throw new Error(`Unexpected frame sequence: got ${seq}, want ${this.recvSeq}`);
     }
-    const aad = frame.slice(0, 8);
-    const ct = frame.slice(8);
+    const aad = frame.subarray(0, 8);
+    const ct = frame.subarray(8);
     const nonce = makeFrameNonce(this.keys.recvIvBase, seq);
-    const pt = new Uint8Array(
-      await crypto.subtle.decrypt({ name: "AES-GCM", iv: nonce, additionalData: aad }, this.keys.recvKey, ct),
-    );
+    const pt = gcm(this.keys.recvKey, nonce, aad).decrypt(ct);
     this.recvSeq += 1n;
-    return pt;
+    return toArrayBufferBytes(pt);
   }
 }
 
 export function encodeWireJSON(v: unknown): Uint8Array<ArrayBuffer> {
-  const bytes = te.encode(JSON.stringify(v));
-  const out = new Uint8Array(new ArrayBuffer(bytes.byteLength));
-  out.set(bytes);
-  return out;
+  return toArrayBufferBytes(te.encode(JSON.stringify(v)));
 }
 
 export function decodeWireJSON<T = unknown>(bytes: Uint8Array): T {
