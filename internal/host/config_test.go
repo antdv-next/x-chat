@@ -57,3 +57,54 @@ func TestCurrentConfigOptionValueRendersScalars(t *testing.T) {
 		}
 	}
 }
+
+func TestThoughtConfigHelpersAndExtractors(t *testing.T) {
+	opts := []any{
+		map[string]any{
+			"id":           "model",
+			"category":     "model",
+			"currentValue": "claude-sonnet-4",
+			"options": []any{
+				map[string]any{
+					"group": "anthropic",
+					"name":  "Anthropic",
+					"options": []any{
+						map[string]any{"value": "claude-sonnet-4", "name": "Claude Sonnet 4"},
+					},
+				},
+			},
+		},
+		map[string]any{
+			"id":           "reasoning_effort",
+			"category":     "thought_level",
+			"currentValue": "medium",
+			"options": []any{
+				map[string]any{"value": "low", "name": "Low"},
+				map[string]any{"value": "medium", "name": "Medium"},
+				map[string]any{"value": "high", "name": "High"},
+			},
+		},
+	}
+
+	if !isThoughtConfigOption("reasoning_effort", opts) {
+		t.Fatal("expected reasoning_effort to be detected as thought config option")
+	}
+	if isThoughtConfigOption("model", opts) {
+		t.Fatal("model must not be detected as thought config option")
+	}
+	if got := resolveThoughtConfigID(opts, "thought_level"); got != "reasoning_effort" {
+		t.Fatalf("resolveThoughtConfigID fallback = %q, want reasoning_effort", got)
+	}
+	if got := resolveThoughtConfigID(opts, ""); got != "reasoning_effort" {
+		t.Fatalf("resolveThoughtConfigID empty pref = %q, want reasoning_effort", got)
+	}
+
+	mv, ml := extractModelFromConfigOptions(opts, "")
+	if mv != "claude-sonnet-4" || ml != "Claude Sonnet 4 · Anthropic" {
+		t.Fatalf("extractModelFromConfigOptions = (%q, %q), want (claude-sonnet-4, Claude Sonnet 4 · Anthropic)", mv, ml)
+	}
+	tv, tl := extractThoughtFromConfigOptions(opts, "high")
+	if tv != "high" || tl != "High" {
+		t.Fatalf("extractThoughtFromConfigOptions = (%q, %q), want (high, High)", tv, tl)
+	}
+}

@@ -74,14 +74,16 @@ func (h *Host) resolveSpaceActor(sp Space, actorID string) (bot Bot, isLead bool
 			name = "Leader"
 		}
 		return Bot{
-			ID:            spaceLeaderBotID,
-			Name:          name,
-			Description:   "协作空间超级管理员 Bot（Leader），负责任务拆解、调度成员与维护空间记忆",
-			Avatar:        sp.LeaderAvatar,
-			AgentID:       sp.LeaderAgentID,
-			ModelConfigID: sp.LeaderModelConfigID,
-			ModelValue:    sp.LeaderModelValue,
-			Enabled:       true,
+			ID:              spaceLeaderBotID,
+			Name:            name,
+			Description:     "协作空间超级管理员 Bot（Leader），负责任务拆解、调度成员与维护空间记忆",
+			Avatar:          sp.LeaderAvatar,
+			AgentID:         sp.LeaderAgentID,
+			ModelConfigID:   sp.LeaderModelConfigID,
+			ModelValue:      sp.LeaderModelValue,
+			ThoughtConfigID: sp.LeaderThoughtConfigID,
+			ThoughtValue:    sp.LeaderThoughtValue,
+			Enabled:         true,
 		}, true, true, true
 	}
 	b, found := h.botByID(actorID)
@@ -1006,6 +1008,9 @@ type spaceMemberSession struct {
 	errMsg       string
 	acpSessionID string
 	model        string
+	modelValue   string
+	thought      string
+	thoughtValue string
 	connecting   chan struct{}
 	connectErr   error
 	pending      map[string]bool
@@ -1408,6 +1413,8 @@ func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
 		in.LeaderAvatar = strings.TrimSpace(in.LeaderAvatar)
 		in.LeaderModelConfigID = strings.TrimSpace(in.LeaderModelConfigID)
 		in.LeaderModelValue = strings.TrimSpace(in.LeaderModelValue)
+		in.LeaderThoughtConfigID = strings.TrimSpace(in.LeaderThoughtConfigID)
+		in.LeaderThoughtValue = strings.TrimSpace(in.LeaderThoughtValue)
 		in.LeadBotID = ""
 		return in, nil
 	}
@@ -1425,6 +1432,8 @@ func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
 	in.LeaderAvatar = ""
 	in.LeaderModelConfigID = ""
 	in.LeaderModelValue = ""
+	in.LeaderThoughtConfigID = ""
+	in.LeaderThoughtValue = ""
 	return in, nil
 }
 
@@ -1436,23 +1445,25 @@ func (h *Host) createSpace(in SpaceInput) (Space, error) {
 	id := "sp-" + newID()
 	t := now()
 	sp := Space{
-		ID:                  id,
-		Name:                norm.Name,
-		Description:         norm.Description,
-		Cwd:                 norm.Cwd,
-		Dir:                 filepath.Join(h.opts.DataDir, "spaces", id),
-		LeaderMode:          norm.LeaderMode,
-		LeaderName:          norm.LeaderName,
-		LeaderAvatar:        norm.LeaderAvatar,
-		LeaderAgentID:       norm.LeaderAgentID,
-		LeaderModelConfigID: norm.LeaderModelConfigID,
-		LeaderModelValue:    norm.LeaderModelValue,
-		LeadBotID:           norm.LeadBotID,
-		MemberBotIDs:        norm.MemberBotIDs,
-		AutoAllow:           norm.AutoAllow,
-		CreatedAt:           t,
-		UpdatedAt:           t,
-		Status:              "idle",
+		ID:                    id,
+		Name:                  norm.Name,
+		Description:           norm.Description,
+		Cwd:                   norm.Cwd,
+		Dir:                   filepath.Join(h.opts.DataDir, "spaces", id),
+		LeaderMode:            norm.LeaderMode,
+		LeaderName:            norm.LeaderName,
+		LeaderAvatar:          norm.LeaderAvatar,
+		LeaderAgentID:         norm.LeaderAgentID,
+		LeaderModelConfigID:   norm.LeaderModelConfigID,
+		LeaderModelValue:      norm.LeaderModelValue,
+		LeaderThoughtConfigID: norm.LeaderThoughtConfigID,
+		LeaderThoughtValue:    norm.LeaderThoughtValue,
+		LeadBotID:             norm.LeadBotID,
+		MemberBotIDs:          norm.MemberBotIDs,
+		AutoAllow:             norm.AutoAllow,
+		CreatedAt:             t,
+		UpdatedAt:             t,
+		Status:                "idle",
 	}
 	if _, err := h.ensureSpaceFiles(sp); err != nil {
 		return Space{}, err
@@ -1498,6 +1509,8 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 	leaderSessionChanged := effectiveLeaderMode(prev) != norm.LeaderMode ||
 		prev.LeaderAgentID != norm.LeaderAgentID ||
 		prev.LeaderModelValue != norm.LeaderModelValue ||
+		prev.LeaderThoughtValue != norm.LeaderThoughtValue ||
+		prev.LeaderThoughtConfigID != norm.LeaderThoughtConfigID ||
 		prev.Cwd != norm.Cwd
 
 	updated, ok := h.spaces.update(id, func(sp *Space) {
@@ -1510,6 +1523,8 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 		sp.LeaderAgentID = norm.LeaderAgentID
 		sp.LeaderModelConfigID = norm.LeaderModelConfigID
 		sp.LeaderModelValue = norm.LeaderModelValue
+		sp.LeaderThoughtConfigID = norm.LeaderThoughtConfigID
+		sp.LeaderThoughtValue = norm.LeaderThoughtValue
 		sp.LeadBotID = norm.LeadBotID
 		sp.MemberBotIDs = norm.MemberBotIDs
 		sp.AutoAllow = norm.AutoAllow
@@ -1890,6 +1905,15 @@ func (h *Host) spaceMembersLive(sp Space, sessionID string) []SpaceMemberLive {
 				if sess.model != "" {
 					item.Model = sess.model
 				}
+				if sess.modelValue != "" {
+					item.ModelValue = sess.modelValue
+				}
+				if sess.thought != "" {
+					item.Thought = sess.thought
+				}
+				if sess.thoughtValue != "" {
+					item.ThoughtValue = sess.thoughtValue
+				}
 				if sess.activeRun != nil {
 					item.ActiveRunID = sess.activeRun.runID
 				}
@@ -1903,13 +1927,16 @@ func (h *Host) spaceMembersLive(sp Space, sessionID string) []SpaceMemberLive {
 			agentName = a.Name
 		}
 		leaderItem := SpaceMemberLive{
-			BotID:     spaceLeaderBotID,
-			BotName:   h.spaceLeaderDisplayName(sp),
-			AgentID:   sp.LeaderAgentID,
-			AgentName: agentName,
-			Model:     sp.LeaderModelValue,
-			IsLead:    true,
-			Status:    "idle",
+			BotID:        spaceLeaderBotID,
+			BotName:      h.spaceLeaderDisplayName(sp),
+			AgentID:      sp.LeaderAgentID,
+			AgentName:    agentName,
+			Model:        sp.LeaderModelValue,
+			ModelValue:   sp.LeaderModelValue,
+			Thought:      sp.LeaderThoughtValue,
+			ThoughtValue: sp.LeaderThoughtValue,
+			IsLead:       true,
+			Status:       "idle",
 		}
 		appendSessionState(&leaderItem, spaceLeaderBotID)
 		out = append(out, leaderItem)
@@ -1920,11 +1947,13 @@ func (h *Host) spaceMembersLive(sp Space, sessionID string) []SpaceMemberLive {
 		agentID := ""
 		agentName := ""
 		modelValue := ""
+		thoughtValue := ""
 		botName := botID
 		if hasBot {
 			botName = bot.Name
 			agentID = bot.AgentID
 			modelValue = bot.ModelValue
+			thoughtValue = bot.ThoughtValue
 			if a, ok := h.agent(bot.AgentID); ok {
 				agentName = a.Name
 			} else {
@@ -1932,13 +1961,16 @@ func (h *Host) spaceMembersLive(sp Space, sessionID string) []SpaceMemberLive {
 			}
 		}
 		item := SpaceMemberLive{
-			BotID:     botID,
-			BotName:   botName,
-			AgentID:   agentID,
-			AgentName: agentName,
-			Model:     modelValue,
-			IsLead:    mode == "bot" && botID == sp.LeadBotID,
-			Status:    "idle",
+			BotID:        botID,
+			BotName:      botName,
+			AgentID:      agentID,
+			AgentName:    agentName,
+			Model:        modelValue,
+			ModelValue:   modelValue,
+			Thought:      thoughtValue,
+			ThoughtValue: thoughtValue,
+			IsLead:       mode == "bot" && botID == sp.LeadBotID,
+			Status:       "idle",
 		}
 		appendSessionState(&item, botID)
 		out = append(out, item)
@@ -2941,7 +2973,60 @@ func buildSpaceMemberPrompt(
 
 // ------------------------------------------------------------ sidecar session & execution
 
-func extractModelFromConfigOptions(opts []any, overrideValue string) string {
+type spaceResolvedConfig struct {
+	modelLabel   string
+	modelValue   string
+	thoughtLabel string
+	thoughtValue string
+}
+
+func extractOptionValueAndLabel(opt map[string]any, overrideValue string) (value, label string) {
+	target := strings.TrimSpace(overrideValue)
+	if target == "" {
+		if cur, ok := opt["currentValue"].(string); ok {
+			target = strings.TrimSpace(cur)
+		}
+	}
+	if target == "" {
+		return "", ""
+	}
+	if rawItems, ok := opt["options"].([]any); ok {
+		for _, item := range rawItems {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if nested, ok := m["options"].([]any); ok {
+				groupName, _ := m["name"].(string)
+				for _, sub := range nested {
+					sm, ok := sub.(map[string]any)
+					if !ok {
+						continue
+					}
+					if v, _ := sm["value"].(string); v == target {
+						if n, _ := sm["name"].(string); strings.TrimSpace(n) != "" {
+							if strings.TrimSpace(groupName) != "" {
+								return target, strings.TrimSpace(n) + " · " + strings.TrimSpace(groupName)
+							}
+							return target, strings.TrimSpace(n)
+						}
+						return target, target
+					}
+				}
+				continue
+			}
+			if v, _ := m["value"].(string); v == target {
+				if n, _ := m["name"].(string); strings.TrimSpace(n) != "" {
+					return target, strings.TrimSpace(n)
+				}
+				return target, target
+			}
+		}
+	}
+	return target, target
+}
+
+func extractModelFromConfigOptions(opts []any, overrideValue string) (value, label string) {
 	for _, raw := range opts {
 		opt, ok := raw.(map[string]any)
 		if !ok {
@@ -2952,59 +3037,40 @@ func extractModelFromConfigOptions(opts []any, overrideValue string) string {
 		if cat != "model" && !strings.Contains(strings.ToLower(id), "model") {
 			continue
 		}
-		target := strings.TrimSpace(overrideValue)
-		if target == "" {
-			if cur, ok := opt["currentValue"].(string); ok {
-				target = strings.TrimSpace(cur)
-			}
-		}
-		if target == "" {
-			return ""
-		}
-		if rawItems, ok := opt["options"].([]any); ok {
-			for _, item := range rawItems {
-				m, ok := item.(map[string]any)
-				if !ok {
-					continue
-				}
-				if nested, ok := m["options"].([]any); ok {
-					for _, sub := range nested {
-						sm, ok := sub.(map[string]any)
-						if !ok {
-							continue
-						}
-						if v, _ := sm["value"].(string); v == target {
-							if n, _ := sm["name"].(string); strings.TrimSpace(n) != "" {
-								return strings.TrimSpace(n)
-							}
-							return target
-						}
-					}
-					continue
-				}
-				if v, _ := m["value"].(string); v == target {
-					if n, _ := m["name"].(string); strings.TrimSpace(n) != "" {
-						return strings.TrimSpace(n)
-					}
-					return target
-				}
-			}
-		}
-		return target
+		return extractOptionValueAndLabel(opt, overrideValue)
 	}
-	return strings.TrimSpace(overrideValue)
+	v := strings.TrimSpace(overrideValue)
+	return v, v
+}
+
+func extractThoughtFromConfigOptions(opts []any, overrideValue string) (value, label string) {
+	for _, raw := range opts {
+		opt, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := opt["id"].(string)
+		cat, _ := opt["category"].(string)
+		lower := strings.ToLower(id)
+		if cat != "thought_level" && !strings.Contains(lower, "thought") && !strings.Contains(lower, "reason") && !strings.Contains(lower, "effort") {
+			continue
+		}
+		return extractOptionValueAndLabel(opt, overrideValue)
+	}
+	v := strings.TrimSpace(overrideValue)
+	return v, v
 }
 
 // connectSpaceSession opens (or resumes) the ACP session for a bot inside a
 // space. It performs no runtime-state mutation: the caller settles the claimed
 // session entry atomically together with run registration.
-func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID string, bot Bot) (resumed bool, acpSessionID string, modelName string, err error) {
+func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID string, bot Bot) (resumed bool, acpSessionID string, resolved spaceResolvedConfig, err error) {
 	a, ok := h.agent(bot.AgentID)
 	if !ok {
-		return false, "", "", fmt.Errorf("Bot「%s」绑定的 Agent 不存在：%s", bot.Name, bot.AgentID)
+		return false, "", spaceResolvedConfig{}, fmt.Errorf("Bot「%s」绑定的 Agent 不存在：%s", bot.Name, bot.AgentID)
 	}
 	if !a.Available {
-		return false, "", "", fmt.Errorf("没有找到 %s 的命令行（%s）", a.Name, a.Probe)
+		return false, "", spaceResolvedConfig{}, fmt.Errorf("没有找到 %s 的命令行（%s）", a.Name, a.Probe)
 	}
 
 	sc, scErr := h.sidecar()
@@ -3035,22 +3101,39 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 		}
 		if err := sc.call(openCtx, "open", params, &openRes); err != nil {
 			scErr = friendlyError(a, err)
-		} else if bot.ModelConfigID != "" && bot.ModelValue != "" {
-			_ = sc.call(openCtx, "setConfig", map[string]any{
-				"key":      spaceSessionKey(sp.ID, sessionID, bot.ID),
-				"configId": bot.ModelConfigID,
-				"value":    bot.ModelValue,
-			}, nil)
+		} else {
+			if bot.ModelConfigID != "" && bot.ModelValue != "" {
+				_ = sc.call(openCtx, "setConfig", map[string]any{
+					"key":      spaceSessionKey(sp.ID, sessionID, bot.ID),
+					"configId": bot.ModelConfigID,
+					"value":    bot.ModelValue,
+				}, nil)
+			}
+			if bot.ThoughtValue != "" {
+				if thoughtCfgID := resolveThoughtConfigID(openRes.ConfigOptions, bot.ThoughtConfigID); thoughtCfgID != "" {
+					_ = sc.call(openCtx, "setConfig", map[string]any{
+						"key":      spaceSessionKey(sp.ID, sessionID, bot.ID),
+						"configId": thoughtCfgID,
+						"value":    bot.ThoughtValue,
+					}, nil)
+				}
+			}
 		}
 	}
 	if scErr != nil {
-		return false, "", "", scErr
+		return false, "", spaceResolvedConfig{}, scErr
 	}
 	h.spaces.setMemberState(sp.ID, sessionID, bot.ID, func(ms *SpaceMemberState) {
 		ms.AcpSessionID = openRes.AcpSessionID
 	})
-	resolvedModel := extractModelFromConfigOptions(openRes.ConfigOptions, bot.ModelValue)
-	return openRes.Resumed, openRes.AcpSessionID, resolvedModel, nil
+	mVal, mLabel := extractModelFromConfigOptions(openRes.ConfigOptions, bot.ModelValue)
+	tVal, tLabel := extractThoughtFromConfigOptions(openRes.ConfigOptions, bot.ThoughtValue)
+	return openRes.Resumed, openRes.AcpSessionID, spaceResolvedConfig{
+		modelLabel:   mLabel,
+		modelValue:   mVal,
+		thoughtLabel: tLabel,
+		thoughtValue: tVal,
+	}, nil
 }
 
 func (h *Host) closeSpaceMemberSession(spaceID, sessionID, botID string) {
@@ -3350,10 +3433,10 @@ func (h *Host) invokeSpaceBot(
 
 	resumed := wasReady
 	openSessionID := readySessionID
-	openModel := ""
+	var openCfg spaceResolvedConfig
 	var connErr error
 	if !wasReady {
-		resumed, openSessionID, openModel, connErr = h.connectSpaceSession(ctx, sp, sessionID, bot)
+		resumed, openSessionID, openCfg, connErr = h.connectSpaceSession(ctx, sp, sessionID, bot)
 	}
 	if connErr != nil {
 		// Settle the claim as failed, then report and drain queued requests —
@@ -3454,8 +3537,17 @@ func (h *Host) invokeSpaceBot(
 			sess.status = "running"
 			sess.errMsg = ""
 			sess.acpSessionID = openSessionID
-			if openModel != "" {
-				sess.model = openModel
+			if openCfg.modelLabel != "" {
+				sess.model = openCfg.modelLabel
+			}
+			if openCfg.modelValue != "" {
+				sess.modelValue = openCfg.modelValue
+			}
+			if openCfg.thoughtLabel != "" {
+				sess.thought = openCfg.thoughtLabel
+			}
+			if openCfg.thoughtValue != "" {
+				sess.thoughtValue = openCfg.thoughtValue
 			}
 			if sess.connecting != nil {
 				close(sess.connecting)
@@ -3576,8 +3668,22 @@ func (h *Host) spaceAgentEvents(spaceID, sessionID, botID string, events []Event
 		case "config_update":
 			if sess != nil {
 				if opts, ok := e["configOptions"].([]any); ok {
-					if m := extractModelFromConfigOptions(opts, ""); m != "" && m != sess.model {
-						sess.model = m
+					if mv, ml := extractModelFromConfigOptions(opts, ""); (ml != "" && ml != sess.model) || (mv != "" && mv != sess.modelValue) {
+						if ml != "" {
+							sess.model = ml
+						}
+						if mv != "" {
+							sess.modelValue = mv
+						}
+						liveChanged = true
+					}
+					if tv, tl := extractThoughtFromConfigOptions(opts, ""); (tl != "" && tl != sess.thought) || (tv != "" && tv != sess.thoughtValue) {
+						if tl != "" {
+							sess.thought = tl
+						}
+						if tv != "" {
+							sess.thoughtValue = tv
+						}
 						liveChanged = true
 					}
 				}

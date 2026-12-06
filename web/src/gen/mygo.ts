@@ -142,6 +142,7 @@ export interface Bootstrap {
   platform: string;
   /** desktop | web */
   mode: string;
+  hostname?: string;
   home: string;
   settings: Settings;
   agents: AgentInfo[];
@@ -165,6 +166,8 @@ export interface Bot {
   agentId: string;
   modelConfigId?: string;
   modelValue?: string;
+  thoughtConfigId?: string;
+  thoughtValue?: string;
   /** "", "daily HH:MM", "every 30m", "every 2h" */
   schedule?: string;
   prompt?: string;
@@ -290,6 +293,8 @@ export interface Meta {
    */
   modelConfigId?: string;
   modelValue?: string;
+  thoughtConfigId?: string;
+  thoughtValue?: string;
   /**
    * PendingHandoff marks that the conversation switched to another agent and
    * the next prompt should prepend a structured summary of prior turns.
@@ -473,6 +478,8 @@ export interface Space {
   leaderAgentId?: string;
   leaderModelConfigId?: string;
   leaderModelValue?: string;
+  leaderThoughtConfigId?: string;
+  leaderThoughtValue?: string;
   leadBotId?: string;
   memberBotIds: string[];
   /** nil = inherit per-bot/global, true/false = space override */
@@ -591,6 +598,8 @@ export interface SpaceInput {
   leaderAgentId?: string;
   leaderModelConfigId?: string;
   leaderModelValue?: string;
+  leaderThoughtConfigId?: string;
+  leaderThoughtValue?: string;
   leadBotId?: string;
   memberBotIds: string[];
   autoAllow?: boolean;
@@ -603,6 +612,9 @@ export interface SpaceMemberLive {
   agentId: string;
   agentName: string;
   model?: string;
+  modelValue?: string;
+  thought?: string;
+  thoughtValue?: string;
   isLead: boolean;
   /** idle | connecting | ready | running | error */
   status: string;

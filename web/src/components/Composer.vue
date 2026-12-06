@@ -7,6 +7,7 @@ import { CopyOutlined, DeleteOutlined } from "@antdv-next/icons";
 import { Checkbox, Dropdown, Input, Modal, Popover, Tooltip, message } from "antdv-next";
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "../api";
+import { effortTierOf, findThoughtOption, flattenThoughtOptions, type EffortKey } from "../modelOptions";
 import { isPiAgent, isStarting, resolvePermissionTarget, saveSettings, store, type PermissionMode, type QueuedMessage } from "../store";
 import { userText } from "../transcript";
 import type { Block, ConfigOption, GitInfo, LiveState, PermissionOption, SkillInfo } from "../types";
@@ -20,7 +21,6 @@ export interface PendingPermission {
   detail?: string;
   options: PermissionOption[];
 }
-type EffortKey = "low" | "medium" | "high" | "xhigh" | "max";
 
 interface SkillEntry {
   name: string;
@@ -240,44 +240,31 @@ const permissionMenu = computed(() => ({
 }));
 
 // Standalone Reasoning / Thinking Effort selector (Codex-style Brain icon outside picker)
-const DEFAULT_EFFORTS: { value: EffortKey; label: string }[] = [
-  { value: "low", label: "Low" },
-  { value: "medium", label: "Medium" },
-  { value: "high", label: "High" },
-  { value: "xhigh", label: "Extra High" },
-  { value: "max", label: "Max" },
-];
-
 const localEffort = ref<string>(localStorage.getItem("x-chat.effort") || "medium");
 
+const liveEffortOption = computed<ConfigOption | null>(() => findThoughtOption(props.live.configOptions));
+
 const effortOption = computed<ConfigOption | null>(() => {
-  const opts = props.live.configOptions ?? [];
-  return opts.find((o) => o.category === "thought_level") ?? null;
-});
-
-const effortChoices = computed<{ value: string; label: string }[]>(() => {
-  if (effortOption.value) {
-    return selectOptions(effortOption.value);
+  if (liveEffortOption.value) return liveEffortOption.value;
+  if (!props.conversationId && props.agentId) {
+    return store.cachedThoughts[props.agentId] ?? null;
   }
-  return DEFAULT_EFFORTS;
+  return null;
 });
 
-const currentEffortValue = computed(() =>
-  effortOption.value ? String(effortOption.value.currentValue ?? "") : localEffort.value,
-);
+const effortChoices = computed<{ value: string; label: string }[]>(() => flattenThoughtOptions(effortOption.value));
+
+const currentEffortValue = computed(() => {
+  if (liveEffortOption.value) return String(liveEffortOption.value.currentValue ?? "");
+  const choices = effortChoices.value;
+  if (choices.some((c) => c.value === localEffort.value)) return localEffort.value;
+  if (effortOption.value?.currentValue != null) return String(effortOption.value.currentValue);
+  return localEffort.value;
+});
 
 const currentEffortLabel = computed(
   () => effortChoices.value.find((e) => e.value === currentEffortValue.value)?.label ?? currentEffortValue.value,
 );
-
-function effortTierOf(val: string): EffortKey {
-  const s = val.toLowerCase();
-  if (s.includes("max")) return "max";
-  if (s.includes("xhigh") || s.includes("extra")) return "xhigh";
-  if (s.includes("high")) return "high";
-  if (s.includes("med")) return "medium";
-  return "low";
-}
 
 const currentEffortTier = computed<EffortKey>(() => effortTierOf(currentEffortValue.value));
 
@@ -292,8 +279,8 @@ const THINK_TIER_CLASSES: Record<EffortKey, string> = {
 function pickEffort(val: string) {
   localEffort.value = val;
   localStorage.setItem("x-chat.effort", val);
-  if (effortOption.value) {
-    emit("pick-model", effortOption.value.id, val);
+  if (liveEffortOption.value) {
+    emit("pick-model", liveEffortOption.value.id, val);
   }
 }
 

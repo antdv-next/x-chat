@@ -9,6 +9,7 @@ import { Modal, Tooltip, message } from "antdv-next";
 import { computed, h, nextTick, provide, ref, watch } from "vue";
 import { stateForLiveStatus } from "../botAvatar";
 import { createSpaceMarkdownConfig } from "../markdown";
+import { effortTierOf, resolveModelLabel, resolveThoughtLabel } from "../modelOptions";
 import {
   LEADER_BOT_ID,
   activeSpace,
@@ -33,7 +34,7 @@ import {
   type Segment,
   type SpaceItem,
 } from "../transcript";
-import type { ConfigSelectOption, SpaceMemberLive } from "../types";
+import type { SpaceMemberLive } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -549,36 +550,31 @@ function providerNameOf(m: SpaceMemberLive): string {
   return store.agents.find((a) => a.id === m.agentId)?.name || m.agentId;
 }
 
-function findModelDisplayName(agentId: string, value: string): string {
-  const cfg = store.cachedModels[agentId];
-  if (!cfg?.options?.length) return value;
-  for (const item of cfg.options) {
-    if ("options" in item && Array.isArray(item.options)) {
-      for (const opt of item.options as ConfigSelectOption[]) {
-        if (opt.value === value) return opt.name || opt.value;
-      }
-    } else {
-      const opt = item as ConfigSelectOption;
-      if (opt.value === value) return opt.name || opt.value;
-    }
-  }
-  return value;
-}
-
 function modelLabelOf(m: SpaceMemberLive): string {
   const configured =
     m.botId === LEADER_BOT_ID
       ? space.value?.leaderModelValue || ""
       : botById(m.botId)?.modelValue || "";
-  const raw = m.model || configured;
-  if (raw) {
-    return m.agentId ? findModelDisplayName(m.agentId, raw) : raw;
+  const primary = m.modelValue || configured || m.model || "";
+  if (primary) {
+    return m.agentId ? resolveModelLabel(store.cachedModels[m.agentId], primary) : primary;
   }
   const cachedCur = m.agentId ? store.cachedModels[m.agentId]?.currentValue : undefined;
   if (typeof cachedCur === "string" && cachedCur) {
-    return findModelDisplayName(m.agentId, cachedCur);
+    return resolveModelLabel(store.cachedModels[m.agentId], cachedCur);
   }
   return "默认模型";
+}
+
+function thoughtInfoOf(m: SpaceMemberLive): { value: string; label: string; tier: string } | null {
+  const configured =
+    m.botId === LEADER_BOT_ID
+      ? space.value?.leaderThoughtValue || ""
+      : botById(m.botId)?.thoughtValue || "";
+  const raw = m.thoughtValue || configured || m.thought || "";
+  if (!raw) return null;
+  const label = m.agentId ? resolveThoughtLabel(store.cachedThoughts[m.agentId], raw) : raw;
+  return { value: raw, label, tier: effortTierOf(raw) };
 }
 
 function presenceDotClass(m: SpaceMemberLive): string {
@@ -717,6 +713,16 @@ async function onStopAll() {
               <span class="flex-none text-ink-2">{{ providerNameOf(leadMember) }}</span>
               <span class="opacity-50 flex-none">·</span>
               <span class="font-mono text-[10.5px] text-ink-3 truncate">{{ modelLabelOf(leadMember) }}</span>
+              <template v-if="thoughtInfoOf(leadMember)">
+                <span class="opacity-50 flex-none">·</span>
+                <span
+                  class="inline-flex items-center gap-1 flex-none text-[10.5px] text-ink-3"
+                  :title="`思考强度：${thoughtInfoOf(leadMember)!.label}`"
+                >
+                  <span class="effort-dot !w-[5.5px] !h-[5.5px]" :class="`tier-${thoughtInfoOf(leadMember)!.tier}`" />
+                  <span>{{ thoughtInfoOf(leadMember)!.label }}</span>
+                </span>
+              </template>
             </div>
           </div>
 
@@ -803,6 +809,16 @@ async function onStopAll() {
               <span class="flex-none text-ink-2">{{ providerNameOf(m) }}</span>
               <span class="opacity-50 flex-none">·</span>
               <span class="font-mono text-[10.5px] text-ink-3 truncate">{{ modelLabelOf(m) }}</span>
+              <template v-if="thoughtInfoOf(m)">
+                <span class="opacity-50 flex-none">·</span>
+                <span
+                  class="inline-flex items-center gap-1 flex-none text-[10.5px] text-ink-3"
+                  :title="`思考强度：${thoughtInfoOf(m)!.label}`"
+                >
+                  <span class="effort-dot !w-[5.5px] !h-[5.5px]" :class="`tier-${thoughtInfoOf(m)!.tier}`" />
+                  <span>{{ thoughtInfoOf(m)!.label }}</span>
+                </span>
+              </template>
             </div>
           </div>
 

@@ -25,6 +25,8 @@ export interface Bot {
   agentId: string;
   modelConfigId?: string;
   modelValue?: string;
+  thoughtConfigId?: string;
+  thoughtValue?: string;
   schedule?: string;
   prompt?: string;
   enabled: boolean;
@@ -43,6 +45,8 @@ export interface Space {
   leaderAgentId?: string;
   leaderModelConfigId?: string;
   leaderModelValue?: string;
+  leaderThoughtConfigId?: string;
+  leaderThoughtValue?: string;
   leadBotId?: string;
   memberBotIds: string[];
   autoAllow?: boolean | null;
@@ -77,6 +81,8 @@ export interface SpaceInput {
   leaderAgentId?: string;
   leaderModelConfigId?: string;
   leaderModelValue?: string;
+  leaderThoughtConfigId?: string;
+  leaderThoughtValue?: string;
   leadBotId?: string;
   memberBotIds: string[];
   autoAllow?: boolean | null;
@@ -99,6 +105,9 @@ export interface SpaceMemberLive {
   agentId: string;
   agentName: string;
   model?: string;
+  modelValue?: string;
+  thought?: string;
+  thoughtValue?: string;
   isLead: boolean;
   status: Status;
   error?: string;
@@ -466,6 +475,8 @@ export interface Meta {
   acpSessionId?: string;
   modelConfigId?: string;
   modelValue?: string;
+  thoughtConfigId?: string;
+  thoughtValue?: string;
   pendingHandoff?: boolean;
   preview?: string;
   status: Status;

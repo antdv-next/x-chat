@@ -4,7 +4,10 @@ import {
   CloseOutlined,
   CopyOutlined,
   DeleteOutlined,
+  DesktopOutlined,
   DownOutlined,
+  EditOutlined,
+  LaptopOutlined,
   LinkOutlined,
   PlusOutlined,
   QrcodeOutlined,
@@ -16,14 +19,22 @@ import {
 import { Button, Input, Segmented, Select, Switch, Tag, message } from "antdv-next";
 import QRCode from "qrcode";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
-import { api } from "../api";
-import { isRemoteActive } from "../remote/hosts";
-import { refreshRemoteStatus, saveSettings, store } from "../store";
+import { api, inApp } from "../api";
+import {
+  activeRemoteHost,
+  isRemoteActive,
+  openEditRemoteHost,
+  probeAllRemoteHosts,
+  remoteState,
+  removeSavedRemoteHost,
+} from "../remote/hosts";
+import { refreshRemoteStatus, saveSettings, store, switchToRemoteHost } from "../store";
 import type {
   RemoteAccessMode,
   RemoteSettings,
   RemoteWebhook,
   RemoteWebhookPreset,
+  SavedRemoteHost,
   Settings,
 } from "../types";
 
@@ -33,6 +44,8 @@ const InputPassword = Input.Password;
 const busyPair = ref(false);
 const busyTunnel = ref(false);
 const busyToggle = ref(false);
+const probingHosts = ref(false);
+const switchingHostId = ref<string | null>(null);
 const testingWebhookId = ref("");
 const qrDataUrl = ref("");
 const advancedOpen = ref(false);
@@ -40,6 +53,8 @@ const nowMs = ref(Date.now());
 let tick: number | null = null;
 
 const isViewingRemote = computed(() => isRemoteActive());
+const currentRemoteHost = computed(() => activeRemoteHost());
+const canSwitchLocal = computed(() => inApp || remoteState.hasLocalHost);
 const status = computed(() => store.remoteStatus);
 
 function ensureRemote(): RemoteSettings {
@@ -156,10 +171,89 @@ watch(
 
 onMounted(() => {
   void refreshRemoteStatus();
+  if (remoteState.hosts.length > 0) {
+    void refreshSavedHostsProbe();
+  }
   tick = window.setInterval(() => {
     nowMs.value = Date.now();
   }, 1000);
 });
+
+async function refreshSavedHostsProbe() {
+  if (probingHosts.value || remoteState.hosts.length === 0) return;
+  probingHosts.value = true;
+  try {
+    await probeAllRemoteHosts();
+  } finally {
+    probingHosts.value = false;
+  }
+}
+
+function savedHostDot(h: SavedRemoteHost): string {
+  if (currentRemoteHost.value?.deviceId === h.deviceId) {
+    if (remoteState.connStatus === "connected") return "bg-ok";
+    if (remoteState.connStatus === "error") return "bg-err";
+    return "bg-warn animate-pulse";
+  }
+  const p = remoteState.hostProbes[h.deviceId];
+  if (p?.state === "online" || p?.state === "relay") return "bg-ok";
+  if (p?.state === "checking") return "bg-warn animate-pulse";
+  return "bg-ink-3 opacity-40";
+}
+
+function savedHostStatusText(h: SavedRemoteHost): string {
+  if (currentRemoteHost.value?.deviceId === h.deviceId) {
+    if (remoteState.connStatus === "connected") return remoteState.connRoute || "E2EE 已连接";
+    if (remoteState.connStatus === "error") return remoteState.connError || "连接失败";
+    return "连接中…";
+  }
+  const p = remoteState.hostProbes[h.deviceId];
+  if (p?.state === "checking") return "检测中…";
+  if (p?.state === "online") return p.latencyMs ? `在线 · ${p.latencyMs}ms` : "在线";
+  if (p?.state === "relay") return p.latencyMs ? `Relay 可达 · ${p.latencyMs}ms` : "Relay 可达";
+  if (p?.state === "offline") return "离线";
+  return "未检测";
+}
+
+function formatShortRoute(url: string): string {
+  try {
+    const u = new URL(url);
+    if (u.pathname.includes("/relay/client/")) return `Relay (${u.host})`;
+    return u.host;
+  } catch {
+    return url;
+  }
+}
+
+async function onSwitchMachine(deviceId: string | null) {
+  switchingHostId.value = deviceId ?? "__local__";
+  try {
+    store.settingsOpen = false;
+    await switchToRemoteHost(deviceId);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    switchingHostId.value = null;
+  }
+}
+
+function onAddMachine() {
+  remoteState.pairModalOpen = true;
+}
+
+function onEditMachine(deviceId: string) {
+  openEditRemoteHost(deviceId);
+}
+
+function onRemoveMachine(h: SavedRemoteHost) {
+  const wasActive = remoteState.activeHostId === h.deviceId;
+  removeSavedRemoteHost(h.deviceId);
+  message.info(`已移除远程机器 ${h.deviceName}`);
+  if (wasActive && canSwitchLocal.value) {
+    store.settingsOpen = false;
+    void switchToRemoteHost(null);
+  }
+}
 
 onBeforeUnmount(() => {
   if (tick !== null) clearInterval(tick);
@@ -339,11 +433,121 @@ function formatTime(ms?: number): string {
 
 <template>
   <div class="flex flex-col gap-3.5">
+    <!-- Client side: Connected Remote Machines (works in both Desktop App and Web, even when viewing a remote host) -->
+    <section class="rounded-[12px] border border-solid border-line bg-hover px-3.5 py-3 flex flex-col gap-2.5">
+      <div class="flex flex-col gap-1">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <DesktopOutlined class="text-[14px] text-ink flex-none" />
+            <span class="text-[13px] font-semibold text-ink truncate">
+              已连接的远程机器 ({{ remoteState.hosts.length }})
+            </span>
+          </div>
+          <div class="flex items-center gap-1.5 flex-none">
+            <Button
+              v-if="isViewingRemote && canSwitchLocal"
+              size="small"
+              :loading="switchingHostId === '__local__'"
+              @click="onSwitchMachine(null)"
+            >
+              <template #icon><LaptopOutlined /></template>
+              返回本机
+            </Button>
+            <Button
+              v-if="remoteState.hosts.length > 0"
+              size="small"
+              :loading="probingHosts"
+              @click="refreshSavedHostsProbe"
+            >
+              <template #icon><ReloadOutlined /></template>
+              检测在线
+            </Button>
+            <Button size="small" type="primary" @click="onAddMachine">
+              <template #icon><PlusOutlined /></template>
+              添加机器
+            </Button>
+          </div>
+        </div>
+        <div class="text-[11.5px] text-ink-3">
+          配对其他电脑或 Linux 服务器后，可在侧栏左下角随时切换运行。
+        </div>
+      </div>
+
+      <div
+        v-if="remoteState.hosts.length === 0"
+        class="rounded-[9px] border border-dashed border-line bg-modal px-3 py-2.5 text-[12px] text-ink-3 leading-relaxed"
+      >
+        暂无已配对机器。点击右上角「添加机器」粘贴目标电脑的配对链接，或在无桌面 Linux 服务器运行
+        <code class="font-mono text-ink-2">x-chat serve -pair</code>
+        获取配对链接与一次性配对码。
+      </div>
+
+      <div v-else class="flex flex-col gap-1.5">
+        <div
+          v-for="h in remoteState.hosts"
+          :key="h.deviceId"
+          class="rounded-[10px] bg-modal border border-solid px-3 py-2.5 flex items-center gap-2.5 transition-colors"
+          :class="currentRemoteHost?.deviceId === h.deviceId ? 'border-line-strong' : 'border-line'"
+        >
+          <span class="relative w-8 h-8 rounded-[8px] bg-hover border border-solid border-line grid place-items-center flex-none text-ink-2">
+            <DesktopOutlined class="text-[14px]" />
+            <span
+              class="absolute -right-[2px] -bottom-[2px] w-[7px] h-[7px] rounded-full ring-[1.5px] ring-[var(--modal-bg)]"
+              :class="savedHostDot(h)"
+            />
+          </span>
+          <div class="min-w-0 flex-1">
+            <div class="flex items-center gap-2 min-w-0">
+              <span class="text-[12.5px] font-medium text-ink truncate">{{ h.deviceName }}</span>
+              <Tag v-if="currentRemoteHost?.deviceId === h.deviceId" color="green" class="!m-0 flex-none">当前运行</Tag>
+              <code class="text-[10.5px] font-mono text-ink-3 flex-none hidden sm:inline">{{ h.fingerprint }}</code>
+            </div>
+            <div class="text-[11px] text-ink-3 mt-0.5 flex items-center gap-1.5 min-w-0">
+              <span class="flex-none">{{ savedHostStatusText(h) }}</span>
+              <span v-if="h.endpoints[0]?.url" class="opacity-40 flex-none">·</span>
+              <code v-if="h.endpoints[0]?.url" class="font-mono truncate">{{ formatShortRoute(h.endpoints[0].url) }}</code>
+              <span v-if="h.endpoints.length > 1" class="text-[10.5px] opacity-75 flex-none">
+                +{{ h.endpoints.length - 1 }} 备用
+              </span>
+            </div>
+          </div>
+          <div class="flex items-center gap-1 flex-none">
+            <Button
+              v-if="currentRemoteHost?.deviceId !== h.deviceId"
+              size="small"
+              :loading="switchingHostId === h.deviceId"
+              @click="onSwitchMachine(h.deviceId)"
+            >
+              切换
+            </Button>
+            <button
+              type="button"
+              class="inline-grid place-items-center w-7 h-7 rounded-[7px] border border-solid border-transparent bg-transparent text-ink-3 hover:bg-hover hover:border-line hover:text-ink cursor-pointer p-0 transition-colors"
+              :aria-label="`编辑 ${h.deviceName}`"
+              title="编辑名称与地址"
+              @click="onEditMachine(h.deviceId)"
+            >
+              <EditOutlined class="text-[12.5px]" />
+            </button>
+            <button
+              type="button"
+              class="inline-grid place-items-center w-7 h-7 rounded-[7px] border border-solid border-transparent bg-transparent text-ink-3 hover:bg-err-soft hover:text-err cursor-pointer p-0 transition-colors"
+              :aria-label="`移除 ${h.deviceName}`"
+              title="移除此机器"
+              @click="onRemoveMachine(h)"
+            >
+              <DeleteOutlined class="text-[12.5px]" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <div
       v-if="isViewingRemote"
       class="rounded-[10px] border border-solid border-line bg-hover px-3.5 py-3 text-[12.5px] text-ink-2"
     >
-      当前正在远程控制该桌面端。远程开关、配对审批、连接方式与设备吊销仅允许在本地桌面端管理。
+      当前正在远程控制「{{ currentRemoteHost?.deviceName }}」。被控端的远程开关、配对审批、连接方式与设备吊销仅允许在该机器本地管理。
     </div>
 
     <!-- Master Switch -->

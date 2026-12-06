@@ -17,6 +17,8 @@ import { Checkbox, Dropdown, Input, Modal, Tooltip, message } from "antdv-next";
 import { Icon, addCollection, type IconifyJSON } from "@iconify/vue";
 import rawLucide from "@iconify-json/lucide/icons.json";
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { inApp } from "../api";
+import { activeRemoteHost, remoteState } from "../remote/hosts";
 import {
   archiveSpace,
   archiveSpaceSession,
@@ -49,6 +51,7 @@ import {
   sortedSpaces,
   spaceOutcomeOf,
   store,
+  switchToRemoteHost,
   type NavMode,
 } from "../store";
 import { stateForLiveStatus } from "../botAvatar";
@@ -62,6 +65,36 @@ addCollection(rawLucide as unknown as IconifyJSON);
 
 const lucideIcon = (name: string, size = 14, className?: string) =>
   h(Icon, { icon: `lucide:${name}`, width: size, height: size, class: className });
+
+const activeRemote = computed(() => activeRemoteHost());
+const canReturnLocal = computed(() => inApp || remoteState.hasLocalHost);
+const remoteBannerState = computed(() => {
+  switch (remoteState.connStatus) {
+    case "connected":
+      return { dot: "bg-ok", box: "bg-ok-soft border-[color-mix(in_srgb,var(--ok)_24%,transparent)]", label: remoteState.connRoute || "E2EE 已加密" };
+    case "error":
+      return { dot: "bg-err", box: "bg-err-soft border-[color-mix(in_srgb,var(--err)_28%,transparent)]", label: "连接断开" };
+    default:
+      return { dot: "bg-warn animate-pulse", box: "bg-warn-soft border-[color-mix(in_srgb,var(--warn)_28%,transparent)]", label: "重连中…" };
+  }
+});
+
+async function reconnectCurrentRemote() {
+  if (!activeRemote.value) return;
+  try {
+    await switchToRemoteHost(activeRemote.value.deviceId);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function returnToLocalHost() {
+  try {
+    await switchToRemoteHost(null);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
 
 const renaming = ref<Meta | null>(null);
 const newTitle = ref("");
@@ -2129,7 +2162,39 @@ async function confirmDeleteSpaceSession() {
       </div>
     </template>
 
-    <div class="flex-none px-[10px] pt-2 pb-[10px] border-0 border-t border-solid border-line flex flex-col gap-[5px]">
+    <div class="flex-none px-[10px] pt-2 pb-[10px] border-0 border-t border-solid border-line flex flex-col gap-[6px]">
+      <div
+        v-if="activeRemote"
+        role="status"
+        aria-live="polite"
+        class="rounded-[9px] border border-solid px-[9px] py-[6px] flex items-center gap-2 min-w-0"
+        :class="remoteBannerState.box"
+      >
+        <span class="w-[6px] h-[6px] rounded-full flex-none" :class="remoteBannerState.dot" />
+        <div class="min-w-0 flex-1 leading-tight">
+          <div class="text-[11.5px] font-medium text-ink truncate">远程 · {{ activeRemote.deviceName }}</div>
+          <div class="text-[10px] text-ink-3 truncate">{{ remoteBannerState.label }}</div>
+        </div>
+        <div class="flex items-center gap-1 flex-none">
+          <button
+            v-if="remoteState.connStatus === 'error'"
+            type="button"
+            class="px-1.5 h-[22px] rounded-[6px] border border-solid border-line bg-surface text-ink text-[10.5px] cursor-pointer hover:bg-hover"
+            @click="reconnectCurrentRemote"
+          >
+            重连
+          </button>
+          <button
+            v-if="canReturnLocal"
+            type="button"
+            class="px-1.5 h-[22px] rounded-[6px] border border-solid border-line bg-surface text-ink-2 hover:text-ink text-[10.5px] cursor-pointer hover:bg-hover"
+            @click="returnToLocalHost"
+          >
+            本机
+          </button>
+        </div>
+      </div>
+
       <button
         v-if="needsNode"
         class="flex items-center gap-2 border border-solid border-[color-mix(in_srgb,var(--err)_30%,transparent)] bg-err-soft text-err rounded-[9px] px-[9px] py-[6px] text-[12px] cursor-pointer text-left"

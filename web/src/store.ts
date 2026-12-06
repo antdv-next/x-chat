@@ -6,6 +6,7 @@ import {
   disconnectRemote,
   isRemoteActive,
   remoteState,
+  setLocalHostContext,
 } from "./remote/hosts";
 import {
   editorDisplayMode,
@@ -22,6 +23,7 @@ import {
   type FileViewerMode,
 } from "./workspaceEditor";
 import { initNotifications, notifyNeedYou, notifySpaceNeedYou, notifySpaceRunDone, notifyTurnDone } from "./notify";
+import { findThoughtOption, flattenThoughtOptions } from "./modelOptions";
 import { SpaceTranscriptSession } from "./spaceTranscript";
 import {
   apply,
@@ -145,10 +147,18 @@ export const store = reactive({
   userAvatar: localStorage.getItem("x-chat.userAvatar") || "",
   /** Tracks turn completion outcomes per conversation for sidebar status badges. */
   turnOutcome: {} as Record<string, "done" | "unseen" | "error">,
-  /** Cached ACP model lists per agentId so New Chat can pick models before connecting. */
+  /** Cached ACP model lists per agentId so New Chat, Bot and Space can pick models before connecting. */
   cachedModels: (() => {
     try {
       return JSON.parse(localStorage.getItem("x-chat.agentModels") || "{}") as Record<string, ConfigOption>;
+    } catch {
+      return {};
+    }
+  })(),
+  /** Cached ACP thinking/reasoning effort options per agentId. */
+  cachedThoughts: (() => {
+    try {
+      return JSON.parse(localStorage.getItem("x-chat.agentThoughts") || "{}") as Record<string, ConfigOption>;
     } catch {
       return {};
     }
@@ -172,12 +182,22 @@ function captureModels(agentId: string | undefined, configOptions: ConfigOption[
   const opt =
     configOptions.find((o) => o.category === "model") ??
     configOptions.find((o) => o.type === "select" && o.id.includes("model"));
-  if (!opt?.options?.length) return;
-  store.cachedModels[agentId] = opt;
-  try {
-    localStorage.setItem("x-chat.agentModels", JSON.stringify(store.cachedModels));
-  } catch {
-    /* ignore quota errors */
+  if (opt?.options?.length) {
+    store.cachedModels[agentId] = opt;
+    try {
+      localStorage.setItem("x-chat.agentModels", JSON.stringify(store.cachedModels));
+    } catch {
+      /* ignore quota errors */
+    }
+  }
+  const thoughtOpt = findThoughtOption(configOptions);
+  if (thoughtOpt?.options?.length) {
+    store.cachedThoughts[agentId] = thoughtOpt;
+    try {
+      localStorage.setItem("x-chat.agentThoughts", JSON.stringify(store.cachedThoughts));
+    } catch {
+      /* ignore quota errors */
+    }
   }
 }
 
@@ -936,6 +956,10 @@ async function bootCurrentTransport(targetConvId = "") {
   store.remoteStandby = false;
   if (store.agents.length === 0) setTimeout(() => void refreshAgents(), 1500);
   if (!isRemoteActive()) {
+    setLocalHostContext({
+      hasLocalHost: true,
+      deviceName: store.settings?.remote?.deviceName || store.boot?.hostname || "",
+    });
     void refreshRemoteStatus();
   }
 }
@@ -944,6 +968,9 @@ export async function refreshRemoteStatus() {
   if (isRemoteActive()) return;
   try {
     store.remoteStatus = await api.remoteStatus();
+    if (store.remoteStatus?.deviceName) {
+      setLocalHostContext({ deviceName: store.remoteStatus.deviceName });
+    }
   } catch {
     /* ignore if host is not ready */
   }
@@ -960,8 +987,14 @@ export async function switchToRemoteHost(deviceId: string | null, targetConvId =
     await bootCurrentTransport(targetConvId);
   } catch (e) {
     if (!inApp && !deviceId) {
+      setLocalHostContext({ hasLocalHost: false });
       store.remoteStandby = true;
       store.bootError = "";
+    } else if (deviceId) {
+      // Keep the multi-host standby picker visible so users can retry, edit
+      // endpoints, switch to another machine, or return to local immediately.
+      store.remoteStandby = true;
+      store.bootError = e instanceof Error ? e.message : String(e);
     } else {
       store.bootError = e instanceof Error ? e.message : String(e);
     }
@@ -973,6 +1006,7 @@ export async function completeRemotePairing() {
   try {
     await bootCurrentTransport();
   } catch (e) {
+    store.remoteStandby = true;
     store.bootError = e instanceof Error ? e.message : String(e);
   }
 }
@@ -1009,6 +1043,7 @@ export async function init() {
   } catch (e) {
     if (!inApp) {
       // Static web/PWA deployment with no same-origin Go backend: enter clean remote host picker.
+      setLocalHostContext({ hasLocalHost: false });
       store.remoteStandby = true;
       store.bootError = "";
       return;
@@ -1255,6 +1290,16 @@ export async function start(
         }
         if (initialModel?.configId && initialModel.value) {
           await api.setConfig(meta.id, initialModel.configId, initialModel.value).catch(() => {});
+        }
+        const liveThought = findThoughtOption(live.configOptions);
+        const savedEffort = localStorage.getItem("x-chat.effort") || "";
+        if (
+          liveThought &&
+          savedEffort &&
+          String(liveThought.currentValue ?? "") !== savedEffort &&
+          flattenThoughtOptions(liveThought).some((o) => o.value === savedEffort)
+        ) {
+          await api.setConfig(meta.id, liveThought.id, savedEffort).catch(() => {});
         }
         if (!isPiAgent(agentId)) {
           const target = resolvePermissionTarget(currentPermissionMode(), live);

@@ -969,3 +969,43 @@ func TestRemoteSelectEndpointsForMode(t *testing.T) {
 		t.Fatalf("relay mode: got %+v", got)
 	}
 }
+
+func TestConfigureRemoteHeadless(t *testing.T) {
+	dir := t.TempDir()
+	h, err := New(Options{DataDir: dir, CacheDir: dir, Version: "test", Mode: "web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	st, err := h.ConfigureRemote(func(rs *RemoteSettings) {
+		rs.Enabled = true
+		rs.DeviceName = "linux-gpu-01"
+		rs.ListenAddr = "127.0.0.1:0"
+		rs.Mode = "lan"
+	})
+	if err != nil {
+		t.Fatalf("ConfigureRemote failed: %v", err)
+	}
+	if !st.Enabled || !st.Running {
+		t.Fatalf("expected remote enabled & running, got %+v", st)
+	}
+	if st.DeviceName != "linux-gpu-01" {
+		t.Fatalf("expected device name linux-gpu-01, got %q", st.DeviceName)
+	}
+
+	// Verify persisted settings reload cleanly.
+	loaded := loadSettings(dir)
+	if !loaded.Remote.Enabled || loaded.Remote.DeviceName != "linux-gpu-01" {
+		t.Fatalf("persisted remote settings mismatch: %+v", loaded.Remote)
+	}
+
+	// Verify pairing session can be started headless immediately.
+	sess, err := h.Remote().StartPair()
+	if err != nil {
+		t.Fatalf("StartPair failed: %v", err)
+	}
+	if sess.Code == "" || sess.Payload == "" {
+		t.Fatalf("expected non-empty pair code and payload, got %+v", sess)
+	}
+}

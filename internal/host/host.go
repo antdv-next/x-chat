@@ -161,6 +161,31 @@ func New(opts Options) (*Host, error) {
 // Remote returns the host's zero-server E2EE remote control manager.
 func (h *Host) Remote() *RemoteManager { return h.remote }
 
+// ConfigureRemote mutates Settings.Remote, persists settings.json, and applies
+// the updated E2EE remote bridge configuration immediately.
+func (h *Host) ConfigureRemote(fn func(*RemoteSettings)) (RemoteStatus, error) {
+	if fn != nil {
+		h.settingsMu.Lock()
+		s := h.settings
+		fn(&s.Remote)
+		h.settings = s
+		h.settingsMu.Unlock()
+		if err := saveSettings(h.opts.DataDir, s); err != nil {
+			return RemoteStatus{}, err
+		}
+		if h.remote != nil {
+			h.remote.ApplySettings(s.Remote)
+		}
+		if h.opts.Push != nil {
+			h.opts.Push(Push{Kind: "settings", Settings: &s})
+		}
+	}
+	if h.remote == nil {
+		return RemoteStatus{}, nil
+	}
+	return h.remote.Status(), nil
+}
+
 func (h *Host) emitLocalPush(p Push) {
 	if h.localPush != nil {
 		h.localPush(p)
@@ -647,6 +672,22 @@ func (h *Host) open(ctx context.Context, m Meta) (LiveState, string, error) {
 				if opt, ok := raw.(map[string]any); ok && opt["id"] == m.ModelConfigID {
 					opt["currentValue"] = m.ModelValue
 					break
+				}
+			}
+		}
+	}
+	if m.ThoughtValue != "" {
+		if thoughtCfgID := resolveThoughtConfigID(res.ConfigOptions, m.ThoughtConfigID); thoughtCfgID != "" {
+			if err := sc.call(ctx, "setConfig", map[string]any{
+				"key": m.ID, "configId": thoughtCfgID, "value": m.ThoughtValue,
+			}, nil); err != nil {
+				logf("restore thought level for %s: %v", m.ID, err)
+			} else {
+				for _, raw := range res.ConfigOptions {
+					if opt, ok := raw.(map[string]any); ok && opt["id"] == thoughtCfgID {
+						opt["currentValue"] = m.ThoughtValue
+						break
+					}
 				}
 			}
 		}

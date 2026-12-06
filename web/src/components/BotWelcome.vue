@@ -2,9 +2,10 @@
 import { MenuUnfoldOutlined } from "@antdv-next/icons";
 import { Icon } from "@iconify/vue";
 import { Tooltip, message } from "antdv-next";
-import { computed } from "vue";
-import { hasTrafficLights, isMac, openBotChat, openBots, store } from "../store";
-import type { Bot, ConfigSelectOption } from "../types";
+import { computed, watch } from "vue";
+import { effortTierOf, resolveModelLabel, resolveThoughtLabel } from "../modelOptions";
+import { hasTrafficLights, isMac, openBotChat, openBots, probeModels, store } from "../store";
+import type { Bot } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import WindowControls from "./WindowControls.vue";
@@ -17,6 +18,21 @@ const HERO_MASCOTS = [
   { key: "bigmouth", avatar: "aora:c=dot&f=bigmouth", name: "大嘴" },
 ] as const;
 
+watch(
+  () => bots.value.map((b) => b.agentId).join(","),
+  () => {
+    const seen = new Set<string>();
+    for (const b of bots.value) {
+      if (!b.agentId || seen.has(b.agentId)) continue;
+      seen.add(b.agentId);
+      if (!store.cachedModels[b.agentId] && !store.probingModels[b.agentId]) {
+        void probeModels(b.agentId, "");
+      }
+    }
+  },
+  { immediate: true },
+);
+
 function agentNameOf(agentId: string): string {
   return store.agents.find((a) => a.id === agentId)?.name || agentId;
 }
@@ -24,20 +40,16 @@ function agentNameOf(agentId: string): string {
 function modelLabelOf(b: Bot): string {
   const raw = b.modelValue || "";
   if (!raw) return "";
-  const cfg = store.cachedModels[b.agentId];
-  if (cfg?.options?.length) {
-    for (const item of cfg.options) {
-      if ("options" in item && Array.isArray(item.options)) {
-        for (const opt of item.options as ConfigSelectOption[]) {
-          if (opt.value === raw) return opt.name || opt.value;
-        }
-      } else {
-        const opt = item as ConfigSelectOption;
-        if (opt.value === raw) return opt.name || opt.value;
-      }
-    }
-  }
-  return raw;
+  return resolveModelLabel(store.cachedModels[b.agentId], raw);
+}
+
+function thoughtInfoOf(b: Bot): { label: string; tier: string } | null {
+  const raw = b.thoughtValue || "";
+  if (!raw) return null;
+  return {
+    label: resolveThoughtLabel(store.cachedThoughts[b.agentId], raw),
+    tier: effortTierOf(raw),
+  };
 }
 
 async function chatWith(botId: string) {
@@ -151,6 +163,13 @@ async function chatWith(botId: string) {
                   <template v-if="modelLabelOf(b)">
                     <span class="opacity-45 flex-none">·</span>
                     <span class="font-mono text-[11px] text-ink-3 flex-none">{{ modelLabelOf(b) }}</span>
+                  </template>
+                  <template v-if="thoughtInfoOf(b)">
+                    <span class="opacity-45 flex-none">·</span>
+                    <span class="inline-flex items-center gap-1 flex-none text-[11px] text-ink-3">
+                      <span class="effort-dot !w-[5.5px] !h-[5.5px]" :class="`tier-${thoughtInfoOf(b)!.tier}`" />
+                      <span>{{ thoughtInfoOf(b)!.label }}</span>
+                    </span>
                   </template>
                   <template v-if="b.description">
                     <span class="opacity-45 flex-none">·</span>

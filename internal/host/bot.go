@@ -377,6 +377,8 @@ func normalizeBots(bots []Bot) ([]Bot, error) {
 		}
 		b.ModelConfigID = strings.TrimSpace(b.ModelConfigID)
 		b.ModelValue = strings.TrimSpace(b.ModelValue)
+		b.ThoughtConfigID = strings.TrimSpace(b.ThoughtConfigID)
+		b.ThoughtValue = strings.TrimSpace(b.ThoughtValue)
 		b.Schedule = strings.TrimSpace(b.Schedule)
 		if _, err := parseBotSchedule(b.Schedule); err != nil {
 			return nil, fmt.Errorf("Bot「%s」调度配置有误：%w", b.Name, err)
@@ -663,6 +665,8 @@ func (h *Host) openBotChat(botID string) (Meta, error) {
 			mm.BotName = bot.Name
 			mm.ModelConfigID = bot.ModelConfigID
 			mm.ModelValue = bot.ModelValue
+			mm.ThoughtConfigID = bot.ThoughtConfigID
+			mm.ThoughtValue = bot.ThoughtValue
 		})
 		if ok {
 			existing = updated
@@ -679,6 +683,10 @@ func (h *Host) openBotChat(botID string) (Meta, error) {
 		if bot.ModelConfigID != "" && bot.ModelValue != "" {
 			mm.ModelConfigID = bot.ModelConfigID
 			mm.ModelValue = bot.ModelValue
+		}
+		if bot.ThoughtValue != "" {
+			mm.ThoughtConfigID = bot.ThoughtConfigID
+			mm.ThoughtValue = bot.ThoughtValue
 		}
 	})
 	if err != nil {
@@ -719,6 +727,10 @@ func (h *Host) startBot(_ context.Context, botID, promptOverride string) (Meta, 
 		if bot.ModelConfigID != "" && bot.ModelValue != "" {
 			m.ModelConfigID = bot.ModelConfigID
 			m.ModelValue = bot.ModelValue
+		}
+		if bot.ThoughtValue != "" {
+			m.ThoughtConfigID = bot.ThoughtConfigID
+			m.ThoughtValue = bot.ThoughtValue
 		}
 	}
 

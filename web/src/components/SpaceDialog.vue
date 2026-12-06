@@ -12,15 +12,23 @@ import { computed, ref, watch } from "vue";
 import { api, inApp } from "../api";
 import { randomBotAvatar, resolveBotAvatar } from "../botAvatar";
 import {
+  creditOf,
+  effortTierOf,
+  flattenModels,
+  flattenThoughtOptions,
+  isFreeCredit,
+} from "../modelOptions";
+import {
   createSpace,
   openBots,
   probeModels,
   refreshAgents,
+  refreshModels,
   saveSettings,
   store,
   updateSpace,
 } from "../store";
-import type { Bot, ConfigSelectOption, SpaceFiles, SpaceInput } from "../types";
+import type { Bot, SpaceFiles, SpaceInput } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import BotAvatarPicker from "./BotAvatarPicker.vue";
 import SpaceAvatarStack, { type SpaceStackAvatar } from "./SpaceAvatarStack.vue";
@@ -51,6 +59,8 @@ const leaderAvatar = ref("");
 const leaderAgentId = ref("");
 const leaderModelConfigId = ref("");
 const leaderModelValue = ref("");
+const leaderThoughtConfigId = ref("");
+const leaderThoughtValue = ref("");
 const memberBotIds = ref<string[]>([]);
 const leadBotId = ref("");
 const permPolicy = ref<PermPolicy>("inherit");
@@ -93,13 +103,28 @@ const memberModelMeta = computed(() =>
   detailBot.value ? flattenModelOptions(detailBot.value.agentId) : { configId: "", options: [] },
 );
 const memberModelOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认模型" },
+  { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
   ...memberModelMeta.value.options,
+]);
+const memberThoughtOpt = computed(() =>
+  detailBot.value ? store.cachedThoughts[detailBot.value.agentId] ?? null : null,
+);
+const memberThoughtOptions = computed(() => [
+  { value: "", label: "跟随 Agent 默认" },
+  ...flattenThoughtOptions(memberThoughtOpt.value),
 ]);
 const probingMemberModel = computed(() =>
   Boolean(detailBot.value && store.probingModels[detailBot.value.agentId]),
 );
 
+async function onRefreshAgentModels(agentId: string) {
+  if (!agentId) return;
+  try {
+    await refreshModels(agentId, cwd.value || "");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
 
 async function onPickMemberModel(value: string) {
   const b = detailBot.value;
@@ -113,6 +138,23 @@ async function onPickMemberModel(value: string) {
   try {
     await saveSettings({ bots: next });
     message.success(`已更新「${b.name}」的默认模型`);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function onPickMemberThought(value: string) {
+  const b = detailBot.value;
+  if (!b) return;
+  const thoughtValue = value || "";
+  const next = (store.settings?.bots ?? []).map((x) =>
+    x.id === b.id
+      ? { ...x, thoughtConfigId: thoughtValue ? memberThoughtOpt.value?.id || "thought_level" : "", thoughtValue }
+      : x,
+  );
+  try {
+    await saveSettings({ bots: next });
+    message.success(`已更新「${b.name}」的思考强度`);
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   }
@@ -169,29 +211,35 @@ function pickDefaultAgentId(): string {
   );
 }
 
-function flattenModelOptions(agentId: string): { configId: string; options: { value: string; label: string }[] } {
+function flattenModelOptions(agentId: string): {
+  configId: string;
+  options: { value: string; label: string; credit: string | null }[];
+} {
   const cfg = store.cachedModels[agentId];
-  if (!cfg?.options?.length) return { configId: cfg?.id ?? "", options: [] };
-  const flat: { value: string; label: string }[] = [];
-  for (const item of cfg.options) {
-    if ("options" in item && Array.isArray(item.options)) {
-      for (const opt of item.options as ConfigSelectOption[]) {
-        flat.push({ value: opt.value, label: opt.name || opt.value });
-      }
-    } else {
-      const opt = item as ConfigSelectOption;
-      flat.push({ value: opt.value, label: opt.name || opt.value });
-    }
-  }
-  return { configId: cfg.id, options: flat };
+  const models = flattenModels(cfg);
+  return {
+    configId: cfg?.id ?? "",
+    options: models.map((m) => ({
+      value: m.value,
+      label: m.label,
+      credit: creditOf(m.description),
+    })),
+  };
 }
 
 const leaderModelMeta = computed(() =>
   leaderAgentId.value ? flattenModelOptions(leaderAgentId.value) : { configId: "", options: [] },
 );
 const leaderModelOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认模型" },
+  { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
   ...leaderModelMeta.value.options,
+]);
+const leaderThoughtOpt = computed(() =>
+  leaderAgentId.value ? store.cachedThoughts[leaderAgentId.value] ?? null : null,
+);
+const leaderThoughtOptions = computed(() => [
+  { value: "", label: "跟随 Agent 默认" },
+  ...flattenThoughtOptions(leaderThoughtOpt.value),
 ]);
 const probingLeaderModel = computed(() => Boolean(leaderAgentId.value && store.probingModels[leaderAgentId.value]));
 
@@ -216,6 +264,8 @@ watch(leaderAgentId, (agentId, prev) => {
   if (prev && prev !== agentId) {
     leaderModelConfigId.value = "";
     leaderModelValue.value = "";
+    leaderThoughtConfigId.value = "";
+    leaderThoughtValue.value = "";
   }
   void probeModels(agentId, cwd.value || "");
 });
@@ -243,6 +293,8 @@ watch(
       leaderAgentId.value = sp.leaderAgentId || pickDefaultAgentId();
       leaderModelConfigId.value = sp.leaderModelConfigId || "";
       leaderModelValue.value = sp.leaderModelValue || "";
+      leaderThoughtConfigId.value = sp.leaderThoughtConfigId || "";
+      leaderThoughtValue.value = sp.leaderThoughtValue || "";
       memberBotIds.value = [...(sp.memberBotIds ?? [])];
       leadBotId.value = sp.leadBotId || memberBotIds.value[0] || "";
       permPolicy.value = sp.autoAllow == null ? "inherit" : sp.autoAllow ? "allow" : "ask";
@@ -260,6 +312,8 @@ watch(
       leaderAgentId.value = pickDefaultAgentId();
       leaderModelConfigId.value = "";
       leaderModelValue.value = "";
+      leaderThoughtConfigId.value = "";
+      leaderThoughtValue.value = "";
       memberBotIds.value = [];
       leadBotId.value = "";
       permPolicy.value = "inherit";
@@ -320,7 +374,12 @@ function setLeadBot(botId: string) {
 
 function onPickLeaderModel(value: string) {
   leaderModelValue.value = value || "";
-  leaderModelConfigId.value = value ? leaderModelMeta.value.configId : "";
+  leaderModelConfigId.value = value ? leaderModelMeta.value.configId || "model" : "";
+}
+
+function onPickLeaderThought(value: string) {
+  leaderThoughtValue.value = value || "";
+  leaderThoughtConfigId.value = value ? leaderThoughtOpt.value?.id || "thought_level" : "";
 }
 
 async function revealSpaceDir() {
@@ -361,6 +420,8 @@ async function submit() {
     leaderAgentId: leaderMode.value === "agent" ? leaderAgentId.value : "",
     leaderModelConfigId: leaderMode.value === "agent" && leaderModelValue.value ? leaderModelConfigId.value : "",
     leaderModelValue: leaderMode.value === "agent" ? leaderModelValue.value : "",
+    leaderThoughtConfigId: leaderMode.value === "agent" && leaderThoughtValue.value ? leaderThoughtConfigId.value : "",
+    leaderThoughtValue: leaderMode.value === "agent" ? leaderThoughtValue.value : "",
     leadBotId: leaderMode.value === "bot" ? leadBotId.value || memberBotIds.value[0] || "" : "",
     memberBotIds: [...memberBotIds.value],
     autoAllow: permPolicy.value === "inherit" ? null : permPolicy.value === "allow",
@@ -786,7 +847,20 @@ async function submit() {
                 </div>
 
                 <div class="flex items-center justify-between gap-3 pt-1">
-                  <span class="text-[12px] fw-560 text-ink-2 flex-none">默认模型</span>
+                  <div class="flex items-center gap-1.5 flex-none">
+                    <span class="text-[12px] fw-560 text-ink-2">默认模型</span>
+                    <Tooltip title="刷新模型与思考选项">
+                      <button
+                        v-if="leaderAgentId"
+                        type="button"
+                        class="inline-flex items-center border-0 bg-transparent text-ink-3 text-[11px] cursor-pointer px-1 rounded hover:text-ink"
+                        :disabled="probingLeaderModel"
+                        @click="onRefreshAgentModels(leaderAgentId)"
+                      >
+                        <ReloadOutlined :spin="probingLeaderModel" />
+                      </button>
+                    </Tooltip>
+                  </div>
                   <Select
                     size="small"
                     :value="leaderModelValue"
@@ -794,7 +868,43 @@ async function submit() {
                     :loading="probingLeaderModel"
                     class="w-[240px]"
                     @change="(v) => onPickLeaderModel(String(v ?? ''))"
-                  />
+                  >
+                    <template #optionRender="{ option }">
+                      <div class="flex items-center justify-between gap-2 min-w-0">
+                        <span class="truncate">{{ option.label }}</span>
+                        <span
+                          v-if="option.data?.credit"
+                          class="text-[10.5px] font-mono px-1 rounded flex-none"
+                          :class="isFreeCredit(option.data.credit) ? 'bg-ok-soft text-ok' : 'bg-hover text-ink-3'"
+                        >
+                          {{ isFreeCredit(option.data.credit) ? "免费" : option.data.credit }}
+                        </span>
+                      </div>
+                    </template>
+                  </Select>
+                </div>
+
+                <div class="flex items-center justify-between gap-3">
+                  <span class="text-[12px] fw-560 text-ink-2 flex-none">思考强度</span>
+                  <Select
+                    size="small"
+                    :value="leaderThoughtValue"
+                    :options="leaderThoughtOptions"
+                    placeholder="跟随 Agent 默认"
+                    class="w-[240px]"
+                    @change="(v) => onPickLeaderThought(String(v ?? ''))"
+                  >
+                    <template #optionRender="{ option }">
+                      <div class="flex items-center gap-2 min-w-0">
+                        <span
+                          v-if="option.value"
+                          class="effort-dot flex-none"
+                          :class="`tier-${effortTierOf(String(option.value))}`"
+                        />
+                        <span class="truncate">{{ option.label }}</span>
+                      </div>
+                    </template>
+                  </Select>
                 </div>
               </div>
 
@@ -913,7 +1023,19 @@ async function submit() {
                     <span class="text-[12.5px] text-ink truncate">{{ detailAgent?.name || botAgentName(detailBot.agentId) }}</span>
                   </div>
                   <div class="flex items-center gap-2.5">
-                    <span class="text-[12px] text-ink-3 w-[56px] flex-none">模型</span>
+                    <div class="flex items-center gap-1 w-[56px] flex-none">
+                      <span class="text-[12px] text-ink-3">模型</span>
+                      <Tooltip title="刷新模型与思考选项">
+                        <button
+                          type="button"
+                          class="inline-flex items-center border-0 bg-transparent text-ink-3 text-[11px] cursor-pointer p-0.5 rounded hover:text-ink"
+                          :disabled="probingMemberModel"
+                          @click="onRefreshAgentModels(detailBot.agentId)"
+                        >
+                          <ReloadOutlined :spin="probingMemberModel" />
+                        </button>
+                      </Tooltip>
+                    </div>
                     <Select
                       size="small"
                       class="flex-1 min-w-0"
@@ -922,7 +1044,42 @@ async function submit() {
                       :loading="probingMemberModel"
                       placeholder="跟随 Agent 默认模型"
                       @change="(v) => onPickMemberModel(String(v ?? ''))"
-                    />
+                    >
+                      <template #optionRender="{ option }">
+                        <div class="flex items-center justify-between gap-2 min-w-0">
+                          <span class="truncate">{{ option.label }}</span>
+                          <span
+                            v-if="option.data?.credit"
+                            class="text-[10.5px] font-mono px-1 rounded flex-none"
+                            :class="isFreeCredit(option.data.credit) ? 'bg-ok-soft text-ok' : 'bg-hover text-ink-3'"
+                          >
+                            {{ isFreeCredit(option.data.credit) ? "免费" : option.data.credit }}
+                          </span>
+                        </div>
+                      </template>
+                    </Select>
+                  </div>
+                  <div class="flex items-center gap-2.5">
+                    <span class="text-[12px] text-ink-3 w-[56px] flex-none">思考强度</span>
+                    <Select
+                      size="small"
+                      class="flex-1 min-w-0"
+                      :value="detailBot.thoughtValue || ''"
+                      :options="memberThoughtOptions"
+                      placeholder="跟随 Agent 默认"
+                      @change="(v) => onPickMemberThought(String(v ?? ''))"
+                    >
+                      <template #optionRender="{ option }">
+                        <div class="flex items-center gap-2 min-w-0">
+                          <span
+                            v-if="option.value"
+                            class="effort-dot flex-none"
+                            :class="`tier-${effortTierOf(String(option.value))}`"
+                          />
+                          <span class="truncate">{{ option.label }}</span>
+                        </div>
+                      </template>
+                    </Select>
                   </div>
                 </div>
 

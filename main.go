@@ -6,6 +6,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	_ "embed"
@@ -24,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
@@ -306,6 +308,15 @@ func serve(args []string) {
 	token := fl.String("token", os.Getenv("X_CHAT_TOKEN"), "access token (default: random; empty with -no-auth)")
 	noAuth := fl.Bool("no-auth", false, "serve without an access token (only on trusted networks)")
 	dist := fl.String("dist", "", "serve the frontend from this directory instead of the embedded one")
+	remoteEnable := fl.Bool("remote", false, "enable E2EE remote control on startup")
+	remoteAddr := fl.String("remote-addr", "", "E2EE remote listen address (default 0.0.0.0:4319)")
+	remoteName := fl.String("remote-name", "", "display name for this machine in E2EE remote control")
+	remoteMode := fl.String("remote-mode", "", "remote access mode: lan | cloudflared | custom | relay")
+	remoteURL := fl.String("remote-url", "", "custom HTTPS / Tailscale URL for E2EE remote access")
+	remoteRelay := fl.String("remote-relay", "", "self-hosted blind relay WebSocket URL (wss://...)")
+	remoteRelayToken := fl.String("remote-relay-token", "", "optional relay access token (fallback: X_CHAT_RELAY_TOKEN)")
+	remoteTunnel := fl.Bool("remote-tunnel", false, "start a temporary Cloudflare Quick Tunnel on startup")
+	pairNow := fl.Bool("pair", false, "enable E2EE remote control, generate a pairing code, and approve in terminal")
 	_ = fl.Parse(args)
 
 	data, cache := dataDirs()
@@ -319,10 +330,74 @@ func serve(args []string) {
 	}
 	defer release()
 	hub := host.NewHub()
-	h, err := host.New(host.Options{DataDir: data, CacheDir: cache, Version: appVersion(), Mode: "web", Push: hub.Push})
+	remoteStatusCh := make(chan host.RemoteStatus, 16)
+	push := func(p host.Push) {
+		hub.Push(p)
+		if p.Kind == "remote_status" && p.RemoteStatus != nil {
+			select {
+			case remoteStatusCh <- *p.RemoteStatus:
+			default:
+			}
+		}
+	}
+	h, err := host.New(host.Options{DataDir: data, CacheDir: cache, Version: appVersion(), Mode: "web", Push: push})
 	if err != nil {
 		log.Fatal(err)
 	}
+
+	hasRemoteFlags := *remoteEnable || *pairNow || *remoteTunnel ||
+		strings.TrimSpace(*remoteAddr) != "" ||
+		strings.TrimSpace(*remoteName) != "" ||
+		strings.TrimSpace(*remoteMode) != "" ||
+		strings.TrimSpace(*remoteURL) != "" ||
+		strings.TrimSpace(*remoteRelay) != "" ||
+		strings.TrimSpace(*remoteRelayToken) != ""
+	if hasRemoteFlags {
+		_, err = h.ConfigureRemote(func(rs *host.RemoteSettings) {
+			rs.Enabled = true
+			if v := strings.TrimSpace(*remoteAddr); v != "" {
+				rs.ListenAddr = v
+			}
+			if v := strings.TrimSpace(*remoteName); v != "" {
+				rs.DeviceName = v
+			}
+			if v := strings.TrimSpace(*remoteURL); v != "" {
+				rs.CustomURL = v
+				if strings.TrimSpace(*remoteMode) == "" {
+					rs.Mode = "custom"
+				}
+			}
+			if v := strings.TrimSpace(*remoteRelay); v != "" {
+				rs.RelayURL = v
+				if tok := strings.TrimSpace(*remoteRelayToken); tok != "" {
+					rs.RelayToken = tok
+				} else if envTok := strings.TrimSpace(os.Getenv("X_CHAT_RELAY_TOKEN")); envTok != "" && rs.RelayToken == "" {
+					rs.RelayToken = envTok
+				}
+				if strings.TrimSpace(*remoteMode) == "" {
+					rs.Mode = "relay"
+				}
+			} else if tok := strings.TrimSpace(*remoteRelayToken); tok != "" {
+				rs.RelayToken = tok
+			}
+			if *remoteTunnel {
+				rs.CloudflaredEnabled = true
+				if strings.TrimSpace(*remoteMode) == "" {
+					rs.Mode = "cloudflared"
+				}
+			}
+			if v := strings.TrimSpace(*remoteMode); v != "" {
+				rs.Mode = strings.ToLower(v)
+			}
+			if rs.Mode == "" {
+				rs.Mode = "lan"
+			}
+		})
+		if err != nil {
+			log.Printf("保存远程控制配置失败：%v", err)
+		}
+	}
+
 	if *noAuth {
 		*token = ""
 	} else if *token == "" {
@@ -340,16 +415,220 @@ func serve(args []string) {
 	}
 	printServeBanner(appVersion(), ln.Addr().String(), *token, data)
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	if h.Remote().IsEnabled() {
+		if *remoteTunnel || strings.TrimSpace(*remoteRelay) != "" {
+			waitRemoteTransportReady(ctx, h.Remote(), *remoteTunnel, strings.TrimSpace(*remoteRelay) != "")
+		}
+		printRemoteSummary(h.Remote().Status())
+		if *pairNow {
+			if sess, pErr := h.Remote().StartPair(); pErr != nil {
+				fmt.Printf("  ! 生成配对码失败：%v\n\n", pErr)
+			} else {
+				printPairSession(h.Remote().Status(), sess)
+			}
+		}
+		go runHeadlessRemoteCLI(ctx, h.Remote(), remoteStatusCh)
+	}
+
 	srv := &http.Server{Handler: host.Handler(host.NewAPI(h), hub, frontend, *token)}
 	go func() {
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		<-sig
+		cancel()
 		h.Close()
 		_ = srv.Close()
 	}()
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
+	}
+}
+
+func stdinIsTTY() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func waitRemoteTransportReady(ctx context.Context, rm *host.RemoteManager, wantTunnel, wantRelay bool) {
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		st := rm.Status()
+		tunnelOK := !wantTunnel || st.TunnelStatus == "running" || st.TunnelStatus == "error"
+		relayOK := !wantRelay || st.RelayStatus == "connected" || st.RelayStatus == "error"
+		if tunnelOK && relayOK {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+
+func printRemoteSummary(st host.RemoteStatus) {
+	color := stdoutSupportsColor()
+	style := func(code, s string) string {
+		if !color {
+			return s
+		}
+		return "\x1b[" + code + "m" + s + "\x1b[0m"
+	}
+	green := func(s string) string { return style("32", s) }
+	cyan := func(s string) string { return style("36", s) }
+	bold := func(s string) string { return style("1", s) }
+	dim := func(s string) string { return style("2", s) }
+	yellow := func(s string) string { return style("33", s) }
+
+	fmt.Printf("  %s  %s  %s %s\n", green("➜"), bold("E2EE Remote:"), st.DeviceName, dim("("+st.Fingerprint+")"))
+	if st.Error != "" {
+		fmt.Printf("     %s %s\n", yellow("Error:"), st.Error)
+	} else if st.ListenAddr != "" {
+		fmt.Printf("     %s %s  %s\n", dim("Listen:"), st.ListenAddr, dim(fmt.Sprintf("已授权 %d 台设备", len(st.AuthorizedClients))))
+	}
+	if st.TunnelURL != "" {
+		fmt.Printf("     %s %s\n", dim("Tunnel:"), cyan(st.TunnelURL))
+	} else if st.TunnelError != "" {
+		fmt.Printf("     %s %s\n", yellow("Tunnel:"), st.TunnelError)
+	}
+	if st.RelayStatus == "connected" {
+		fmt.Printf("     %s %s\n", dim("Relay:"), green("connected"))
+	} else if st.RelayError != "" {
+		fmt.Printf("     %s %s\n", yellow("Relay:"), st.RelayError)
+	}
+	for _, ep := range st.Endpoints {
+		fmt.Printf("     %s %s  %s\n", dim("Route:"), cyan(ep.URL), dim(ep.Label))
+	}
+	if stdinIsTTY() {
+		fmt.Printf("     %s %s\n", dim("CLI:"), dim("输入 pair 生成配对码，输入 status 查看状态"))
+	}
+	fmt.Println()
+}
+
+func printPairSession(st host.RemoteStatus, sess host.ActivePairSession) {
+	fmt.Println("  ┌──────────────────────────────────────────────────────────")
+	fmt.Printf("  │ E2EE 配对就绪 · %s (指纹 %s)\n", st.DeviceName, st.Fingerprint)
+	fmt.Printf("  │ 一次性配对码: %s  (5 分钟内有效)\n", sess.Code)
+	if sess.ShareURL != "" {
+		fmt.Printf("  │ 配对链接:     %s\n", sess.ShareURL)
+	}
+	fmt.Println("  │ 在任意 x-chat 桌面端或 Web 端点击「切换设备 → 添加远程机器」，粘贴上方链接即可连接。")
+	fmt.Println("  └──────────────────────────────────────────────────────────")
+	fmt.Println()
+}
+
+func runHeadlessRemoteCLI(ctx context.Context, rm *host.RemoteManager, statusCh <-chan host.RemoteStatus) {
+	tty := stdinIsTTY()
+	var (
+		mu         sync.Mutex
+		seenPairs  = map[string]bool{}
+		activeReq  *host.PendingPair
+		printReady = func(p host.PendingPair) {
+			fmt.Printf("\n  [远程配对请求] 设备: %s  指纹: %s  来源: %s\n", p.Name, p.Fingerprint, p.RemoteAddr)
+			if tty {
+				fmt.Print("  批准此设备完全控制本机？输入 y 批准 / n 拒绝: ")
+			} else {
+				fmt.Println("  (非交互终端：请在 Web 端「设置 → 远程控制」中点击批准)")
+			}
+		}
+	)
+
+	// Watch pending pair notifications from RemoteManager.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case st := <-statusCh:
+				mu.Lock()
+				liveIDs := map[string]bool{}
+				for _, p := range st.PendingPairs {
+					liveIDs[p.ID] = true
+					if !seenPairs[p.ID] {
+						seenPairs[p.ID] = true
+						cp := p
+						if activeReq == nil {
+							activeReq = &cp
+						}
+						printReady(cp)
+					}
+				}
+				if activeReq != nil && !liveIDs[activeReq.ID] {
+					activeReq = nil
+					// Promote next waiting pending pair if any.
+					for _, p := range st.PendingPairs {
+						cp := p
+						activeReq = &cp
+						printReady(cp)
+						break
+					}
+				}
+				mu.Unlock()
+			}
+		}
+	}()
+
+	if !tty {
+		return
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return
+		}
+		line := strings.ToLower(strings.TrimSpace(scanner.Text()))
+		if line == "" {
+			continue
+		}
+		mu.Lock()
+		req := activeReq
+		mu.Unlock()
+		if req != nil {
+			switch line {
+			case "y", "yes":
+				if err := rm.ApprovePair(req.ID); err != nil {
+					fmt.Printf("  ! 批准失败：%v\n", err)
+				} else {
+					fmt.Printf("  ✓ 已批准 %s (%s)\n", req.Name, req.Fingerprint)
+				}
+				mu.Lock()
+				if activeReq != nil && activeReq.ID == req.ID {
+					activeReq = nil
+				}
+				mu.Unlock()
+				continue
+			case "n", "no":
+				if err := rm.RejectPair(req.ID); err != nil {
+					fmt.Printf("  ! 拒绝失败：%v\n", err)
+				} else {
+					fmt.Printf("  ✕ 已拒绝 %s (%s)\n", req.Name, req.Fingerprint)
+				}
+				mu.Lock()
+				if activeReq != nil && activeReq.ID == req.ID {
+					activeReq = nil
+				}
+				mu.Unlock()
+				continue
+			}
+		}
+		switch line {
+		case "p", "pair":
+			sess, err := rm.StartPair()
+			if err != nil {
+				fmt.Printf("  ! 生成配对码失败：%v\n", err)
+			} else {
+				printPairSession(rm.Status(), sess)
+			}
+		case "s", "status":
+			printRemoteSummary(rm.Status())
+		}
 	}
 }
 

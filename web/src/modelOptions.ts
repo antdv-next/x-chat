@@ -97,3 +97,71 @@ export function creditOf(description?: string | null): string | null {
 export function isFreeCredit(credit: string): boolean {
   return Number(credit.slice(1)) === 0;
 }
+
+/**
+ * Resolves a model value (or fallback label) to the exact same display name
+ * Chat's ProviderPicker renders (including group suffix and disambiguation).
+ */
+export function resolveModelLabel(opt: ConfigOption | null | undefined, raw: string | null | undefined): string {
+  const target = (raw ?? "").trim();
+  if (!target) return "";
+  const models = flattenModels(opt);
+  if (!models.length) return target;
+  const byValue = models.find((m) => m.value === target);
+  if (byValue) return byValue.label;
+  const byLabel = models.find((m) => m.label === target);
+  if (byLabel) return byLabel.label;
+  return target;
+}
+
+export type EffortKey = "low" | "medium" | "high" | "xhigh" | "max";
+
+export const DEFAULT_EFFORTS: { value: EffortKey; label: string }[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "Extra High" },
+  { value: "max", label: "Max" },
+];
+
+export function findThoughtOption(configOptions: ConfigOption[] | null | undefined): ConfigOption | null {
+  if (!configOptions?.length) return null;
+  const byCat = configOptions.find((o) => o.category === "thought_level");
+  if (byCat) return byCat;
+  return (
+    configOptions.find((o) => {
+      if (o.type !== "select") return false;
+      const id = o.id.toLowerCase();
+      return id.includes("thought") || id.includes("reason") || id.includes("effort");
+    }) ?? null
+  );
+}
+
+export function flattenThoughtOptions(o: ConfigOption | null | undefined): { value: string; label: string }[] {
+  if (!o?.options?.length) return DEFAULT_EFFORTS;
+  const list = o.options;
+  const flat =
+    Array.isArray(list) && list.length && "group" in (list[0] as object)
+      ? (list as { group: string; name: string; options: ConfigSelectOption[] }[]).flatMap((g) =>
+          g.options.map((x) => ({ value: x.value, label: x.name || x.value })),
+        )
+      : (list as ConfigSelectOption[]).map((x) => ({ value: x.value, label: x.name || x.value }));
+  return flat.length ? flat : DEFAULT_EFFORTS;
+}
+
+export function effortTierOf(val: string): EffortKey {
+  const s = (val || "").toLowerCase();
+  if (s.includes("max")) return "max";
+  if (s.includes("xhigh") || s.includes("extra")) return "xhigh";
+  if (s.includes("high")) return "high";
+  if (s.includes("med")) return "medium";
+  return "low";
+}
+
+export function resolveThoughtLabel(opt: ConfigOption | null | undefined, raw: string | null | undefined): string {
+  const target = (raw ?? "").trim();
+  if (!target) return "";
+  const list = flattenThoughtOptions(opt);
+  const hit = list.find((e) => e.value === target) ?? DEFAULT_EFFORTS.find((e) => e.value === target);
+  return hit?.label ?? target;
+}

@@ -15,7 +15,7 @@ import type { RemotePairPayload } from "../types";
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ "update:open": [boolean] }>();
 const InputTextArea = Input.TextArea;
-const waitingApproval = computed(() => remoteState.connStatus === "waiting_approval");
+const waitingApproval = computed(() => remoteState.pairingStatus === "waiting_approval");
 const clientFP = computed(() => remoteState.clientFingerprint);
 
 const mode = ref<"payload" | "manual">("payload");
@@ -99,6 +99,7 @@ async function submit() {
 function close() {
   if (busy.value) return;
   remoteState.pendingURLPair = null;
+  remoteState.pairingStatus = "idle";
   emit("update:open", false);
 }
 </script>
@@ -106,9 +107,9 @@ function close() {
 <template>
   <Modal
     :open="props.open"
-    :width="480"
+    :width="500"
     :footer="null"
-    title="连接远程桌面端（E2EE）"
+    title="连接远程机器（E2EE）"
     centered
     @cancel="close"
   >
@@ -118,7 +119,7 @@ function close() {
           v-model:value="mode"
           size="small"
           :options="[
-            { label: '配对链接 / 扫码载荷', value: 'payload' },
+            { label: '配对链接 / 载荷', value: 'payload' },
             { label: '手动地址 + 配对码', value: 'manual' },
           ]"
         />
@@ -128,12 +129,28 @@ function close() {
       </div>
 
       <template v-if="mode === 'payload'">
-        <InputTextArea
-          v-if="!remoteState.pendingURLPair"
-          v-model:value="rawInput"
-          :rows="3"
-          placeholder="粘贴桌面端「设置 → 远程控制」复制的配对链接（?pair=...）或配对载荷"
-        />
+        <div v-if="!remoteState.pendingURLPair" class="flex flex-col gap-2">
+          <label for="pair-payload-input" class="text-[12px] font-medium text-ink-2">
+            粘贴配对链接或载荷
+          </label>
+          <InputTextArea
+            id="pair-payload-input"
+            v-model:value="rawInput"
+            :rows="3"
+            class="font-mono text-[12px]"
+            placeholder="https://.../?pair=eyJ2Ijox... 或 http://192.168.x.x:4319/?pair=..."
+          />
+          <div class="rounded-[9px] border border-solid border-line bg-hover px-3 py-2 text-[11.5px] text-ink-3 flex flex-col gap-1">
+            <div>
+              <span class="text-ink-2 font-medium">桌面端：</span>
+              目标电脑打开「设置 → 远程控制」生成二维码后点击「复制配对链接」
+            </div>
+            <div>
+              <span class="text-ink-2 font-medium">Linux 服务器：</span>
+              运行 <code class="font-mono text-ink-2">x-chat serve -pair</code> 复制终端输出的配对链接
+            </div>
+          </div>
+        </div>
 
         <div
           v-if="parsedPayload"
@@ -156,36 +173,43 @@ function close() {
       </template>
 
       <template v-else>
-        <label class="flex flex-col gap-1">
-          <span class="text-[12px] text-ink-2">远程地址（Tailscale / Cloudflare 隧道 / 自部署 Relay）</span>
+        <div class="flex flex-col gap-1">
+          <label for="pair-manual-addr" class="text-[12px] text-ink-2">
+            远程地址（局域网 IP / Tailscale / Cloudflare 隧道 / Relay）
+          </label>
           <Input
+            id="pair-manual-addr"
             v-model:value="manualAddr"
-            placeholder="例如 https://xxx.trycloudflare.com 或 ws://100.64.x.x:4319"
+            placeholder="例如 192.168.1.50:4319、100.64.x.x:4319 或 https://xxx.trycloudflare.com"
           />
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-[12px] text-ink-2">8 位配对码</span>
-          <Input v-model:value="manualCode" placeholder="例如 ABCD-EFGH" />
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-[11.5px] text-ink-3">主机公钥（可选，用于严格锁定防中间人）</span>
-          <Input v-model:value="manualPubKey" placeholder="留空则首次信任并锁定" />
-        </label>
+        </div>
+        <div class="flex flex-col gap-1">
+          <label for="pair-manual-code" class="text-[12px] text-ink-2">8 位配对码</label>
+          <Input id="pair-manual-code" v-model:value="manualCode" placeholder="例如 ABCD-EFGH" />
+        </div>
+        <div class="flex flex-col gap-1">
+          <label for="pair-manual-pubkey" class="text-[11.5px] text-ink-3">
+            主机公钥（可选，用于严格锁定防中间人）
+          </label>
+          <Input id="pair-manual-pubkey" v-model:value="manualPubKey" placeholder="留空则首次信任并锁定" />
+        </div>
       </template>
 
       <div
         v-if="waitingApproval"
+        role="status"
+        aria-live="polite"
         class="rounded-[10px] border border-solid border-line bg-warn-soft px-3.5 py-2.5 text-[12.5px] text-ink flex flex-col gap-1"
       >
-        <div class="font-semibold">等待桌面端点击「批准」…</div>
+        <div class="font-semibold">等待目标机器批准授权…</div>
         <div class="text-[11.5px] text-ink-2">
-          请在目标电脑上核对本端指纹
+          请在目标机器的桌面端或终端核对本端指纹
           <code class="font-mono font-semibold">{{ clientFP }}</code>
-          后确认授权。
+          后点击批准（或终端输入 <code class="font-mono font-semibold">y</code>）。
         </div>
       </div>
 
-      <div v-if="errorMsg" class="rounded-[8px] bg-err-soft text-err px-3 py-2 text-[12px]">
+      <div v-if="errorMsg" role="alert" class="rounded-[8px] bg-err-soft text-err px-3 py-2 text-[12px]">
         {{ errorMsg }}
       </div>
 
@@ -193,7 +217,7 @@ function close() {
         <Button :disabled="busy" @click="close">取消</Button>
         <Button type="primary" :loading="busy" @click="submit">
           <template #icon><LinkOutlined /></template>
-          {{ waitingApproval ? "等待桌面端确认…" : "配对并连接" }}
+          {{ waitingApproval ? "等待目标机器确认…" : "配对并连接" }}
         </Button>
       </div>
     </div>

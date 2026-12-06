@@ -121,10 +121,12 @@ type Bot struct {
 	Name          string `json:"name"`
 	Description   string `json:"description,omitempty"` // short role / specialty summary for group rosters
 	Avatar        string `json:"avatar,omitempty"`      // emoji or local image data URL
-	AgentID       string `json:"agentId"`
-	ModelConfigID string `json:"modelConfigId,omitempty"`
-	ModelValue    string `json:"modelValue,omitempty"`
-	Schedule      string `json:"schedule,omitempty"` // "", "daily HH:MM", "every 30m", "every 2h"
+	AgentID         string `json:"agentId"`
+	ModelConfigID   string `json:"modelConfigId,omitempty"`
+	ModelValue      string `json:"modelValue,omitempty"`
+	ThoughtConfigID string `json:"thoughtConfigId,omitempty"`
+	ThoughtValue    string `json:"thoughtValue,omitempty"`
+	Schedule        string `json:"schedule,omitempty"` // "", "daily HH:MM", "every 30m", "every 2h"
 	Prompt        string `json:"prompt,omitempty"`
 	Enabled       bool   `json:"enabled"`
 	// AutoAllow overrides Settings.AutoAllow for this bot when non-nil.
@@ -142,10 +144,12 @@ type Space struct {
 	LeaderMode          string   `json:"leaderMode,omitempty"` // "agent" (space super-admin Leader Bot) | "bot" (an existing member Bot)
 	LeaderName          string   `json:"leaderName,omitempty"`
 	LeaderAvatar        string   `json:"leaderAvatar,omitempty"`
-	LeaderAgentID       string   `json:"leaderAgentId,omitempty"`
-	LeaderModelConfigID string   `json:"leaderModelConfigId,omitempty"`
-	LeaderModelValue    string   `json:"leaderModelValue,omitempty"`
-	LeadBotID           string   `json:"leadBotId,omitempty"`
+	LeaderAgentID         string   `json:"leaderAgentId,omitempty"`
+	LeaderModelConfigID   string   `json:"leaderModelConfigId,omitempty"`
+	LeaderModelValue      string   `json:"leaderModelValue,omitempty"`
+	LeaderThoughtConfigID string   `json:"leaderThoughtConfigId,omitempty"`
+	LeaderThoughtValue    string   `json:"leaderThoughtValue,omitempty"`
+	LeadBotID             string   `json:"leadBotId,omitempty"`
 	MemberBotIDs        []string `json:"memberBotIds"`
 	AutoAllow           *bool    `json:"autoAllow,omitempty"` // nil = inherit per-bot/global, true/false = space override
 	CreatedAt           int64    `json:"createdAt"`
@@ -182,10 +186,12 @@ type SpaceInput struct {
 	LeaderMode          string   `json:"leaderMode,omitempty"` // "agent" | "bot"
 	LeaderName          string   `json:"leaderName,omitempty"`
 	LeaderAvatar        string   `json:"leaderAvatar,omitempty"`
-	LeaderAgentID       string   `json:"leaderAgentId,omitempty"`
-	LeaderModelConfigID string   `json:"leaderModelConfigId,omitempty"`
-	LeaderModelValue    string   `json:"leaderModelValue,omitempty"`
-	LeadBotID           string   `json:"leadBotId,omitempty"`
+	LeaderAgentID         string   `json:"leaderAgentId,omitempty"`
+	LeaderModelConfigID   string   `json:"leaderModelConfigId,omitempty"`
+	LeaderModelValue      string   `json:"leaderModelValue,omitempty"`
+	LeaderThoughtConfigID string   `json:"leaderThoughtConfigId,omitempty"`
+	LeaderThoughtValue    string   `json:"leaderThoughtValue,omitempty"`
+	LeadBotID             string   `json:"leadBotId,omitempty"`
 	MemberBotIDs        []string `json:"memberBotIds"`
 	AutoAllow           *bool    `json:"autoAllow,omitempty"`
 }
@@ -206,10 +212,13 @@ type SpaceFiles struct {
 type SpaceMemberLive struct {
 	BotID       string `json:"botId"`
 	BotName     string `json:"botName"`
-	AgentID     string `json:"agentId"`
-	AgentName   string `json:"agentName"`
-	Model       string `json:"model,omitempty"`
-	IsLead      bool   `json:"isLead"`
+	AgentID      string `json:"agentId"`
+	AgentName    string `json:"agentName"`
+	Model        string `json:"model,omitempty"`
+	ModelValue   string `json:"modelValue,omitempty"`
+	Thought      string `json:"thought,omitempty"`
+	ThoughtValue string `json:"thoughtValue,omitempty"`
+	IsLead       bool   `json:"isLead"`
 	Status      string `json:"status"` // idle | connecting | ready | running | error
 	Error       string `json:"error,omitempty"`
 	Pending     int    `json:"pending,omitempty"`
@@ -476,8 +485,10 @@ type Meta struct {
 	// ModelConfigID/ModelValue remember the model picked for this conversation.
 	// ACP keeps the choice only in the live session, so it must be re-applied
 	// whenever the session is opened fresh (restart, failed resume, new session).
-	ModelConfigID string `json:"modelConfigId,omitempty"`
-	ModelValue    string `json:"modelValue,omitempty"`
+	ModelConfigID   string `json:"modelConfigId,omitempty"`
+	ModelValue      string `json:"modelValue,omitempty"`
+	ThoughtConfigID string `json:"thoughtConfigId,omitempty"`
+	ThoughtValue    string `json:"thoughtValue,omitempty"`
 	// PendingHandoff marks that the conversation switched to another agent and
 	// the next prompt should prepend a structured summary of prior turns.
 	PendingHandoff bool   `json:"pendingHandoff,omitempty"`

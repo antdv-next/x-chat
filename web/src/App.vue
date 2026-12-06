@@ -1,5 +1,13 @@
 <script setup lang="ts">
-import { CheckOutlined, CloseOutlined, DesktopOutlined, PlusOutlined, SafetyCertificateOutlined } from "@antdv-next/icons";
+import {
+  CheckOutlined,
+  CloseOutlined,
+  DesktopOutlined,
+  EditOutlined,
+  LaptopOutlined,
+  PlusOutlined,
+  SafetyCertificateOutlined,
+} from "@antdv-next/icons";
 import { App as AntApp, Button, ConfigProvider, message } from "antdv-next";
 import { XProvider } from "@antdv-next/x";
 import { XProProvider, zhCN as xProZhCN } from "@antdv-next/x-pro";
@@ -9,7 +17,7 @@ import AppSidebar from "./components/AppSidebar.vue";
 import ChatView from "./components/ChatView.vue";
 import NewChat from "./components/NewChat.vue";
 import { api, inApp } from "./api";
-import { remoteState } from "./remote/hosts";
+import { openEditRemoteHost, remoteState } from "./remote/hosts";
 import {
   activeWorkspaceCwd,
   dispose,
@@ -30,6 +38,7 @@ import { editorDisplayMode, isDetachedEditorWindow, useNativeEditorWindow } from
 
 const BotsDialog = defineSkeletonAsyncComponent(() => import("./components/BotsDialog.vue"), "modal");
 const BotWelcome = defineSkeletonAsyncComponent(() => import("./components/BotWelcome.vue"), "view");
+const EditHostModal = defineSkeletonAsyncComponent(() => import("./components/EditHostModal.vue"), "modal");
 const PairHostModal = defineSkeletonAsyncComponent(() => import("./components/PairHostModal.vue"), "modal");
 const SettingsDialog = defineSkeletonAsyncComponent(() => import("./components/SettingsDialog.vue"), "modal");
 const SpaceDialog = defineSkeletonAsyncComponent(() => import("./components/SpaceDialog.vue"), "modal");
@@ -43,11 +52,13 @@ const botsMounted = ref(store.botsOpen);
 const spaceDialogMounted = ref(store.spaceDialogOpen);
 const workspaceMounted = ref(store.workspaceOpen);
 const pairModalMounted = ref(remoteState.pairModalOpen);
+const editHostModalMounted = ref(Boolean(remoteState.editingHostId));
 watch(() => store.settingsOpen, (open) => { if (open) settingsMounted.value = true; });
 watch(() => store.botsOpen, (open) => { if (open) botsMounted.value = true; });
 watch(() => store.spaceDialogOpen, (open) => { if (open) spaceDialogMounted.value = true; });
 watch(() => store.workspaceOpen, (open) => { if (open) workspaceMounted.value = true; });
 watch(() => remoteState.pairModalOpen, (open) => { if (open) pairModalMounted.value = true; });
+watch(() => remoteState.editingHostId, (id) => { if (id) editHostModalMounted.value = true; });
 
 async function approvePendingPair(id: string) {
   try {
@@ -247,41 +258,64 @@ onBeforeUnmount(() => {
               </div>
 
               <div v-if="!store.ready && store.remoteStandby" class="flex-1 relative z-1 grid place-content-center justify-items-center px-4">
-                <div class="w-full max-w-[420px] rounded-[16px] bg-modal border border-solid border-line shadow-card p-6 flex flex-col gap-4">
+                <div class="w-full max-w-[440px] rounded-[16px] bg-modal border border-solid border-line shadow-card p-6 flex flex-col gap-4">
                   <div class="flex items-center gap-2.5">
                     <div class="w-9 h-9 rounded-[10px] grid place-items-center bg-hover border border-solid border-line text-ink">
                       <SafetyCertificateOutlined class="text-[18px]" />
                     </div>
                     <div>
-                      <div class="text-[15px] font-semibold text-ink">x-chat 远程控制工作台</div>
+                      <div class="text-[15px] font-semibold text-ink">x-chat 多机工作台</div>
                       <div class="text-[12px] text-ink-3">端到端加密（X25519 + AES-256-GCM），零中心服务器</div>
                     </div>
                   </div>
 
-                  <p v-if="store.bootError" class="m-0 rounded-[8px] bg-err-soft text-err px-3 py-2 text-[12px]">
+                  <p v-if="store.bootError" role="alert" class="m-0 rounded-[8px] bg-err-soft text-err px-3 py-2 text-[12px]">
                     {{ store.bootError }}
                   </p>
 
+                  <Button
+                    v-if="inApp || remoteState.hasLocalHost"
+                    block
+                    @click="switchToRemoteHost(null)"
+                  >
+                    <template #icon><LaptopOutlined /></template>
+                    返回本机工作台{{ remoteState.localDeviceName ? `（${remoteState.localDeviceName}）` : "" }}
+                  </Button>
+
                   <div v-if="remoteState.hosts.length > 0" class="flex flex-col gap-2">
-                    <div class="text-[11.5px] text-ink-3">选择已配对的桌面端：</div>
-                    <button
+                    <div class="text-[11.5px] text-ink-3">选择已配对的远程机器：</div>
+                    <div
                       v-for="h in remoteState.hosts"
                       :key="h.deviceId"
-                      type="button"
-                      class="w-full rounded-[10px] border border-solid border-line bg-hover hover:bg-active px-3.5 py-2.5 flex items-center gap-2.5 text-left cursor-pointer transition-colors"
-                      @click="switchToRemoteHost(h.deviceId)"
+                      class="w-full rounded-[10px] border border-solid border-line bg-hover hover:bg-active flex items-center gap-1 pr-2 transition-colors"
                     >
-                      <DesktopOutlined class="text-[15px] text-ink flex-none" />
-                      <div class="min-w-0 flex-1">
-                        <div class="text-[13px] font-medium text-ink truncate">{{ h.deviceName }}</div>
-                        <div class="text-[11px] font-mono text-ink-3 truncate">指纹 {{ h.fingerprint }}</div>
-                      </div>
-                    </button>
+                      <button
+                        type="button"
+                        class="flex-1 min-w-0 border-0 bg-transparent px-3.5 py-2.5 flex items-center gap-2.5 text-left cursor-pointer"
+                        @click="switchToRemoteHost(h.deviceId)"
+                      >
+                        <DesktopOutlined class="text-[15px] text-ink flex-none" />
+                        <div class="min-w-0 flex-1">
+                          <div class="text-[13px] font-medium text-ink truncate">{{ h.deviceName }}</div>
+                          <div class="text-[11px] font-mono text-ink-3 truncate">
+                            {{ h.endpoints[0]?.url || h.fingerprint }}
+                          </div>
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        class="inline-grid place-items-center w-7 h-7 rounded-[7px] border-0 bg-transparent text-ink-3 hover:bg-surface hover:text-ink cursor-pointer p-0 flex-none"
+                        :aria-label="`编辑 ${h.deviceName}`"
+                        @click="openEditRemoteHost(h.deviceId)"
+                      >
+                        <EditOutlined class="text-[12.5px]" />
+                      </button>
+                    </div>
                   </div>
 
                   <Button type="primary" block @click="remoteState.pairModalOpen = true">
                     <template #icon><PlusOutlined /></template>
-                    配对新的远程桌面端
+                    配对新的远程机器
                   </Button>
                 </div>
               </div>
@@ -354,10 +388,11 @@ onBeforeUnmount(() => {
               </template>
 
               <PairHostModal v-if="pairModalMounted" v-model:open="remoteState.pairModalOpen" />
+              <EditHostModal v-if="editHostModalMounted" />
 
-              <!-- Global desktop floating approval card for incoming remote pairing requests -->
+              <!-- Global floating approval card for incoming remote pairing requests -->
               <div
-                v-if="inApp && (store.remoteStatus?.pendingPairs?.length ?? 0) > 0"
+                v-if="!remoteState.activeHostId && (store.remoteStatus?.pendingPairs?.length ?? 0) > 0"
                 class="fixed top-3 right-3 z-[1500] w-[320px] flex flex-col gap-2"
               >
                 <div

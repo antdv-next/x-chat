@@ -16,8 +16,17 @@ import { App, Button, Input, Modal, Popover, Select, Tooltip, message } from "an
 import { computed, ref, watch } from "vue";
 import { api, inApp } from "../api";
 import { getBotPreset, makeBotAvatar, randomBotAvatar, resolveBotAvatar } from "../botAvatar";
-import { isPiAgent, openBotChat, probeModels, refreshAgents, saveSettings, select, store } from "../store";
-import type { Bot, BotFiles, ConfigSelectOption, Meta } from "../types";
+import {
+  creditOf,
+  effortTierOf,
+  flattenModels,
+  flattenThoughtOptions,
+  isFreeCredit,
+  resolveModelLabel,
+  resolveThoughtLabel,
+} from "../modelOptions";
+import { isPiAgent, openBotChat, probeModels, refreshAgents, refreshModels, saveSettings, select, store } from "../store";
+import type { Bot, BotFiles, Meta } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import BotAvatarPicker from "./BotAvatarPicker.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -157,6 +166,8 @@ watch(
     if (prev && prev !== agentId && draft.value) {
       draft.value.modelConfigId = "";
       draft.value.modelValue = "";
+      draft.value.thoughtConfigId = "";
+      draft.value.thoughtValue = "";
     }
     void probeModels(agentId, "");
   },
@@ -228,29 +239,42 @@ async function onBotAvatarPick(e: Event) {
   }
 }
 
-function flattenModelOptions(agentId: string): { configId: string; options: { value: string; label: string }[] } {
+function flattenModelOptions(agentId: string): {
+  configId: string;
+  options: { value: string; label: string; credit: string | null }[];
+} {
   const cfg = store.cachedModels[agentId];
-  if (!cfg?.options?.length) return { configId: cfg?.id ?? "", options: [] };
-  const flat: { value: string; label: string }[] = [];
-  for (const item of cfg.options) {
-    if ("options" in item && Array.isArray(item.options)) {
-      for (const opt of item.options as ConfigSelectOption[]) {
-        flat.push({ value: opt.value, label: opt.name || opt.value });
-      }
-    } else {
-      const opt = item as ConfigSelectOption;
-      flat.push({ value: opt.value, label: opt.name || opt.value });
-    }
-  }
-  return { configId: cfg.id, options: flat };
+  const models = flattenModels(cfg);
+  return {
+    configId: cfg?.id ?? "",
+    options: models.map((m) => ({
+      value: m.value,
+      label: m.label,
+      credit: creditOf(m.description),
+    })),
+  };
 }
 
 const modelMeta = computed(() => (draft.value?.agentId ? flattenModelOptions(draft.value.agentId) : { configId: "", options: [] }));
 const modelSelectOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认模型" },
+  { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
   ...modelMeta.value.options,
 ]);
+const thoughtConfigOpt = computed(() => (draft.value?.agentId ? store.cachedThoughts[draft.value.agentId] ?? null : null));
+const thoughtSelectOptions = computed(() => [
+  { value: "", label: "跟随 Agent 默认" },
+  ...flattenThoughtOptions(thoughtConfigOpt.value),
+]);
 const probingCurrentModel = computed(() => Boolean(draft.value?.agentId && store.probingModels[draft.value.agentId]));
+
+async function onRefreshModels() {
+  if (!draft.value?.agentId) return;
+  try {
+    await refreshModels(draft.value.agentId, "");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
 
 const piAgent = computed(() => isPiAgent(draft.value?.agentId ?? ""));
 
@@ -269,15 +293,18 @@ const permissionPolicy = computed<PermissionPolicy>({
 const advancedSummary = computed(() => {
   if (!draft.value) return "";
   const val = draft.value.modelValue;
-  const matched = val ? modelMeta.value.options.find((o) => o.value === val) : null;
-  const modelLabel = matched?.label || val || "跟随 Agent 模型";
+  const modelLabel = val
+    ? resolveModelLabel(store.cachedModels[draft.value.agentId], val)
+    : "跟随 Agent 模型";
+  const thoughtVal = draft.value.thoughtValue;
+  const thoughtLabel = thoughtVal ? resolveThoughtLabel(thoughtConfigOpt.value, thoughtVal) : "";
   const permLabel =
     piAgent.value || draft.value.autoAllow === true
       ? "完全权限"
       : draft.value.autoAllow === false
         ? "人工确认"
         : "跟随全局权限";
-  return `${modelLabel} · ${permLabel}`;
+  return thoughtLabel ? `${modelLabel} · 思考 ${thoughtLabel} · ${permLabel}` : `${modelLabel} · ${permLabel}`;
 });
 
 function botAgentName(agentId: string): string {
@@ -324,6 +351,8 @@ function startCreate(fromList = false) {
     agentId,
     modelConfigId: "",
     modelValue: "",
+    thoughtConfigId: "",
+    thoughtValue: "",
     schedule: "",
     prompt: "",
     enabled: true,
@@ -399,6 +428,17 @@ function onPickModel(value: string) {
   } else {
     draft.value.modelConfigId = modelMeta.value.configId || "model";
     draft.value.modelValue = value;
+  }
+}
+
+function onPickThought(value: string) {
+  if (!draft.value) return;
+  if (!value) {
+    draft.value.thoughtConfigId = "";
+    draft.value.thoughtValue = "";
+  } else {
+    draft.value.thoughtConfigId = thoughtConfigOpt.value?.id || "thought_level";
+    draft.value.thoughtValue = value;
   }
 }
 
@@ -901,13 +941,13 @@ async function revealBotDir() {
               <div class="flex items-center justify-between gap-3">
                 <div class="flex items-center gap-1.5 flex-none">
                   <span class="text-[12px] text-ink-2">默认模型</span>
-                  <Tooltip title="重新检测模型列表">
+                  <Tooltip title="刷新模型与思考选项">
                     <button
                       v-if="draft.agentId"
                       type="button"
                       class="inline-flex items-center gap-1 border-0 bg-transparent text-ink-3 text-[11px] cursor-pointer px-1 rounded hover:text-ink"
                       :disabled="probingCurrentModel"
-                      @click="probeModels(draft.agentId, '', true)"
+                      @click="onRefreshModels"
                     >
                       <ReloadOutlined :spin="probingCurrentModel" />
                     </button>
@@ -920,7 +960,43 @@ async function revealBotDir() {
                   :options="modelSelectOptions"
                   placeholder="跟随 Agent 默认模型"
                   @change="(v: unknown) => onPickModel(String(v ?? ''))"
-                />
+                >
+                  <template #optionRender="{ option }">
+                    <div class="flex items-center justify-between gap-2 min-w-0">
+                      <span class="truncate">{{ option.label }}</span>
+                      <span
+                        v-if="option.data?.credit"
+                        class="text-[10.5px] font-mono px-1 rounded flex-none"
+                        :class="isFreeCredit(option.data.credit) ? 'bg-ok-soft text-ok' : 'bg-hover text-ink-3'"
+                      >
+                        {{ isFreeCredit(option.data.credit) ? "免费" : option.data.credit }}
+                      </span>
+                    </div>
+                  </template>
+                </Select>
+              </div>
+
+              <div class="flex items-center justify-between gap-3">
+                <span class="text-[12px] text-ink-2 flex-none">思考强度</span>
+                <Select
+                  :value="draft.thoughtValue || ''"
+                  size="small"
+                  class="w-[240px]"
+                  :options="thoughtSelectOptions"
+                  placeholder="跟随 Agent 默认"
+                  @change="(v: unknown) => onPickThought(String(v ?? ''))"
+                >
+                  <template #optionRender="{ option }">
+                    <div class="flex items-center gap-2 min-w-0">
+                      <span
+                        v-if="option.value"
+                        class="effort-dot flex-none"
+                        :class="`tier-${effortTierOf(String(option.value))}`"
+                      />
+                      <span class="truncate">{{ option.label }}</span>
+                    </div>
+                  </template>
+                </Select>
               </div>
 
               <div class="flex items-center justify-between gap-2">

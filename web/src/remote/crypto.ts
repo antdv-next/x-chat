@@ -377,11 +377,18 @@ export function parsePairInput(raw: string): RemotePairPayload | null {
   return null;
 }
 
+const BARE_IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?:\/|$)/;
+const BARE_LOCAL_HOST_RE = /^(?:localhost|\[[^\]]+\]|[^/:]+\.local)(?::\d+)?(?:\/|$)/i;
+
 export function normalizeEndpointWSURL(raw: string, defaultPath = "/api/remote/ws"): string {
   const s = raw.trim();
   if (!s) return "";
   try {
-    const withProto = s.includes("://") ? s : `https://${s}`;
+    let withProto = s;
+    if (!s.includes("://")) {
+      const preferPlain = BARE_IPV4_RE.test(s) || BARE_LOCAL_HOST_RE.test(s);
+      withProto = `${preferPlain ? "http" : "https"}://${s}`;
+    }
     const u = new URL(withProto);
     if (u.protocol === "http:") u.protocol = "ws:";
     else if (u.protocol === "https:") u.protocol = "wss:";
@@ -390,5 +397,56 @@ export function normalizeEndpointWSURL(raw: string, defaultPath = "/api/remote/w
     return u.toString();
   } catch {
     return "";
+  }
+}
+
+export function classifyEndpointKind(wsUrl: string): "lan" | "tailscale" | "cloudflared" | "custom" | "relay" {
+  try {
+    const u = new URL(wsUrl);
+    if (u.pathname.includes("/relay/client/")) return "relay";
+    const host = u.hostname.toLowerCase();
+    if (host.endsWith(".trycloudflare.com")) return "cloudflared";
+    if (host.endsWith(".ts.net") || /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(host)) return "tailscale";
+    if (
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      /^10\./.test(host) ||
+      /^192\.168\./.test(host) ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+    ) {
+      return "lan";
+    }
+    return "custom";
+  } catch {
+    return "custom";
+  }
+}
+
+/** Converts a direct E2EE WebSocket URL into its HTTP(S) `/api/remote/info` probe URL. */
+export function endpointProbeInfoURL(wsUrl: string): { kind: "direct" | "relay"; url: string } | null {
+  try {
+    const u = new URL(wsUrl);
+    if (u.protocol !== "ws:" && u.protocol !== "wss:") return null;
+    if (u.pathname.includes("/relay/client/")) {
+      const idx = u.pathname.indexOf("/relay/client/");
+      const basePath = u.pathname.slice(0, idx);
+      const probe = new URL(u.toString());
+      probe.protocol = u.protocol === "wss:" ? "https:" : "http:";
+      probe.pathname = `${basePath}/health`;
+      probe.search = "";
+      probe.hash = "";
+      return { kind: "relay", url: probe.toString() };
+    }
+    const probe = new URL(u.toString());
+    probe.protocol = u.protocol === "wss:" ? "https:" : "http:";
+    probe.pathname = u.pathname.replace(/\/api\/remote\/ws\/?$/, "/api/remote/info");
+    if (!probe.pathname.endsWith("/api/remote/info")) {
+      probe.pathname = "/api/remote/info";
+    }
+    probe.search = "";
+    probe.hash = "";
+    return { kind: "direct", url: probe.toString() };
+  } catch {
+    return null;
   }
 }

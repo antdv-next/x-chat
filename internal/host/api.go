@@ -345,6 +345,11 @@ func (a *API) SetConfig(ctx context.Context, id, configID string, value any) err
 			}
 			a.h.emit(id, ev)
 		}
+	} else if chosen, ok := value.(string); ok && isThoughtConfigOption(configID, opts) {
+		a.h.store.update(id, func(m *Meta) {
+			m.ThoughtConfigID = configID
+			m.ThoughtValue = chosen
+		})
 	}
 	return nil
 }
@@ -361,6 +366,60 @@ func isModelConfigOption(configID string, options []any) bool {
 		break
 	}
 	return strings.Contains(strings.ToLower(configID), "model")
+}
+
+func isThoughtConfigOption(configID string, options []any) bool {
+	for _, raw := range options {
+		opt, ok := raw.(map[string]any)
+		if !ok || opt["id"] != configID {
+			continue
+		}
+		if category, _ := opt["category"].(string); category == "thought_level" {
+			return true
+		}
+		break
+	}
+	lower := strings.ToLower(configID)
+	return strings.Contains(lower, "thought") || strings.Contains(lower, "reason") || strings.Contains(lower, "effort")
+}
+
+// resolveThoughtConfigID returns the concrete ACP configOption id for thinking
+// effort on the live session, preferring preferredID when present and falling
+// back to the session's thought_level option.
+func resolveThoughtConfigID(options []any, preferredID string) string {
+	pref := strings.TrimSpace(preferredID)
+	if pref != "" {
+		for _, raw := range options {
+			if opt, ok := raw.(map[string]any); ok {
+				if id, _ := opt["id"].(string); id == pref {
+					return id
+				}
+			}
+		}
+	}
+	for _, raw := range options {
+		opt, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if cat, _ := opt["category"].(string); cat == "thought_level" {
+			if id, _ := opt["id"].(string); id != "" {
+				return id
+			}
+		}
+	}
+	for _, raw := range options {
+		opt, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := opt["id"].(string)
+		lower := strings.ToLower(id)
+		if strings.Contains(lower, "thought") || strings.Contains(lower, "reason") || strings.Contains(lower, "effort") {
+			return id
+		}
+	}
+	return pref
 }
 
 // configSwitchApplied reports whether a failed setConfig is safe to treat as
@@ -532,6 +591,10 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	}
 	s.Bots = bots
 	h.settingsMu.Lock()
+	prevBots := make(map[string]Bot, len(h.settings.Bots))
+	for _, b := range h.settings.Bots {
+		prevBots[b.ID] = b
+	}
 	h.settings = s
 	h.settingsMu.Unlock()
 	if err := saveSettings(h.opts.DataDir, s); err != nil {
@@ -542,6 +605,23 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	}
 	for _, b := range s.Bots {
 		_, _ = h.ensureBotFiles(b.ID)
+		if prev, existed := prevBots[b.ID]; existed {
+			if prev.AgentID != b.AgentID ||
+				prev.ModelConfigID != b.ModelConfigID ||
+				prev.ModelValue != b.ModelValue ||
+				prev.ThoughtConfigID != b.ThoughtConfigID ||
+				prev.ThoughtValue != b.ThoughtValue {
+				for _, sp := range h.spaces.list() {
+					for _, mid := range sp.MemberBotIDs {
+						if mid == b.ID {
+							h.closeSpaceBotAllSessions(sp.ID, b.ID)
+							h.pushSpaceLive(sp.ID, sp.ActiveSessionID)
+							break
+						}
+					}
+				}
+			}
+		}
 	}
 	h.syncAllSpaceRosters()
 	h.scMu.Lock()
