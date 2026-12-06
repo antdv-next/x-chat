@@ -16,11 +16,9 @@
   },
   "scripts": {
     "dev": "mygo dev",
-    "dev:web": "pnpm build:sidecar && pnpm build:remote && vite",
-    "dev:remote": "vite --config vite.remote.config.ts",
+    "dev:web": "pnpm build:sidecar && vite",
     "build": "mygo build",
-    "build:web": "pnpm build:sidecar && pnpm build:remote && vite build",
-    "build:remote": "vite build --config vite.remote.config.ts",
+    "build:web": "pnpm build:sidecar && vite build",
     "build:sidecar": "node scripts/build-sidecar.mjs",
     "serve": "pnpm build:web && go run . serve -addr 0.0.0.0:4311",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json",

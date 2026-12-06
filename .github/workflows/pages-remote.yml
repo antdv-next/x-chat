@@ -1,16 +1,11 @@
-name: Deploy Remote Web (GitHub Pages)
+name: Deploy Web Workbench (GitHub Pages)
 
 on:
   push:
     branches: ["main"]
     paths:
-      - "remote-web/**"
-      - "web/src/remote/**"
-      - "web/src/transcript.ts"
-      - "web/src/types.ts"
-      - "web/src/theme.ts"
-      - "web/src/styles/tokens.css"
-      - "vite.remote.config.ts"
+      - "web/**"
+      - "vite.config.ts"
       - "uno.config.ts"
       - "package.json"
       - "pnpm-lock.yaml"
@@ -28,7 +23,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build remote-web
+    name: Build web
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -41,14 +36,14 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build:remote
-      - run: touch internal/remotedist/dist/.nojekyll
+      - run: pnpm exec vite build
+      - run: touch internal/webdist/dist/.nojekyll
 
       - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: internal/remotedist/dist
+          path: internal/webdist/dist
 
   deploy:
     name: Deploy to GitHub Pages

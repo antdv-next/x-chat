@@ -25,7 +25,7 @@ import (
 
 	"golang.org/x/net/websocket"
 
-	"github.com/antdv-next/x-chat/internal/remotedist"
+	"github.com/antdv-next/x-chat/internal/webdist"
 )
 
 const (
@@ -344,10 +344,10 @@ func (rm *RemoteManager) startListener(addr string) error {
 	}
 	mux := http.NewServeMux()
 	rm.MountRoutes(mux)
-	// Serve the embedded standalone remote-web console directly on the remote
-	// listener so LAN phones can scan http://<lan-ip>:<port>/?pair=... and
+	// Serve the unified embedded web workbench directly on the remote listener
+	// so LAN phones/browsers can scan http://<lan-ip>:<port>/?pair=... and
 	// connect over same-origin E2EE WebSocket with zero external tunnels.
-	remoteUI := remotedist.FS()
+	remoteUI := webdist.FS()
 	files := http.FileServerFS(remoteUI)
 	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(path.Clean(r.URL.Path), "/")
