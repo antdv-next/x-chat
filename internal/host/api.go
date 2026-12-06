@@ -527,6 +527,9 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	if err := saveSettings(h.opts.DataDir, s); err != nil {
 		return Settings{}, err
 	}
+	if h.remote != nil {
+		h.remote.ApplySettings(s.Remote)
+	}
 	for _, b := range s.Bots {
 		_, _ = h.ensureBotFiles(b.ID)
 	}
@@ -995,4 +998,49 @@ func (a *API) TermResize(id string, cols, rows int) error {
 // TermClose terminates a terminal session and releases its PTY.
 func (a *API) TermClose(id string) error {
 	return a.h.termClose(id)
+}
+
+// RemoteStatus returns the live status of this host's E2EE remote control bridge.
+func (a *API) RemoteStatus() RemoteStatus {
+	return a.h.remote.Status()
+}
+
+// RemoteStartPair creates a short-lived pairing code and QR payload.
+func (a *API) RemoteStartPair() (ActivePairSession, error) {
+	return a.h.remote.StartPair()
+}
+
+// RemoteCancelPair invalidates the active pairing code.
+func (a *API) RemoteCancelPair() {
+	a.h.remote.CancelPair()
+}
+
+// RemoteApprovePair approves an incoming remote device pairing request.
+func (a *API) RemoteApprovePair(id string) error {
+	return a.h.remote.ApprovePair(id)
+}
+
+// RemoteRejectPair rejects an incoming remote device pairing request.
+func (a *API) RemoteRejectPair(id string) error {
+	return a.h.remote.RejectPair(id)
+}
+
+// RemoteRevokeClient removes a paired device and disconnects any live sessions from it.
+func (a *API) RemoteRevokeClient(pubKey string) error {
+	return a.h.remote.RevokeClient(pubKey)
+}
+
+// RemoteStartTunnel launches a temporary Cloudflare Quick Tunnel for zero-config public access.
+func (a *API) RemoteStartTunnel() (RemoteStatus, error) {
+	return a.h.remote.StartTunnel()
+}
+
+// RemoteStopTunnel stops any running Cloudflare Quick Tunnel.
+func (a *API) RemoteStopTunnel() RemoteStatus {
+	return a.h.remote.StopTunnel()
+}
+
+// RemoteTestWebhook sends a test notification through the specified webhook config.
+func (a *API) RemoteTestWebhook(ctx context.Context, w RemoteWebhook) error {
+	return a.h.remote.TestWebhook(ctx, w)
 }

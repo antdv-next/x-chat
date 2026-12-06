@@ -17,13 +17,16 @@
   "scripts": {
     "dev": "mygo dev",
     "dev:web": "pnpm build:sidecar && vite",
+    "dev:remote": "vite --config vite.remote.config.ts",
     "build": "mygo build",
     "build:web": "pnpm build:sidecar && vite build",
+    "build:remote": "vite build --config vite.remote.config.ts",
     "build:sidecar": "node scripts/build-sidecar.mjs",
     "serve": "pnpm build:web && go run . serve",
     "typecheck": "vue-tsc --noEmit -p tsconfig.json",
     "test:web": "vitest run --environment node",
     "test:props": "node scripts/property-tests.mjs",
+    "test:remote": "node scripts/test-remote-e2ee.mjs",
     "test": "go test ./...",
     "check": "pnpm typecheck && pnpm test:web && pnpm test:props && go test ./..."
   },
@@ -63,11 +66,13 @@
     "codemirror": "^6.0.1",
     "dayjs": "^1.11.19",
     "mygo-runtime": "0.10.0",
+    "qrcode": "^1.5.4",
     "shiki": "^3.0.0",
     "vue": "^3.5.31"
   },
   "devDependencies": {
     "@types/node": "^24.10.1",
+    "@types/qrcode": "^1.5.6",
     "@vitejs/plugin-vue": "^6.0.0",
     "esbuild": "^0.27.0",
     "mygo-cli": "0.10.0",
