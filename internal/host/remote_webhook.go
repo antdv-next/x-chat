@@ -24,7 +24,7 @@ func (rm *RemoteManager) notifyRemoteWebhooks(eventKind, conversationID, convTit
 	}
 	deviceName := rm.deviceName()
 	deepLink := ""
-	if base := strings.TrimRight(strings.TrimSpace(s.WebAppURL), "/"); base != "" {
+	if base := rm.webAppBaseURL(); base != "" {
 		q := url.Values{}
 		q.Set("host", rm.deviceID)
 		if conversationID != "" {
@@ -89,7 +89,7 @@ func (rm *RemoteManager) TestWebhook(ctx context.Context, wh RemoteWebhook) erro
 	}
 	title := fmt.Sprintf("x-chat · %s 通知测试", rm.deviceName())
 	body := "如果你看到这条消息，说明远程审批通知已配置成功。"
-	deepLink := strings.TrimRight(strings.TrimSpace(rm.h.getSettings().Remote.WebAppURL), "/")
+	deepLink := rm.webAppBaseURL()
 	return sendRemoteWebhook(ctx, wh, title, body, deepLink)
 }
 

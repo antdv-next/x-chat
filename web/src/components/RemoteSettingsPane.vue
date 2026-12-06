@@ -70,9 +70,10 @@ watch(
     }
     try {
       qrDataUrl.value = await QRCode.toDataURL(val, {
-        width: 184,
-        margin: 1,
-        color: { dark: "#111827", light: "#ffffff" },
+        width: 280,
+        margin: 3,
+        errorCorrectionLevel: "L",
+        color: { dark: "#000000", light: "#ffffff" },
       });
     } catch {
       qrDataUrl.value = "";
@@ -388,9 +389,10 @@ function formatTime(ms?: number): string {
       <div v-if="activePair && pairRemainSec > 0" class="flex flex-wrap items-center gap-4 pt-1">
         <div
           v-if="qrDataUrl"
-          class="p-2 rounded-[10px] bg-modal border border-solid border-line flex-none"
+          class="p-2 rounded-[10px] border border-solid border-line flex-none"
+          style="background: #ffffff"
         >
-          <img :src="qrDataUrl" alt="配对二维码" class="block w-[148px] h-[148px]" />
+          <img :src="qrDataUrl" alt="配对二维码" class="block w-[196px] h-[196px]" />
         </div>
         <div class="flex-1 min-w-[200px] flex flex-col gap-2">
           <div class="flex items-center gap-2">
@@ -472,8 +474,8 @@ function formatTime(ms?: number): string {
 
       <div class="grid grid-cols-1 gap-2.5 pt-1 border-0 border-t border-solid border-line">
         <label class="flex flex-col gap-1">
-          <span class="text-[11.5px] text-ink-3">托管 Web/PWA 控制端地址（可选，用于生成扫码即开的网页链接和通知跳转）</span>
-          <Input v-model:value="remote.webAppUrl" size="small" placeholder="https://your-x-chat-pwa.pages.dev" />
+          <span class="text-[11.5px] text-ink-3">托管 Web/PWA 控制端地址（留空默认 https://antdv-next.github.io/x-chat）</span>
+          <Input v-model:value="remote.webAppUrl" size="small" placeholder="https://antdv-next.github.io/x-chat" />
         </label>
         <label class="flex flex-col gap-1">
           <span class="text-[11.5px] text-ink-3">自定义固定公网地址（可选，如 Cloudflare Named Tunnel / frp / Tailscale Serve）</span>

@@ -13,7 +13,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +26,7 @@ import (
 
 const (
 	defaultRemoteListenAddr = "0.0.0.0:4319"
+	defaultRemoteWebAppURL  = "https://antdv-next.github.io/x-chat"
 	remotePairTTL           = 5 * time.Minute
 	remoteApproveTimeout    = 2 * time.Minute
 	remoteMaxBlobBytes      = 16 << 20 // 16 MiB
@@ -545,6 +545,39 @@ type pairPayload struct {
 	Endpoints  []RemoteEndpoint `json:"endpoints"`
 }
 
+func (rm *RemoteManager) webAppBaseURL() string {
+	base := strings.TrimRight(strings.TrimSpace(rm.h.getSettings().Remote.WebAppURL), "/")
+	if base == "" {
+		return defaultRemoteWebAppURL
+	}
+	return base
+}
+
+// compactEndpointsForQR keeps QR payloads short and fast to scan on phone screens:
+// omits verbose human labels (the client derives display names from kind/url) and
+// caps redundant LAN interfaces to the primary LAN address.
+func compactEndpointsForQR(endpoints []RemoteEndpoint) []RemoteEndpoint {
+	var out []RemoteEndpoint
+	lanCount := 0
+	for _, ep := range endpoints {
+		if ep.Kind == "lan" {
+			if lanCount >= 1 {
+				continue
+			}
+			lanCount++
+		}
+		out = append(out, RemoteEndpoint{
+			Kind:     ep.Kind,
+			URL:      ep.URL,
+			Priority: ep.Priority,
+		})
+		if len(out) >= 4 {
+			break
+		}
+	}
+	return out
+}
+
 func (rm *RemoteManager) buildPairSessionLocked(ap *activePairEntry, endpoints []RemoteEndpoint) *ActivePairSession {
 	pp := pairPayload{
 		Version:    1,
@@ -552,17 +585,11 @@ func (rm *RemoteManager) buildPairSessionLocked(ap *activePairEntry, endpoints [
 		DeviceName: rm.deviceName(),
 		HostPubKey: rm.hostPubB64,
 		PairCode:   ap.code,
-		Endpoints:  endpoints,
+		Endpoints:  compactEndpointsForQR(endpoints),
 	}
 	raw, _ := json.Marshal(pp)
 	encoded := b64uEncode(raw)
-	shareURL := ""
-	base := strings.TrimRight(strings.TrimSpace(rm.h.getSettings().Remote.WebAppURL), "/")
-	if base != "" {
-		shareURL = base + "/?pair=" + url.QueryEscape(encoded)
-	} else {
-		shareURL = "xchat://pair?data=" + url.QueryEscape(encoded)
-	}
+	shareURL := rm.webAppBaseURL() + "/?pair=" + encoded
 	return &ActivePairSession{
 		Code:      ap.code,
 		ExpiresAt: ap.expiresAt.UnixMilli(),

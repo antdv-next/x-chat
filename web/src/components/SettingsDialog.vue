@@ -69,6 +69,7 @@ watch(
       store.themePreview = null;
     }
   },
+  { immediate: true },
 );
 
 function pickThemeMode(mode: Settings["theme"]) {
