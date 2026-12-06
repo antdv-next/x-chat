@@ -17,8 +17,9 @@ import {
   UndoOutlined,
 } from "@antdv-next/icons";
 import { App, Spin, Tooltip, message } from "antdv-next";
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { api, inApp } from "../api";
+import { defineSkeletonAsyncComponent } from "../asyncComponent";
 import { renderFileIcon } from "../fileIcons";
 import { isDark, isMac, revealWorkspaceFileInTree, setFileViewerMode, store } from "../store";
 import {
@@ -40,8 +41,8 @@ import {
 } from "../workspaceEditor";
 import WindowControls from "./WindowControls.vue";
 
-const CodeEditor = defineAsyncComponent(() => import("./CodeEditor.vue"));
-const FilePreview = defineAsyncComponent(() => import("./FilePreview.vue"));
+const CodeEditor = defineSkeletonAsyncComponent(() => import("./CodeEditor.vue"), "editor");
+const FilePreview = defineSkeletonAsyncComponent(() => import("./FilePreview.vue"), "editor");
 
 const props = withDefaults(
   defineProps<{
@@ -157,6 +158,7 @@ watch(
       Object.assign(bounds, clampBounds(bounds));
     }
   },
+  { immediate: true },
 );
 
 const windowStyle = computed(() => {

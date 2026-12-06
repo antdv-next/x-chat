@@ -23,6 +23,7 @@ import { App, Input, Modal, Spin, Tooltip, Tree, message } from "antdv-next";
 import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { VNodeChild } from "vue";
 import { api, inApp } from "../api";
+import { defineSkeletonAsyncComponent } from "../asyncComponent";
 import { renderFileIcon } from "../fileIcons";
 import { fileViewerMode, store } from "../store";
 import type { WorkspaceNode } from "../types";
@@ -39,10 +40,10 @@ import {
 } from "../workspaceEditor";
 
 const FloatingCodeWindow = defineAsyncComponent(() => import("./FloatingCodeWindow.vue"));
-const SpaceBotList = defineAsyncComponent(() => import("./SpaceBotList.vue"));
-const TerminalPane = defineAsyncComponent(() => import("./TerminalPane.vue"));
-const WorkspaceChangesPane = defineAsyncComponent(() => import("./WorkspaceChangesPane.vue"));
-const WorkspaceSearchPane = defineAsyncComponent(() => import("./WorkspaceSearchPane.vue"));
+const SpaceBotList = defineSkeletonAsyncComponent(() => import("./SpaceBotList.vue"), "panel");
+const TerminalPane = defineSkeletonAsyncComponent(() => import("./TerminalPane.vue"), "panel");
+const WorkspaceChangesPane = defineSkeletonAsyncComponent(() => import("./WorkspaceChangesPane.vue"), "panel");
+const WorkspaceSearchPane = defineSkeletonAsyncComponent(() => import("./WorkspaceSearchPane.vue"), "panel");
 
 const DirectoryTree = Tree.DirectoryTree;
 

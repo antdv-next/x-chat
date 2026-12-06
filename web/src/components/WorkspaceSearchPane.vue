@@ -60,6 +60,7 @@ watch(
   (isActive) => {
     if (isActive) focusInput();
   },
+  { immediate: true },
 );
 
 watch(

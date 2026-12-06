@@ -51,6 +51,7 @@ import {
   type SpaceItem,
 } from "../transcript";
 import type { Block, PermissionOption, SpaceIndexItem, SpaceMention } from "../types";
+import AsyncSkeleton from "./AsyncSkeleton.vue";
 import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
 import SpaceDispatchBar from "./SpaceDispatchBar.vue";
@@ -1384,12 +1385,9 @@ async function confirmDelete() {
       <div class="flex-1 min-h-0 relative flex flex-col">
         <div
           v-if="loadingHistory"
-          class="absolute inset-0 z-5 flex items-center justify-center px-5 pointer-events-none"
+          class="absolute inset-0 z-5 overflow-hidden pointer-events-none"
         >
-          <div class="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-surface glass-sm border border-solid border-line shadow-card text-[12.5px] text-ink-2">
-            <span class="w-3 h-3 rounded-full border-[1.5px] border-solid border-line-strong border-t-ink-solid animate-xc-spin" />
-            <span>正在加载频道消息…</span>
-          </div>
+          <AsyncSkeleton variant="chat" />
         </div>
 
         <!-- Clean Centered Empty State -->

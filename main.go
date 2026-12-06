@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -337,11 +338,7 @@ func serve(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	url := "http://" + ln.Addr().String() + "/"
-	if *token != "" {
-		url += "?token=" + *token
-	}
-	fmt.Printf("x-chat %s serving on %s\n  data: %s\n", appVersion(), url, data)
+	printServeBanner(appVersion(), ln.Addr().String(), *token, data)
 
 	srv := &http.Server{Handler: host.Handler(host.NewAPI(h), hub, frontend, *token)}
 	go func() {
@@ -354,6 +351,85 @@ func serve(args []string) {
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+func stdoutSupportsColor() bool {
+	if os.Getenv("NO_COLOR") != "" {
+		return false
+	}
+	fi, err := os.Stdout.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func printServeBanner(version, listenAddr, token, dataDir string) {
+	color := stdoutSupportsColor()
+	style := func(code, s string) string {
+		if !color {
+			return s
+		}
+		return "\x1b[" + code + "m" + s + "\x1b[0m"
+	}
+	green := func(s string) string { return style("32", s) }
+	cyan := func(s string) string { return style("36", s) }
+	bold := func(s string) string { return style("1", s) }
+	boldGreen := func(s string) string { return style("1;32", s) }
+	dim := func(s string) string { return style("2", s) }
+	yellow := func(s string) string { return style("33", s) }
+
+	query := ""
+	if token != "" {
+		query = "?token=" + token
+	}
+	hostPart, port, err := net.SplitHostPort(listenAddr)
+	if err != nil {
+		hostPart = listenAddr
+		port = ""
+	}
+	formatURL := func(h string) string {
+		if strings.Contains(h, ":") && !strings.HasPrefix(h, "[") {
+			h = "[" + h + "]"
+		}
+		if port != "" {
+			return fmt.Sprintf("http://%s:%s/%s", h, port, query)
+		}
+		return fmt.Sprintf("http://%s/%s", h, query)
+	}
+
+	badge := boldGreen("X-CHAT") + " " + green("v"+version)
+	status := dim("ready")
+	if token == "" {
+		status += " " + yellow("(no-auth)")
+	}
+	fmt.Printf("\n  %s  %s\n\n", badge, status)
+
+	arrow := green("➜")
+	isWildcard := hostPart == "" || hostPart == "0.0.0.0" || hostPart == "::"
+	isLoopback := hostPart == "127.0.0.1" || hostPart == "::1" || hostPart == "localhost"
+
+	if isWildcard {
+		fmt.Printf("  %s  %s   %s\n", arrow, bold("Local:"), cyan(formatURL("localhost")))
+		lanIPs := host.DiscoverLANIPs()
+		if len(lanIPs) == 0 {
+			fmt.Printf("  %s  %s %s\n", arrow, bold("Network:"), dim("未检测到局域网 IP"))
+		} else {
+			for _, ip := range lanIPs {
+				fmt.Printf("  %s  %s %s\n", arrow, bold("Network:"), cyan(formatURL(ip)))
+			}
+		}
+	} else if isLoopback {
+		fmt.Printf("  %s  %s   %s\n", arrow, bold("Local:"), cyan(formatURL(hostPart)))
+		hintPort := port
+		if hintPort == "" {
+			hintPort = "4311"
+		}
+		fmt.Printf("  %s  %s %s\n", arrow, bold("Network:"), dim(fmt.Sprintf("use -addr 0.0.0.0:%s to expose", hintPort)))
+	} else {
+		fmt.Printf("  %s  %s  %s\n", arrow, bold("Server:"), cyan(formatURL(hostPart)))
+	}
+	fmt.Printf("  %s  %s    %s\n\n", dim("➜"), dim("Data:"), dim(dataDir))
 }
 
 func relay(args []string) {

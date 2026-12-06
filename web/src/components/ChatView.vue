@@ -49,6 +49,7 @@ import {
 import { answerText, userText } from "../transcript";
 import { getBotPreset, resolveBotAvatar, stateForLiveStatus } from "../botAvatar";
 import type { Block, PermissionOption, WorktreeStatus } from "../types";
+import AsyncSkeleton from "./AsyncSkeleton.vue";
 import BotAvatar from "./BotAvatar.vue";
 import Composer from "./Composer.vue";
 import FolderPicker from "./FolderPicker.vue";
@@ -783,18 +784,16 @@ async function changeDir(path: string) {
 
       <div class="flex-1 min-h-0 relative flex flex-col">
         <div
-          v-if="loadingHistory || (live.status === 'connecting' && !turns.length)"
+          v-if="loadingHistory"
+          class="absolute inset-0 z-5 overflow-hidden pointer-events-none"
+        >
+          <AsyncSkeleton variant="chat" />
+        </div>
+        <div
+          v-else-if="live.status === 'connecting' && !turns.length"
           class="absolute inset-0 z-5 flex items-center justify-center px-5 pointer-events-none"
         >
           <div
-            v-if="loadingHistory"
-            class="inline-flex items-center gap-2 px-3.5 py-2 rounded-full bg-surface glass-sm border border-solid border-line shadow-card text-[12.5px] text-ink-2 animate-xc-bubble-in"
-          >
-            <span class="w-3 h-3 rounded-full border-[1.5px] border-solid border-line-strong border-t-ink-solid animate-xc-spin" />
-            <span>正在加载对话记录…</span>
-          </div>
-          <div
-            v-else
             class="flex flex-col items-center gap-3 -mt-6 px-6 py-5 rounded-[16px] bg-surface glass-sm border border-solid border-line shadow-card animate-xc-bubble-in"
           >
             <BotAvatar

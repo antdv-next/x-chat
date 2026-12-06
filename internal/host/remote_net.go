@@ -106,7 +106,7 @@ func (rm *RemoteManager) discoverEndpoints() ([]RemoteEndpoint, bool) {
 	}
 
 	// 5. Direct plain ws:// fallbacks (LAN / Tailscale raw IP; only usable from http:// or local dev).
-	for _, ip := range discoverLANIPs() {
+	for _, ip := range DiscoverLANIPs() {
 		add(RemoteEndpoint{
 			Kind:     "lan",
 			Label:    "局域网 " + ip + " (仅 HTTP)",
@@ -133,7 +133,9 @@ func (rm *RemoteManager) discoverEndpoints() ([]RemoteEndpoint, bool) {
 	return out, tsFound
 }
 
-func discoverLANIPs() []string {
+// DiscoverLANIPs returns non-loopback, non-link-local IPv4 addresses on up
+// network interfaces, prioritizing private RFC1918 LAN addresses first.
+func DiscoverLANIPs() []string {
 	ifaces, err := net.Interfaces()
 	if err != nil {
 		return nil
@@ -159,8 +161,9 @@ func discoverLANIPs() []string {
 			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
 				continue
 			}
-			// Skip CGNAT (100.64.0.0/10, used by Tailscale) here so it is classified cleanly.
-			if ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127 {
+			// Skip CGNAT (100.64.0.0/10, used by Tailscale) and RFC 2544 benchmark range
+			// (198.18.0.0/15, used by Clash/Surge/Mihomo virtual TUN interfaces).
+			if (ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127) || (ip4[0] == 198 && (ip4[1] == 18 || ip4[1] == 19)) {
 				continue
 			}
 			if ip4.IsPrivate() {

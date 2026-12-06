@@ -4,6 +4,7 @@ import { App as AntApp, Button, ConfigProvider, message } from "antdv-next";
 import { XProvider } from "@antdv-next/x";
 import { XProProvider, zhCN as xProZhCN } from "@antdv-next/x-pro";
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { defineSkeletonAsyncComponent } from "./asyncComponent";
 import AppSidebar from "./components/AppSidebar.vue";
 import ChatView from "./components/ChatView.vue";
 import NewChat from "./components/NewChat.vue";
@@ -26,24 +27,26 @@ import {
 import { antdThemeFor } from "./theme";
 import { editorDisplayMode, isDetachedEditorWindow, useNativeEditorWindow } from "./workspaceEditor";
 
-const BotsDialog = defineAsyncComponent(() => import("./components/BotsDialog.vue"));
-const BotWelcome = defineAsyncComponent(() => import("./components/BotWelcome.vue"));
-const PairHostModal = defineAsyncComponent(() => import("./components/PairHostModal.vue"));
-const SettingsDialog = defineAsyncComponent(() => import("./components/SettingsDialog.vue"));
-const SpaceDialog = defineAsyncComponent(() => import("./components/SpaceDialog.vue"));
-const SpaceView = defineAsyncComponent(() => import("./components/SpaceView.vue"));
-const SpaceWelcome = defineAsyncComponent(() => import("./components/SpaceWelcome.vue"));
+const BotsDialog = defineSkeletonAsyncComponent(() => import("./components/BotsDialog.vue"), "modal");
+const BotWelcome = defineSkeletonAsyncComponent(() => import("./components/BotWelcome.vue"), "view");
+const PairHostModal = defineSkeletonAsyncComponent(() => import("./components/PairHostModal.vue"), "modal");
+const SettingsDialog = defineSkeletonAsyncComponent(() => import("./components/SettingsDialog.vue"), "modal");
+const SpaceDialog = defineSkeletonAsyncComponent(() => import("./components/SpaceDialog.vue"), "modal");
+const SpaceView = defineSkeletonAsyncComponent(() => import("./components/SpaceView.vue"), "view");
+const SpaceWelcome = defineSkeletonAsyncComponent(() => import("./components/SpaceWelcome.vue"), "view");
 const FloatingCodeWindow = defineAsyncComponent(() => import("./components/FloatingCodeWindow.vue"));
-const WorkspacePanel = defineAsyncComponent(() => import("./components/WorkspacePanel.vue"));
+const WorkspacePanel = defineSkeletonAsyncComponent(() => import("./components/WorkspacePanel.vue"), "panel");
 
 const settingsMounted = ref(store.settingsOpen);
 const botsMounted = ref(store.botsOpen);
 const spaceDialogMounted = ref(store.spaceDialogOpen);
 const workspaceMounted = ref(store.workspaceOpen);
+const pairModalMounted = ref(remoteState.pairModalOpen);
 watch(() => store.settingsOpen, (open) => { if (open) settingsMounted.value = true; });
 watch(() => store.botsOpen, (open) => { if (open) botsMounted.value = true; });
 watch(() => store.spaceDialogOpen, (open) => { if (open) spaceDialogMounted.value = true; });
 watch(() => store.workspaceOpen, (open) => { if (open) workspaceMounted.value = true; });
+watch(() => remoteState.pairModalOpen, (open) => { if (open) pairModalMounted.value = true; });
 
 async function approvePendingPair(id: string) {
   try {
@@ -332,7 +335,7 @@ onBeforeUnmount(() => {
                 <FloatingCodeWindow v-if="editorDisplayMode === 'floating' && !useNativeEditorWindow" />
               </template>
 
-              <PairHostModal v-model:open="remoteState.pairModalOpen" />
+              <PairHostModal v-if="pairModalMounted" v-model:open="remoteState.pairModalOpen" />
 
               <!-- Global desktop floating approval card for incoming remote pairing requests -->
               <div
