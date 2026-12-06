@@ -603,6 +603,7 @@ export interface Bootstrap {
   version: string;
   platform: string;
   mode: "desktop" | "web";
+  hostname?: string;
   home: string;
   settings: Settings;
   agents: AgentInfo[];

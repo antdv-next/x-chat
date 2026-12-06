@@ -677,6 +677,7 @@ type Bootstrap struct {
 	Version       string      `json:"version"`
 	Platform      string      `json:"platform"`
 	Mode          string      `json:"mode"` // desktop | web
+	Hostname      string      `json:"hostname,omitempty"`
 	Home          string      `json:"home"`
 	Settings      Settings    `json:"settings"`
 	Agents        []AgentInfo `json:"agents"`

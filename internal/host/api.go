@@ -42,10 +42,20 @@ func (a *API) Bootstrap() Bootstrap {
 			spaces = append(spaces, h.decorateSpace(sp))
 		}
 	}
+	hostname := ""
+	if h.remote != nil {
+		hostname = strings.TrimSpace(h.remote.deviceName())
+	}
+	if hostname == "" {
+		if hn, err := os.Hostname(); err == nil {
+			hostname = strings.TrimSuffix(strings.TrimSpace(hn), ".local")
+		}
+	}
 	return Bootstrap{
 		Version:       h.opts.Version,
 		Platform:      runtime.GOOS,
 		Mode:          h.opts.Mode,
+		Hostname:      hostname,
 		Home:          home,
 		Settings:      h.getSettings(),
 		Agents:        agents,

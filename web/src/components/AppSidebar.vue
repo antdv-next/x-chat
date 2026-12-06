@@ -1428,8 +1428,6 @@ async function confirmDeleteSpaceSession() {
       </Tooltip>
     </div>
 
-    <RemoteHostSwitcher />
-
     <!-- ==================== MODE 1: CHAT ==================== -->
     <template v-if="store.navMode === 'chat'">
       <div class="pl-[10px] pr-[14px] pt-[2px] pb-2 flex flex-col gap-[6px]">
@@ -2176,6 +2174,8 @@ async function confirmDeleteSpaceSession() {
         <input id="avatar-file-input" type="file" accept="image/*" hidden @change="onAvatarPick" />
 
         <span class="flex-1" />
+
+        <RemoteHostSwitcher />
 
         <Tooltip :title="`设置 (${isMac ? '⌘' : 'Ctrl'} ,)`" :mouse-enter-delay="0.35">
           <button
