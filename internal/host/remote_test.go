@@ -936,3 +936,36 @@ func TestRemoteRelayDeviceIDBindingAntiHijack(t *testing.T) {
 	}
 	clientWS.Close()
 }
+
+func TestRemoteSelectEndpointsForMode(t *testing.T) {
+	all := []RemoteEndpoint{
+		{Kind: "lan", URL: "ws://192.168.31.195:4319/api/remote/ws", Label: "LAN 1", Priority: 10},
+		{Kind: "lan", URL: "ws://10.0.0.8:4319/api/remote/ws", Label: "LAN 2", Priority: 11},
+		{Kind: "cloudflared", URL: "wss://demo-abc.trycloudflare.com/api/remote/ws", Label: "Tunnel", Priority: 20},
+		{Kind: "custom", URL: "wss://mac.example.com/api/remote/ws", Label: "Custom", Priority: 15},
+		{Kind: "tailscale", URL: "wss://my-mac.tail123.ts.net/api/remote/ws", Label: "TS HTTPS", Priority: 12},
+		{Kind: "tailscale", URL: "ws://100.64.0.1:4319/api/remote/ws", Label: "TS IP", Priority: 13},
+		{Kind: "relay", URL: "wss://relay.example.com/relay/client/dev1", Label: "Relay", Priority: 30},
+	}
+
+	got := selectEndpointsForMode("lan", "", all)
+	if len(got) != 1 || got[0].URL != "ws://192.168.31.195:4319/api/remote/ws" {
+		t.Fatalf("lan default: got %+v", got)
+	}
+	got = selectEndpointsForMode("lan", "10.0.0.8", all)
+	if len(got) != 1 || got[0].URL != "ws://10.0.0.8:4319/api/remote/ws" {
+		t.Fatalf("lan explicit host: got %+v", got)
+	}
+	got = selectEndpointsForMode("cloudflared", "", all)
+	if len(got) != 1 || got[0].Kind != "cloudflared" {
+		t.Fatalf("cloudflared mode: got %+v", got)
+	}
+	got = selectEndpointsForMode("custom", "", all)
+	if len(got) != 2 || got[0].Kind != "custom" || got[1].Kind != "tailscale" {
+		t.Fatalf("custom mode should include custom + wss tailscale only: got %+v", got)
+	}
+	got = selectEndpointsForMode("relay", "", all)
+	if len(got) != 1 || got[0].Kind != "relay" {
+		t.Fatalf("relay mode: got %+v", got)
+	}
+}

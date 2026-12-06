@@ -4,20 +4,28 @@ import {
   CloseOutlined,
   CopyOutlined,
   DeleteOutlined,
+  DownOutlined,
   LinkOutlined,
   PlusOutlined,
   QrcodeOutlined,
   ReloadOutlined,
+  RightOutlined,
   SafetyCertificateOutlined,
   SendOutlined,
 } from "@antdv-next/icons";
-import { Button, Input, Select, Switch, Tag, message } from "antdv-next";
+import { Button, Input, Segmented, Select, Switch, Tag, message } from "antdv-next";
 import QRCode from "qrcode";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "../api";
 import { isRemoteActive } from "../remote/hosts";
 import { refreshRemoteStatus, saveSettings, store } from "../store";
-import type { RemoteSettings, RemoteWebhook, RemoteWebhookPreset, Settings } from "../types";
+import type {
+  RemoteAccessMode,
+  RemoteSettings,
+  RemoteWebhook,
+  RemoteWebhookPreset,
+  Settings,
+} from "../types";
 
 const props = defineProps<{ local: Settings }>();
 const InputPassword = Input.Password;
@@ -27,6 +35,7 @@ const busyTunnel = ref(false);
 const busyToggle = ref(false);
 const testingWebhookId = ref("");
 const qrDataUrl = ref("");
+const advancedOpen = ref(false);
 const nowMs = ref(Date.now());
 let tick: number | null = null;
 
@@ -37,6 +46,8 @@ function ensureRemote(): RemoteSettings {
   if (!props.local.remote) {
     props.local.remote = {
       enabled: false,
+      mode: "lan",
+      lanHost: "",
       deviceName: "",
       listenAddr: "0.0.0.0:4319",
       customUrl: "",
@@ -47,6 +58,9 @@ function ensureRemote(): RemoteSettings {
       webhooks: [],
     };
   }
+  if (!props.local.remote.mode) {
+    props.local.remote.mode = "lan";
+  }
   if (!props.local.remote.webhooks) {
     props.local.remote.webhooks = [];
   }
@@ -55,10 +69,65 @@ function ensureRemote(): RemoteSettings {
 
 const remote = computed(() => ensureRemote());
 
-const activePair = computed(() => status.value?.activePair ?? null);
-const hasSecureEndpoint = computed(() =>
-  (status.value?.endpoints ?? []).some((ep) => ep.url.startsWith("wss://")),
+const modeOptions = [
+  { label: "局域网", value: "lan" },
+  { label: "临时公网", value: "cloudflared" },
+  { label: "自定义 / Tailscale", value: "custom" },
+  { label: "自建 Relay", value: "relay" },
+];
+
+const lanEndpoints = computed(() =>
+  (status.value?.endpoints ?? []).filter((e) => e.kind === "lan"),
 );
+
+const lanHostOptions = computed(() =>
+  lanEndpoints.value.map((ep) => {
+    const host = ep.url.replace(/^ws:\/\//, "").split(":")[0] || ep.url;
+    return { value: host, label: `${host} (${ep.url.replace(/^ws:\/\//, "").replace(/\/api\/remote\/ws$/, "")})` };
+  }),
+);
+
+const detectedTailscaleHTTPS = computed(() =>
+  (status.value?.endpoints ?? []).find((e) => e.kind === "tailscale" && e.url.startsWith("wss://"))?.url ?? "",
+);
+
+const currentModeReady = computed<{ ok: boolean; hint: string; target?: string }>(() => {
+  const m = remote.value.mode ?? "lan";
+  if (m === "lan") {
+    const picked =
+      (remote.value.lanHost && lanEndpoints.value.find((e) => e.url.includes(`://${remote.value.lanHost}:`))) ||
+      lanEndpoints.value[0];
+    if (!picked) return { ok: false, hint: "未检测到本机局域网 IP，请检查 Wi-Fi / 网络连接" };
+    return {
+      ok: true,
+      hint: "同 Wi-Fi 下手机扫码直连本机，无需公网与证书",
+      target: picked.url.replace(/^ws:\/\//, "http://").replace(/\/api\/remote\/ws$/, ""),
+    };
+  }
+  if (m === "cloudflared") {
+    if (status.value?.tunnelStatus === "running" && status.value.tunnelUrl) {
+      return { ok: true, hint: "通过免费 Cloudflare 临时公网加密隧道连接（手机 5G 可用）", target: status.value.tunnelUrl };
+    }
+    return { ok: false, hint: "请先点击上方「启动临时隧道」，等待地址就绪后再生成二维码" };
+  }
+  if (m === "custom") {
+    const raw = (remote.value.customUrl || "").trim();
+    if (raw) return { ok: true, hint: "使用你配置的固定 HTTPS / Tailscale 地址连接", target: raw };
+    if (detectedTailscaleHTTPS.value) {
+      return { ok: true, hint: "已检测到本机 Tailscale HTTPS 地址", target: detectedTailscaleHTTPS.value };
+    }
+    return { ok: false, hint: "请填写你的 HTTPS / Tailscale Serve 域名并点击「应用」" };
+  }
+  // relay
+  const relay = (remote.value.relayUrl || "").trim();
+  if (!relay) return { ok: false, hint: "请填写你的自部署 Relay 地址并点击「应用」" };
+  if (status.value?.relayStatus !== "connected") {
+    return { ok: false, hint: `Relay 尚未就绪（当前状态：${status.value?.relayStatus || "未连接"}）` };
+  }
+  return { ok: true, hint: "通过你的自部署零知识盲转 Relay 连接（手机 5G 可用）", target: relay };
+});
+
+const activePair = computed(() => status.value?.activePair ?? null);
 const pairRemainSec = computed(() => {
   if (!activePair.value) return 0;
   return Math.max(0, Math.ceil((activePair.value.expiresAt - nowMs.value) / 1000));
@@ -96,12 +165,13 @@ onBeforeUnmount(() => {
   if (tick !== null) clearInterval(tick);
 });
 
-async function applyRemoteNow(patch?: Partial<RemoteSettings>) {
+async function applyRemoteNow(patch?: Partial<RemoteSettings>, silent = false) {
   if (patch) Object.assign(remote.value, patch);
   busyToggle.value = true;
   try {
     await saveSettings({ ...props.local, bots: store.settings?.bots ?? [] });
     await refreshRemoteStatus();
+    if (!silent) message.success("远程配置已生效");
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   } finally {
@@ -110,16 +180,27 @@ async function applyRemoteNow(patch?: Partial<RemoteSettings>) {
 }
 
 async function onToggleEnabled(v: boolean) {
-  await applyRemoteNow({ enabled: v });
-  message.success(v ? "已开启端到端加密远程控制" : "已关闭远程控制");
+  await applyRemoteNow({ enabled: v }, true);
+  message.success(v ? "已开启远程控制" : "已关闭远程控制");
+}
+
+async function onModeChange(val: string | number) {
+  const next = val as RemoteAccessMode;
+  remote.value.mode = next;
+  if (next === "lan" && !remote.value.lanHost && lanHostOptions.value.length > 0) {
+    remote.value.lanHost = lanHostOptions.value[0].value;
+  }
+  await applyRemoteNow({ mode: next }, true);
 }
 
 async function startPair() {
+  if (!currentModeReady.value.ok) {
+    message.warning(currentModeReady.value.hint);
+    return;
+  }
   busyPair.value = true;
   try {
-    if (!status.value?.running) {
-      await applyRemoteNow({ enabled: true });
-    }
+    await applyRemoteNow(undefined, true);
     await api.remoteStartPair();
     await refreshRemoteStatus();
   } catch (e) {
@@ -173,10 +254,10 @@ async function toggleTunnel() {
   try {
     if (status.value?.tunnelStatus === "running" || status.value?.tunnelStatus === "starting") {
       await api.remoteStopTunnel();
-      message.info("已停止 Cloudflare 临时隧道");
+      message.info("已停止临时隧道");
     } else {
       if (!status.value?.running) {
-        await applyRemoteNow({ enabled: true });
+        await applyRemoteNow({ enabled: true }, true);
       }
       await api.remoteStartTunnel();
       message.success("正在启动 Cloudflare 临时公网隧道…");
@@ -222,7 +303,7 @@ function addWebhook() {
   const list = remote.value.webhooks ?? [];
   list.push({
     id: `wh-${Date.now().toString(36)}`,
-    name: "我的手机通知",
+    name: "手机通知",
     preset: "bark",
     url: "",
     secret: "",
@@ -257,34 +338,27 @@ function formatTime(ms?: number): string {
 </script>
 
 <template>
-  <div class="flex flex-col gap-4">
+  <div class="flex flex-col gap-3.5">
     <div
       v-if="isViewingRemote"
       class="rounded-[10px] border border-solid border-line bg-hover px-3.5 py-3 text-[12.5px] text-ink-2"
     >
-      当前正在远程控制该桌面端。出于安全原因，远程控制开关、设备配对审批、隧道、Relay 与 Webhook 管理均仅允许在本地桌面端操作。
+      当前正在远程控制该桌面端。远程开关、配对审批、连接方式与设备吊销仅允许在本地桌面端管理。
     </div>
 
-    <div
-      v-else
-      class="rounded-[10px] border border-solid border-line bg-warn-soft px-3.5 py-2.5 text-[12px] text-ink"
-    >
-      <strong>安全提示：</strong>已批准的远程设备可执行终端命令、读写工作区文件并批准 Agent 权限，等价于<strong>完全控制本机</strong>。请仅配对你本人信任的设备，审批时务必核对双端指纹。
-    </div>
-
-    <!-- Master toggle & host identity -->
-    <section class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-3">
+    <!-- Master Switch -->
+    <section class="rounded-[12px] border border-solid border-line bg-hover px-3.5 py-3 flex flex-col gap-2.5">
       <div class="flex items-center justify-between gap-3">
         <div class="min-w-0">
           <div class="flex items-center gap-2">
             <SafetyCertificateOutlined class="text-[14px] text-ink" />
-            <span class="text-[13px] font-semibold text-ink">允许远程端到端加密控制</span>
-            <Tag v-if="status?.running" color="green">运行中 · E2EE</Tag>
-            <Tag v-else-if="remote.enabled && status?.error" color="red">监听异常</Tag>
-            <Tag v-else>已关闭</Tag>
+            <span class="text-[13px] font-semibold text-ink">允许远程控制（E2EE）</span>
+            <Tag v-if="status?.running" color="green" class="!m-0">运行中</Tag>
+            <Tag v-else-if="remote.enabled && status?.error" color="red" class="!m-0">异常</Tag>
+            <Tag v-else class="!m-0">已关闭</Tag>
           </div>
           <div class="text-[11.5px] text-ink-3 mt-0.5">
-            零服务器架构：与本地桌面窗口共存，所有 RPC、流式事件与文件预览均经 X25519 + AES-256-GCM 端到端加密。
+            零服务器端到端加密。已批准的设备等价于完全控制本机，请仅配对本人信任的设备。
           </div>
         </div>
         <Switch
@@ -299,21 +373,24 @@ function formatTime(ms?: number): string {
         {{ status.error }}
       </div>
 
-      <div v-if="status" class="grid grid-cols-2 gap-2 text-[11.5px] pt-1 border-0 border-t border-solid border-line">
+      <div
+        v-if="remote.enabled && status"
+        class="flex items-center justify-between gap-2 text-[11.5px] pt-2 border-0 border-t border-solid border-line"
+      >
         <div class="flex items-center gap-1.5 min-w-0">
-          <span class="text-ink-3 flex-none">本机指纹:</span>
-          <code class="font-mono text-ink truncate">{{ status.fingerprint }}</code>
+          <span class="text-ink-3">本机指纹</span>
+          <code class="font-mono text-ink font-medium">{{ status.fingerprint }}</code>
           <button
             type="button"
             class="border-0 bg-transparent text-ink-3 hover:text-ink cursor-pointer p-0.5"
-            title="复制主机指纹"
+            title="复制本机指纹"
             @click="copyText(status.fingerprint, '已复制本机指纹')"
           >
             <CopyOutlined />
           </button>
         </div>
-        <div class="flex items-center justify-end gap-2 text-ink-3">
-          <span>在线控制端: <strong class="text-ink">{{ status.connectedClients }}</strong></span>
+        <div class="flex items-center gap-2 text-ink-3">
+          <span>在线 <strong class="text-ink">{{ status.connectedClients }}</strong> 台</span>
           <button
             type="button"
             class="border-0 bg-transparent text-ink-3 hover:text-ink cursor-pointer p-0.5"
@@ -324,293 +401,345 @@ function formatTime(ms?: number): string {
           </button>
         </div>
       </div>
-
-      <div class="grid grid-cols-2 gap-2.5">
-        <label class="flex flex-col gap-1">
-          <span class="text-[11.5px] text-ink-3">设备显示名称</span>
-          <Input v-model:value="remote.deviceName" size="small" :placeholder="status?.deviceName || '我的 MacBook'" />
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-[11.5px] text-ink-3">本地监听地址</span>
-          <Input v-model:value="remote.listenAddr" size="small" placeholder="0.0.0.0:4319" />
-        </label>
-      </div>
     </section>
 
-    <!-- Pending pairing approvals -->
-    <section
-      v-if="status?.pendingPairs?.length"
-      class="rounded-[12px] border border-solid border-line bg-warn-soft p-3.5 flex flex-col gap-2.5"
-    >
-      <div class="text-[12.5px] font-semibold text-ink">待确认的远程配对请求</div>
-      <div
-        v-for="p in status.pendingPairs"
-        :key="p.id"
-        class="rounded-[9px] bg-modal border border-solid border-line px-3 py-2 flex items-center justify-between gap-3"
+    <template v-if="remote.enabled && !isViewingRemote">
+      <!-- Pending pairing approvals -->
+      <section
+        v-if="status?.pendingPairs?.length"
+        class="rounded-[12px] border border-solid border-line bg-warn-soft p-3.5 flex flex-col gap-2"
       >
-        <div class="min-w-0">
-          <div class="text-[12.5px] font-medium text-ink truncate">{{ p.name }}</div>
-          <div class="flex items-center gap-2 mt-1 flex-wrap">
-            <span class="px-2 py-0.5 rounded-[6px] bg-warn-soft font-mono text-[12px] font-semibold tracking-[0.06em] text-ink">
+        <div class="text-[12.5px] font-semibold text-ink">待确认的配对请求</div>
+        <div
+          v-for="p in status.pendingPairs"
+          :key="p.id"
+          class="rounded-[9px] bg-modal border border-solid border-line px-3 py-2 flex items-center justify-between gap-3"
+        >
+          <div class="min-w-0">
+            <div class="text-[12.5px] font-medium text-ink truncate">{{ p.name }}</div>
+            <div class="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[6px] bg-warn-soft font-mono text-[12px] font-semibold tracking-[0.06em] text-ink">
               指纹 {{ p.fingerprint }}
-            </span>
-            <span class="text-[11px] text-ink-3 font-mono">{{ p.remoteAddr || "remote" }}</span>
+            </div>
           </div>
-        </div>
-        <div class="flex items-center gap-1.5 flex-none">
-          <Button size="small" type="primary" :disabled="isViewingRemote" @click="approvePair(p.id)">
-            <template #icon><CheckOutlined /></template>
-            批准
-          </Button>
-          <Button size="small" danger :disabled="isViewingRemote" @click="rejectPair(p.id)">
-            <template #icon><CloseOutlined /></template>
-            拒绝
-          </Button>
-        </div>
-      </div>
-    </section>
-
-    <!-- Pairing QR & code -->
-    <section
-      v-if="!isViewingRemote"
-      class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-3"
-    >
-      <div class="flex items-center justify-between gap-2">
-        <div>
-          <div class="text-[13px] font-semibold text-ink">配对新设备（Web / PWA / 手机）</div>
-          <div class="text-[11.5px] text-ink-3">生成一次性配对码与二维码，手机扫码后仍需在本机点一次“批准”。</div>
-        </div>
-        <div class="flex items-center gap-1.5">
-          <Button v-if="activePair" size="small" @click="cancelPair">失效配对码</Button>
-          <Button size="small" type="primary" :loading="busyPair" @click="startPair">
-            <template #icon><QrcodeOutlined /></template>
-            {{ activePair ? "刷新配对码" : "生成配对码" }}
-          </Button>
-        </div>
-      </div>
-
-      <div
-        v-if="!hasSecureEndpoint"
-        class="rounded-[9px] border border-solid border-line bg-modal px-3 py-2 text-[12px] text-ink-2 flex items-center justify-between gap-2 flex-wrap"
-      >
-        <div class="min-w-0 flex-1">
-          <strong class="text-ink">局域网直连模式：</strong>同 Wi-Fi 下手机扫码会直接打开本机内置的加密控制页，无需公网隧道即可连接；出门用 5G 时再开启下方临时公网或 Relay。
-        </div>
-        <Button size="small" :loading="busyTunnel" @click="toggleTunnel">
-          开启公网隧道
-        </Button>
-      </div>
-
-      <div v-if="activePair && pairRemainSec > 0" class="flex flex-wrap items-center gap-4 pt-1">
-        <div
-          v-if="qrDataUrl"
-          class="p-2 rounded-[10px] border border-solid border-line flex-none"
-          style="background: #ffffff"
-        >
-          <img :src="qrDataUrl" alt="配对二维码" class="block w-[196px] h-[196px]" />
-        </div>
-        <div class="flex-1 min-w-[200px] flex flex-col gap-2">
-          <div class="flex items-center gap-2">
-            <span class="text-[11.5px] text-ink-3">配对码</span>
-            <code class="text-[18px] font-mono font-bold tracking-[0.08em] text-ink">{{ activePair.code }}</code>
-            <Tag>{{ Math.floor(pairRemainSec / 60) }}:{{ String(pairRemainSec % 60).padStart(2, "0") }}</Tag>
-          </div>
-          <div class="text-[11.5px] text-ink-3">
-            已包含 {{ status?.endpoints?.length ?? 0 }} 条候选路由（优先局域网 / Tailscale，自动回退隧道或中继）。
-          </div>
-          <div class="flex flex-wrap gap-2">
-            <Button size="small" @click="copyText(activePair.shareUrl || activePair.payload, '已复制配对链接')">
-              <template #icon><LinkOutlined /></template>
-              复制配对链接
+          <div class="flex items-center gap-1.5 flex-none">
+            <Button size="small" type="primary" @click="approvePair(p.id)">
+              <template #icon><CheckOutlined /></template>
+              批准
             </Button>
-            <Button size="small" @click="copyText(activePair.payload, '已复制配对载荷')">
-              <template #icon><CopyOutlined /></template>
-              复制配对载荷
+            <Button size="small" danger @click="rejectPair(p.id)">
+              <template #icon><CloseOutlined /></template>
+              拒绝
             </Button>
           </div>
         </div>
-      </div>
-    </section>
+      </section>
 
-    <!-- Network channels (LAN / Tailscale / cloudflared / custom / self-hosted relay) -->
-    <section class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-3">
-      <div class="flex items-center justify-between gap-2">
-        <div>
-          <div class="text-[13px] font-semibold text-ink">零成本穿透与网络通道</div>
-          <div class="text-[11.5px] text-ink-3">
-            自动识别局域网与 Tailscale；无公网 IP 时可一键启用免费 Cloudflare 临时隧道或填自部署 Relay。
-          </div>
-        </div>
-        <Button
-          size="small"
-          :type="status?.tunnelStatus === 'running' ? 'default' : 'primary'"
-          :loading="busyTunnel"
-          :disabled="isViewingRemote"
-          @click="toggleTunnel"
-        >
-          {{
-            status?.tunnelStatus === "running" || status?.tunnelStatus === "starting"
-              ? "停止临时隧道"
-              : "一键开启临时公网"
-          }}
-        </Button>
-      </div>
-
-      <div v-if="status?.tunnelStatus && status.tunnelStatus !== 'off'" class="text-[12px] flex items-center gap-2 flex-wrap">
-        <Tag :color="status.tunnelStatus === 'running' ? 'green' : status.tunnelStatus === 'error' ? 'red' : 'blue'">
-          Cloudflare 隧道: {{ status.tunnelStatus === "running" ? "已就绪" : status.tunnelStatus === "starting" ? "启动中…" : "错误" }}
-        </Tag>
-        <code v-if="status.tunnelUrl" class="font-mono text-ink text-[11.5px]">{{ status.tunnelUrl }}</code>
-        <button
-          v-if="status.tunnelUrl"
-          type="button"
-          class="border-0 bg-transparent text-ink-3 hover:text-ink cursor-pointer p-0.5"
-          @click="copyText(status.tunnelUrl, '已复制临时公网地址')"
-        >
-          <CopyOutlined />
-        </button>
-        <span v-if="status.tunnelError" class="text-err text-[11.5px]">{{ status.tunnelError }}</span>
-      </div>
-
-      <div v-if="status?.endpoints?.length" class="flex flex-col gap-1">
-        <div class="text-[11px] text-ink-3">当前可用连接路由（控制端将按顺序自动探测与回退）：</div>
-        <div
-          v-for="ep in status.endpoints"
-          :key="ep.url"
-          class="flex items-center justify-between gap-2 rounded-[7px] bg-modal border border-solid border-line px-2.5 py-1.5 text-[11.5px]"
-        >
-          <div class="flex items-center gap-2 min-w-0">
-            <Tag class="!m-0">{{ ep.kind }}</Tag>
-            <span class="text-ink truncate">{{ ep.label }}</span>
-          </div>
-          <code class="font-mono text-ink-3 truncate max-w-[260px]">{{ ep.url }}</code>
-        </div>
-      </div>
-
-      <div class="grid grid-cols-1 gap-2.5 pt-1 border-0 border-t border-solid border-line">
-        <label class="flex flex-col gap-1">
-          <span class="text-[11.5px] text-ink-3">托管 Web/PWA 控制端地址（留空默认 https://antdv-next.github.io/x-chat）</span>
-          <Input v-model:value="remote.webAppUrl" size="small" placeholder="https://antdv-next.github.io/x-chat" />
-        </label>
-        <label class="flex flex-col gap-1">
-          <span class="text-[11.5px] text-ink-3">自定义固定公网地址（可选，如 Cloudflare Named Tunnel / frp / Tailscale Serve）</span>
-          <Input v-model:value="remote.customUrl" size="small" placeholder="https://mac.example.com" />
-        </label>
-        <div class="grid grid-cols-2 gap-2.5">
-          <label class="flex flex-col gap-1">
-            <span class="text-[11.5px] text-ink-3">
-              自部署盲转 Relay 地址（可选）
-              <Tag v-if="status?.relayStatus && status.relayStatus !== 'off'" class="!ml-1">
-                {{ status.relayStatus }}
-              </Tag>
-            </span>
-            <Input v-model:value="remote.relayUrl" size="small" placeholder="wss://x-chat-relay.yourname.workers.dev" />
-          </label>
-          <label class="flex flex-col gap-1">
-            <span class="text-[11.5px] text-ink-3">Relay 访问令牌（可选）</span>
-            <InputPassword v-model:value="remote.relayToken" size="small" placeholder="RELAY_TOKEN" />
-          </label>
-        </div>
-        <div v-if="status?.relayError" class="text-[11.5px] text-err">Relay 错误：{{ status.relayError }}</div>
-      </div>
-    </section>
-
-    <!-- Authorized devices -->
-    <section class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-2.5">
-      <div class="text-[13px] font-semibold text-ink">已授权远程设备 ({{ status?.authorizedClients?.length ?? 0 }})</div>
-      <div v-if="!status?.authorizedClients?.length" class="text-[12px] text-ink-3">
-        暂无已授权设备。生成配对码后使用手机或浏览器扫码即可配对。
-      </div>
-      <div
-        v-for="c in status?.authorizedClients ?? []"
-        :key="c.pubKey"
-        class="rounded-[9px] bg-modal border border-solid border-line px-3 py-2 flex items-center justify-between gap-2"
-      >
-        <div class="min-w-0">
-          <div class="flex items-center gap-2">
-            <span class="w-2 h-2 rounded-full flex-none" :class="c.online ? 'bg-ok' : 'bg-ink-3 opacity-40'" />
-            <span class="text-[12.5px] font-medium text-ink truncate">{{ c.name }}</span>
-            <code class="text-[11px] font-mono text-ink-3">{{ c.fingerprint }}</code>
-          </div>
-          <div class="text-[11px] text-ink-3 mt-0.5">
-            配对于 {{ formatTime(c.pairedAt) }}
-            <span v-if="c.lastSeenAt"> · 最近活跃 {{ formatTime(c.lastSeenAt) }}</span>
-          </div>
-        </div>
-        <Button size="small" danger :disabled="isViewingRemote" @click="revokeClient(c.pubKey, c.name)">
-          吊销
-        </Button>
-      </div>
-    </section>
-
-    <!-- Zero-server approval webhooks -->
-    <section class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-2.5">
-      <div class="flex items-center justify-between gap-2">
-        <div>
-          <div class="text-[13px] font-semibold text-ink">手机审批通知 Webhook（零服务器）</div>
-          <div class="text-[11.5px] text-ink-3">
-            Agent 等待权限确认或任务完成时，桌面端直接推到你的 Bark / 飞书 / Telegram / ntfy，默认脱敏不发命令原文。
-          </div>
-        </div>
-        <Button size="small" @click="addWebhook">
-          <template #icon><PlusOutlined /></template>
-          添加通道
-        </Button>
-      </div>
-
-      <div
-        v-for="(wh, idx) in remote.webhooks ?? []"
-        :key="wh.id"
-        class="rounded-[9px] bg-modal border border-solid border-line p-3 flex flex-col gap-2"
-      >
-        <div class="flex items-center gap-2">
-          <Select
-            v-model:value="wh.preset"
+      <!-- Step 1: Choose Connection Mode -->
+      <section class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-3">
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="text-[13px] font-semibold text-ink">1. 选择连接方式</div>
+          <Segmented
+            :value="remote.mode || 'lan'"
             size="small"
-            class="w-[140px] flex-none"
-            :options="webhookPresetOptions"
+            :options="modeOptions"
+            @change="onModeChange"
           />
-          <Input v-model:value="wh.name" size="small" class="flex-1" placeholder="备注名称" />
-          <Switch v-model:checked="wh.enabled" size="small" />
-          <Button
-            size="small"
-            :loading="testingWebhookId === wh.id"
-            :disabled="!wh.url"
-            @click="testWebhook(wh)"
+        </div>
+
+        <!-- Mode: LAN -->
+        <div v-if="(remote.mode || 'lan') === 'lan'" class="flex flex-col gap-2">
+          <div class="flex items-center gap-2">
+            <span class="text-[12px] text-ink-3 flex-none">局域网网卡</span>
+            <Select
+              v-if="lanHostOptions.length > 0"
+              :value="remote.lanHost || lanHostOptions[0]?.value"
+              size="small"
+              class="flex-1"
+              placeholder="选择局域网 IP"
+              :options="lanHostOptions"
+              @change="(v) => applyRemoteNow({ lanHost: String(v ?? '') }, true)"
+            />
+            <span v-else class="text-[12px] text-err">未检测到局域网 IP</span>
+          </div>
+          <div class="text-[11.5px] text-ink-3">
+            手机连同一 Wi-Fi 即可扫码直连本机，零公网依赖、零证书警告，数据同样端到端加密。
+          </div>
+        </div>
+
+        <!-- Mode: Cloudflare Quick Tunnel -->
+        <div v-else-if="remote.mode === 'cloudflared'" class="flex flex-col gap-2">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-2 min-w-0">
+              <Tag
+                :color="
+                  status?.tunnelStatus === 'running'
+                    ? 'green'
+                    : status?.tunnelStatus === 'error'
+                      ? 'red'
+                      : status?.tunnelStatus === 'starting'
+                        ? 'blue'
+                        : 'default'
+                "
+                class="!m-0"
+              >
+                {{
+                  status?.tunnelStatus === "running"
+                    ? "隧道已就绪"
+                    : status?.tunnelStatus === "starting"
+                      ? "正在启动…"
+                      : status?.tunnelStatus === "error"
+                        ? "启动失败"
+                        : "未启动"
+                }}
+              </Tag>
+              <code v-if="status?.tunnelUrl" class="font-mono text-[11.5px] text-ink truncate">
+                {{ status.tunnelUrl }}
+              </code>
+            </div>
+            <Button
+              size="small"
+              :type="status?.tunnelStatus === 'running' ? 'default' : 'primary'"
+              :loading="busyTunnel"
+              @click="toggleTunnel"
+            >
+              {{ status?.tunnelStatus === "running" || status?.tunnelStatus === "starting" ? "停止隧道" : "启动临时隧道" }}
+            </Button>
+          </div>
+          <div v-if="status?.tunnelError" class="text-[11.5px] text-err">{{ status.tunnelError }}</div>
+          <div v-else class="text-[11.5px] text-ink-3">
+            无需注册账号，生成免费临时公网 HTTPS 地址（需本机安装 <code class="font-mono">cloudflared</code>）。
+          </div>
+        </div>
+
+        <!-- Mode: Custom HTTPS / Tailscale -->
+        <div v-else-if="remote.mode === 'custom'" class="flex flex-col gap-2">
+          <div class="flex items-center gap-2">
+            <Input
+              v-model:value="remote.customUrl"
+              size="small"
+              class="flex-1"
+              placeholder="例如 https://my-mac.tail1234.ts.net 或 https://mac.example.com"
+            />
+            <Button size="small" type="primary" :loading="busyToggle" @click="applyRemoteNow()">应用</Button>
+          </div>
+          <div v-if="detectedTailscaleHTTPS" class="flex items-center gap-2 text-[11.5px] text-ink-2">
+            <span>检测到本机 Tailscale HTTPS：</span>
+            <button
+              type="button"
+              class="border-0 bg-transparent p-0 text-ink underline cursor-pointer font-mono text-[11.5px]"
+              @click="applyRemoteNow({ customUrl: detectedTailscaleHTTPS.replace(/^wss:\/\//, 'https://').replace(/\/api\/remote\/ws$/, '') })"
+            >
+              一键填入
+            </button>
+          </div>
+          <div v-else class="text-[11.5px] text-ink-3">
+            填入你自己的固定公网 HTTPS 地址（Tailscale Serve、Cloudflare Named Tunnel、frp 或 Caddy 反代）。
+          </div>
+        </div>
+
+        <!-- Mode: Self-hosted Relay -->
+        <div v-else class="flex flex-col gap-2">
+          <div class="grid grid-cols-2 gap-2">
+            <Input
+              v-model:value="remote.relayUrl"
+              size="small"
+              placeholder="wss://x-chat-relay.xxx.workers.dev"
+            />
+            <InputPassword v-model:value="remote.relayToken" size="small" placeholder="访问令牌（可选）" />
+          </div>
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2 text-[11.5px]">
+              <Tag
+                :color="
+                  status?.relayStatus === 'connected'
+                    ? 'green'
+                    : status?.relayStatus === 'error'
+                      ? 'red'
+                      : 'default'
+                "
+                class="!m-0"
+              >
+                {{ status?.relayStatus === "connected" ? "Relay 已连接" : status?.relayStatus || "未连接" }}
+              </Tag>
+              <span v-if="status?.relayError" class="text-err truncate">{{ status.relayError }}</span>
+            </div>
+            <Button size="small" type="primary" :loading="busyToggle" @click="applyRemoteNow()">连接 Relay</Button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Step 2: Pair New Device -->
+      <section class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-3">
+        <div class="flex items-center justify-between gap-2">
+          <div class="min-w-0">
+            <div class="text-[13px] font-semibold text-ink">2. 扫码配对设备</div>
+            <div class="text-[11.5px] text-ink-3 truncate mt-0.5">
+              <span v-if="currentModeReady.ok && currentModeReady.target">
+                当前入口：<code class="font-mono text-ink-2">{{ currentModeReady.target }}</code>
+              </span>
+              <span v-else class="text-warn">{{ currentModeReady.hint }}</span>
+            </div>
+          </div>
+          <div class="flex items-center gap-1.5 flex-none">
+            <Button v-if="activePair" size="small" @click="cancelPair">关闭</Button>
+            <Button
+              size="small"
+              type="primary"
+              :loading="busyPair"
+              :disabled="!currentModeReady.ok"
+              @click="startPair"
+            >
+              <template #icon><QrcodeOutlined /></template>
+              {{ activePair ? "刷新二维码" : "生成配对二维码" }}
+            </Button>
+          </div>
+        </div>
+
+        <div v-if="activePair && pairRemainSec > 0" class="flex flex-wrap items-center gap-4 pt-1">
+          <div
+            v-if="qrDataUrl"
+            class="p-2 rounded-[10px] border border-solid border-line flex-none"
+            style="background: #ffffff"
           >
-            <template #icon><SendOutlined /></template>
-            测试
-          </Button>
-          <Button size="small" danger type="text" @click="removeWebhook(idx)">
-            <template #icon><DeleteOutlined /></template>
-          </Button>
+            <img :src="qrDataUrl" alt="配对二维码" class="block w-[196px] h-[196px]" />
+          </div>
+          <div class="flex-1 min-w-[190px] flex flex-col gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-[11.5px] text-ink-3">一次性配对码</span>
+              <code class="text-[18px] font-mono font-bold tracking-[0.08em] text-ink">{{ activePair.code }}</code>
+              <Tag class="!m-0">{{ Math.floor(pairRemainSec / 60) }}:{{ String(pairRemainSec % 60).padStart(2, "0") }}</Tag>
+            </div>
+            <div class="text-[11.5px] text-ink-3">
+              手机扫码打开页面点击「配对并连接」，再回到本机点击「批准」即可。
+            </div>
+            <div class="flex flex-wrap gap-2">
+              <Button size="small" @click="copyText(activePair.shareUrl || activePair.payload, '已复制配对链接')">
+                <template #icon><LinkOutlined /></template>
+                复制配对链接
+              </Button>
+              <Button size="small" @click="copyText(activePair.code, '已复制配对码')">
+                <template #icon><CopyOutlined /></template>
+                复制配对码
+              </Button>
+            </div>
+          </div>
         </div>
-        <Input
-          v-model:value="wh.url"
-          size="small"
-          :placeholder="presetMeta(wh.preset).placeholder"
-        />
-        <Input
-          v-if="presetMeta(wh.preset).secretHint"
-          v-model:value="wh.secret"
-          size="small"
-          :placeholder="presetMeta(wh.preset).secretHint"
-        />
-        <div class="flex flex-wrap items-center gap-4 text-[11.5px] text-ink-2 pt-0.5">
-          <label class="flex items-center gap-1.5 cursor-pointer">
-            <Switch v-model:checked="wh.onNeedYou" size="small" />
-            <span>等待权限审批</span>
-          </label>
-          <label class="flex items-center gap-1.5 cursor-pointer">
-            <Switch v-model:checked="wh.onTurnDone" size="small" />
-            <span>任务完成</span>
-          </label>
-          <label class="flex items-center gap-1.5 cursor-pointer">
-            <Switch v-model:checked="wh.includeDetails" size="small" />
-            <span>包含会话与操作摘要（默认脱敏）</span>
-          </label>
+      </section>
+
+      <!-- Step 3: Authorized Devices -->
+      <section class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-2">
+        <div class="text-[13px] font-semibold text-ink">已授权设备 ({{ status?.authorizedClients?.length ?? 0 }})</div>
+        <div v-if="!status?.authorizedClients?.length" class="text-[12px] text-ink-3">
+          暂无已配对设备。
         </div>
-      </div>
-    </section>
+        <div
+          v-for="c in status?.authorizedClients ?? []"
+          :key="c.pubKey"
+          class="rounded-[9px] bg-modal border border-solid border-line px-3 py-2 flex items-center justify-between gap-2"
+        >
+          <div class="min-w-0">
+            <div class="flex items-center gap-2">
+              <span class="w-2 h-2 rounded-full flex-none" :class="c.online ? 'bg-ok' : 'bg-ink-3 opacity-40'" />
+              <span class="text-[12.5px] font-medium text-ink truncate">{{ c.name }}</span>
+              <code class="text-[11px] font-mono text-ink-3">{{ c.fingerprint }}</code>
+            </div>
+            <div class="text-[11px] text-ink-3 mt-0.5">
+              配对于 {{ formatTime(c.pairedAt) }}
+              <span v-if="c.lastSeenAt"> · 最近活跃 {{ formatTime(c.lastSeenAt) }}</span>
+            </div>
+          </div>
+          <Button size="small" danger @click="revokeClient(c.pubKey, c.name)">吊销</Button>
+        </div>
+      </section>
+
+      <!-- Collapsible Advanced & Notifications -->
+      <section class="rounded-[12px] border border-solid border-line bg-hover overflow-hidden">
+        <button
+          type="button"
+          class="w-full px-3.5 py-2.5 border-0 bg-transparent flex items-center justify-between text-left cursor-pointer text-[12.5px] font-medium text-ink-2 hover:text-ink"
+          @click="advancedOpen = !advancedOpen"
+        >
+          <span class="flex items-center gap-1.5">
+            <DownOutlined v-if="advancedOpen" class="text-[10px]" />
+            <RightOutlined v-else class="text-[10px]" />
+            高级设置与审批通知（设备名、端口、Webhook）
+          </span>
+          <Tag v-if="(remote.webhooks?.length ?? 0) > 0" class="!m-0">{{ remote.webhooks?.length }} 个通知</Tag>
+        </button>
+
+        <div v-if="advancedOpen" class="px-3.5 pb-3.5 pt-2 border-0 border-t border-solid border-line flex flex-col gap-3">
+          <div class="grid grid-cols-2 gap-2.5">
+            <label class="flex flex-col gap-1">
+              <span class="text-[11.5px] text-ink-3">设备显示名称</span>
+              <Input v-model:value="remote.deviceName" size="small" :placeholder="status?.deviceName || '我的电脑'" />
+            </label>
+            <label class="flex flex-col gap-1">
+              <span class="text-[11.5px] text-ink-3">本地监听地址</span>
+              <Input v-model:value="remote.listenAddr" size="small" placeholder="0.0.0.0:4319" />
+            </label>
+          </div>
+
+          <label class="flex flex-col gap-1">
+            <span class="text-[11.5px] text-ink-3">公网控制端 Web/PWA 地址（留空默认 https://antdv-next.github.io/x-chat）</span>
+            <Input v-model:value="remote.webAppUrl" size="small" placeholder="https://antdv-next.github.io/x-chat" />
+          </label>
+
+          <div class="flex flex-col gap-2 pt-1 border-0 border-t border-solid border-line">
+            <div class="flex items-center justify-between gap-2">
+              <div class="text-[12px] font-semibold text-ink">手机审批通知 Webhook（Bark / 飞书 / Telegram / ntfy）</div>
+              <Button size="small" @click="addWebhook">
+                <template #icon><PlusOutlined /></template>
+                添加
+              </Button>
+            </div>
+
+            <div
+              v-for="(wh, idx) in remote.webhooks ?? []"
+              :key="wh.id"
+              class="rounded-[9px] bg-modal border border-solid border-line p-2.5 flex flex-col gap-2"
+            >
+              <div class="flex items-center gap-2">
+                <Select
+                  v-model:value="wh.preset"
+                  size="small"
+                  class="w-[130px] flex-none"
+                  :options="webhookPresetOptions"
+                />
+                <Input v-model:value="wh.name" size="small" class="flex-1" placeholder="备注名称" />
+                <Switch v-model:checked="wh.enabled" size="small" />
+                <Button size="small" :loading="testingWebhookId === wh.id" :disabled="!wh.url" @click="testWebhook(wh)">
+                  <template #icon><SendOutlined /></template>
+                  测试
+                </Button>
+                <Button size="small" danger type="text" @click="removeWebhook(idx)">
+                  <template #icon><DeleteOutlined /></template>
+                </Button>
+              </div>
+              <Input v-model:value="wh.url" size="small" :placeholder="presetMeta(wh.preset).placeholder" />
+              <Input
+                v-if="presetMeta(wh.preset).secretHint"
+                v-model:value="wh.secret"
+                size="small"
+                :placeholder="presetMeta(wh.preset).secretHint"
+              />
+              <div class="flex flex-wrap items-center gap-4 text-[11.5px] text-ink-2">
+                <label class="flex items-center gap-1.5 cursor-pointer">
+                  <Switch v-model:checked="wh.onNeedYou" size="small" />
+                  <span>等待权限审批</span>
+                </label>
+                <label class="flex items-center gap-1.5 cursor-pointer">
+                  <Switch v-model:checked="wh.onTurnDone" size="small" />
+                  <span>任务完成</span>
+                </label>
+                <label class="flex items-center gap-1.5 cursor-pointer">
+                  <Switch v-model:checked="wh.includeDetails" size="small" />
+                  <span>包含详情（默认脱敏）</span>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </template>
   </div>
 </template>

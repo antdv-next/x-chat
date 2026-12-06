@@ -29,9 +29,11 @@ type Settings struct {
 // RemoteSettings configures zero-server E2EE remote control on this host.
 type RemoteSettings struct {
 	Enabled            bool            `json:"enabled"`
+	Mode               string          `json:"mode,omitempty"`    // lan | cloudflared | custom | relay
+	LanHost            string          `json:"lanHost,omitempty"` // optional explicit LAN IP when host has multiple NICs
 	DeviceName         string          `json:"deviceName,omitempty"`
 	ListenAddr         string          `json:"listenAddr,omitempty"` // default 0.0.0.0:4319
-	CustomURL          string          `json:"customUrl,omitempty"`  // user reverse proxy / named tunnel
+	CustomURL          string          `json:"customUrl,omitempty"`  // user reverse proxy / named tunnel / tailscale serve
 	RelayURL           string          `json:"relayUrl,omitempty"`   // optional self-hosted relay (wss://...)
 	RelayToken         string          `json:"relayToken,omitempty"`
 	CloudflaredEnabled bool            `json:"cloudflaredEnabled,omitempty"`

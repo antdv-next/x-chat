@@ -301,8 +301,6 @@ func (rm *RemoteManager) ApplySettings(s RemoteSettings) {
 	}
 	if wantTunnel && !hasTunnel {
 		_, _ = rm.StartTunnel()
-	} else if !wantTunnel && hasTunnel {
-		rm.stopTunnel()
 	}
 	rm.broadcastStatus()
 }
@@ -606,8 +604,64 @@ func compactEndpointsForQR(endpoints []RemoteEndpoint) []RemoteEndpoint {
 	return chosen
 }
 
+// selectEndpointsForMode filters endpoints strictly according to the user's chosen
+// remote access mode (lan | cloudflared | custom | relay). When mode is empty,
+// falls back to compact auto-selection.
+func selectEndpointsForMode(mode, lanHost string, endpoints []RemoteEndpoint) []RemoteEndpoint {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	lanHost = strings.TrimSpace(lanHost)
+	compact := func(ep RemoteEndpoint) RemoteEndpoint {
+		return RemoteEndpoint{Kind: ep.Kind, URL: ep.URL, Priority: ep.Priority}
+	}
+	switch mode {
+	case "lan":
+		var lans []RemoteEndpoint
+		for _, ep := range endpoints {
+			if ep.Kind != "lan" {
+				continue
+			}
+			if lanHost != "" && strings.Contains(ep.URL, "://"+lanHost+":") {
+				return []RemoteEndpoint{compact(ep)}
+			}
+			lans = append(lans, compact(ep))
+		}
+		if len(lans) > 0 {
+			return lans[:1]
+		}
+		return nil
+	case "cloudflared":
+		for _, ep := range endpoints {
+			if ep.Kind == "cloudflared" {
+				return []RemoteEndpoint{compact(ep)}
+			}
+		}
+		return nil
+	case "custom":
+		var out []RemoteEndpoint
+		for _, ep := range endpoints {
+			if ep.Kind == "custom" || (ep.Kind == "tailscale" && strings.HasPrefix(ep.URL, "wss://")) {
+				out = append(out, compact(ep))
+			}
+		}
+		return out
+	case "relay":
+		for _, ep := range endpoints {
+			if ep.Kind == "relay" {
+				return []RemoteEndpoint{compact(ep)}
+			}
+		}
+		return nil
+	default:
+		return compactEndpointsForQR(endpoints)
+	}
+}
+
 func (rm *RemoteManager) buildPairSessionLocked(ap *activePairEntry, endpoints []RemoteEndpoint) *ActivePairSession {
-	qrEndpoints := compactEndpointsForQR(endpoints)
+	rs := rm.h.getSettings().Remote
+	qrEndpoints := selectEndpointsForMode(rs.Mode, rs.LanHost, endpoints)
+	if len(qrEndpoints) == 0 {
+		qrEndpoints = compactEndpointsForQR(endpoints)
+	}
 	pp := pairPayload{
 		Version:    1,
 		DeviceID:   rm.deviceID,
@@ -630,18 +684,15 @@ func (rm *RemoteManager) buildPairSessionLocked(ap *activePairEntry, endpoints [
 		}
 	}
 
-	customWebApp := strings.TrimRight(strings.TrimSpace(rm.h.getSettings().Remote.WebAppURL), "/")
 	var base string
-	if hasWSS {
+	if rs.Mode == "lan" && lanBase != "" {
+		base = lanBase
+	} else if hasWSS {
 		base = rm.webAppBaseURL()
 	} else if lanBase != "" {
-		// Pure LAN mode: point QR directly at this desktop's embedded remote-web UI
-		// so same-Wi-Fi phones connect over E2EE WebSocket with zero external tunnels.
 		base = lanBase
-	} else if customWebApp != "" {
-		base = customWebApp
 	} else {
-		base = defaultRemoteWebAppURL
+		base = rm.webAppBaseURL()
 	}
 	shareURL := base + "/?pair=" + encoded
 	return &ActivePairSession{

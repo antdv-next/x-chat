@@ -339,8 +339,12 @@ export interface RemoteWebhook {
   includeDetails?: boolean;
 }
 
+export type RemoteAccessMode = "lan" | "cloudflared" | "custom" | "relay";
+
 export interface RemoteSettings {
   enabled: boolean;
+  mode?: RemoteAccessMode;
+  lanHost?: string;
   deviceName?: string;
   listenAddr?: string;
   customUrl?: string;
