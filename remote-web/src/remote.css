@@ -15,6 +15,8 @@ body,
   background: var(--bg);
   color: var(--text);
   font-family: var(--font);
+  touch-action: manipulation;
+  -webkit-text-size-adjust: 100%;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -81,5 +83,18 @@ body,
     inset: 0 auto 0 0;
     z-index: 60;
     box-shadow: var(--shadow-pop);
+  }
+}
+
+/* Prevent iOS Safari / mobile browser auto-zoom when focusing inputs (<16px triggers zoom). */
+@media (max-width: 860px), (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select,
+  [contenteditable="true"],
+  .ant-input,
+  .ant-input-affix-wrapper > input.ant-input,
+  .ant-select-selection-search-input {
+    font-size: 16px !important;
   }
 }

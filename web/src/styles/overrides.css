@@ -1657,3 +1657,20 @@
   will-change: height, opacity;
   overflow-anchor: none;
 }
+
+/* Prevent iOS Safari / mobile browser auto-zoom when focusing inputs (<16px triggers zoom). */
+@media (max-width: 768px), (pointer: coarse) {
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+  textarea,
+  select,
+  [contenteditable="true"],
+  .ant-input,
+  .ant-input-affix-wrapper > input.ant-input,
+  .ant-select-selection-search-input,
+  .xc-sender textarea,
+  .xc-sender .ant-input,
+  .xc-sender .antd-sender-input-slot,
+  .xc-sender .antd-sender-input-slot .ProseMirror {
+    font-size: 16px !important;
+  }
+}
