@@ -676,21 +676,31 @@ const activeNav = computed(() => {
     centered
     @cancel="emit('update:open', false)"
   >
-    <div class="flex h-[min(74dvh,580px)] min-h-[460px] w-full overflow-hidden">
-      <!-- Left Navigation Sidebar -->
-      <aside class="w-[180px] flex-none bg-hover border-0 border-r border-solid border-line flex flex-col p-3 select-none">
-        <div class="px-2 pt-0.5 pb-2.5 text-[13.5px] font-semibold text-ink tracking-[-0.01em]">设置</div>
+    <div class="flex flex-col md:flex-row h-[min(88dvh,640px)] md:h-[min(74dvh,580px)] min-h-0 md:min-h-[460px] w-full overflow-hidden">
+      <!-- Left Navigation Sidebar (horizontal pill bar on mobile) -->
+      <aside class="w-full md:w-[180px] flex-none bg-hover border-0 border-b md:border-b-0 md:border-r border-solid border-line flex flex-col p-2.5 md:p-3 select-none">
+        <div class="px-1.5 md:px-2 pt-0.5 pb-2 md:pb-2.5 flex items-center justify-between gap-2">
+          <span class="text-[13.5px] font-semibold text-ink tracking-[-0.01em]">设置</span>
+          <button
+            type="button"
+            class="md:hidden inline-grid place-items-center w-7 h-7 border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer flex-none transition-colors hover:bg-active hover:text-ink"
+            aria-label="关闭设置"
+            @click="emit('update:open', false)"
+          >
+            <CloseOutlined class="text-[13px]" />
+          </button>
+        </div>
 
-        <nav class="flex-1 min-h-0 overflow-y-auto flex flex-col gap-3.5" aria-label="设置分类">
-          <div v-for="group in navGroups" :key="group.label" class="flex flex-col gap-0.5">
-            <div class="px-2 pb-1 text-[10.5px] fw-560 text-ink-3 uppercase tracking-[0.04em]">
+        <nav class="flex-1 min-h-0 overflow-x-auto md:overflow-x-visible md:overflow-y-auto flex flex-row md:flex-col gap-1.5 md:gap-3.5 pb-0.5 md:pb-0" aria-label="设置分类">
+          <div v-for="group in navGroups" :key="group.label" class="flex flex-row md:flex-col gap-1 md:gap-0.5 flex-none">
+            <div class="hidden md:block px-2 pb-1 text-[10.5px] fw-560 text-ink-3 uppercase tracking-[0.04em]">
               {{ group.label }}
             </div>
             <button
               v-for="item in group.items"
               :key="item.key"
               type="button"
-              class="w-full h-[32px] px-2.5 border-0 rounded-[8px] flex items-center gap-2 text-left text-[12.5px] cursor-pointer transition-all duration-140"
+              class="w-auto md:w-full h-[32px] px-2.5 border-0 rounded-[8px] flex items-center gap-1.5 md:gap-2 text-left text-[12.5px] whitespace-nowrap cursor-pointer transition-all duration-140 flex-none"
               :class="
                 tab === item.key
                   ? 'bg-modal text-ink fw-580 shadow-card'
@@ -700,7 +710,7 @@ const activeNav = computed(() => {
               @click="tab = item.key"
             >
               <component :is="item.icon" class="text-[13.5px] flex-none" :class="tab === item.key ? 'text-ink' : 'text-ink-3'" />
-              <span class="flex-1 truncate">{{ item.label }}</span>
+              <span class="md:flex-1 truncate">{{ item.label }}</span>
               <span
                 v-if="item.key === 'updates' && outdatedCount > 0"
                 class="px-1.5 h-[17px] rounded-full bg-warn-soft text-warn text-[10.5px] font-mono inline-flex items-center justify-center flex-none"
@@ -727,14 +737,14 @@ const activeNav = computed(() => {
           </div>
         </nav>
 
-        <div class="pt-2.5 mt-2 border-0 border-t border-solid border-line px-2 flex flex-col gap-0.5">
+        <div class="hidden md:flex pt-2.5 mt-2 border-0 border-t border-solid border-line px-2 flex-col gap-0.5">
           <div class="text-[11px] font-mono text-ink-3 truncate">x-chat {{ store.boot?.version || "" }}</div>
         </div>
       </aside>
 
       <!-- Right Content Pane -->
-      <div class="flex-1 min-w-0 flex flex-col bg-modal">
-        <header class="flex-none h-[54px] px-5 border-0 border-b border-solid border-line flex items-center justify-between gap-3">
+      <div class="flex-1 min-w-0 min-h-0 flex flex-col bg-modal">
+        <header class="hidden md:flex flex-none h-[54px] px-5 border-0 border-b border-solid border-line items-center justify-between gap-3">
           <div class="min-w-0">
             <div class="text-[14px] font-semibold text-ink leading-tight">{{ activeNav.label }}</div>
             <div class="text-[11.5px] text-ink-3 truncate mt-[2px]">{{ activeNav.desc }}</div>

@@ -397,23 +397,31 @@ async function submit() {
     centered
     @cancel="emit('update:open', false)"
   >
-    <div class="flex h-[min(82dvh,640px)] min-h-[460px] bg-modal overflow-hidden">
-      <!-- Full-Height Left Rail (macOS Settings style) -->
-      <aside class="w-[204px] flex-none min-h-0 border-0 border-r border-solid border-line bg-hover/35 flex flex-col select-none">
+    <div class="flex flex-col md:flex-row h-[min(88dvh,660px)] md:h-[min(82dvh,640px)] min-h-0 md:min-h-[460px] bg-modal overflow-hidden">
+      <!-- Full-Height Left Rail (compact top bar on mobile) -->
+      <aside class="w-full md:w-[204px] flex-none min-h-0 border-0 border-b md:border-b-0 md:border-r border-solid border-line bg-hover/35 flex flex-col select-none">
         <!-- Compact Space Identity -->
-        <div class="flex-none h-[48px] px-3.5 flex items-center gap-2 border-0 border-b border-solid border-line/70">
+        <div class="flex-none h-[44px] md:h-[48px] px-3.5 flex items-center gap-2 border-0 border-b border-solid border-line/70">
           <SpaceAvatarStack :avatars="railAvatars" :max="3" :size="20" />
-          <span class="text-[13px] fw-600 text-ink truncate min-w-0">
+          <span class="text-[13px] fw-600 text-ink truncate min-w-0 flex-1">
             {{ isEdit ? (name || "协作空间") : "新建协作空间" }}
           </span>
+          <button
+            type="button"
+            class="md:hidden inline-grid place-items-center w-7 h-7 border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer flex-none transition-colors hover:bg-active hover:text-ink"
+            aria-label="关闭空间设置"
+            @click="emit('update:open', false)"
+          >
+            <CloseOutlined class="text-[13px]" />
+          </button>
         </div>
 
-        <nav class="flex-none px-2.5 pt-2.5 pb-2 flex flex-col gap-[2px]">
+        <nav class="flex-none px-2.5 pt-2 md:pt-2.5 pb-2 flex flex-row md:flex-col overflow-x-auto md:overflow-x-visible gap-1 md:gap-[2px]">
             <button
               v-for="item in railNav"
               :key="item.key"
               type="button"
-              class="h-[31px] px-2.5 rounded-[8px] border-0 flex items-center gap-2 text-[12.5px] text-left cursor-pointer transition-colors duration-120"
+              class="h-[31px] px-2.5 rounded-[8px] border-0 flex items-center gap-1.5 md:gap-2 text-[12.5px] whitespace-nowrap text-left cursor-pointer transition-colors duration-120 flex-none"
               :class="activeTab === item.key ? 'bg-modal text-ink fw-580 shadow-card' : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink'"
               @click="activeTab = item.key"
             >
@@ -428,9 +436,9 @@ async function submit() {
             </button>
           </nav>
 
-          <div class="flex-none mx-3 my-1 h-[1px] bg-line" />
+          <div class="hidden md:block flex-none mx-3 my-1 h-[1px] bg-line" />
 
-          <div class="flex-none px-3.5 py-1.5 text-[10.5px] fw-600 uppercase tracking-[0.04em] text-ink-3 flex items-center justify-between">
+          <div class="hidden md:flex flex-none px-3.5 py-1.5 text-[10.5px] fw-600 uppercase tracking-[0.04em] text-ink-3 items-center justify-between">
             <span>协作成员 · {{ railBots.length }}</span>
             <Popover trigger="click" placement="bottomRight" :arrow="false">
               <template #content>
@@ -468,7 +476,7 @@ async function submit() {
             </Popover>
           </div>
 
-          <div class="flex-1 min-h-0 overflow-y-auto px-2.5 pb-2.5 flex flex-col gap-[2px]">
+          <div class="hidden md:flex flex-1 min-h-0 overflow-y-auto px-2.5 pb-2.5 flex-col gap-[2px]">
             <template v-if="railBots.length > 0">
               <button
                 v-for="b in railBots"
@@ -517,7 +525,7 @@ async function submit() {
       <!-- Right Content Pane -->
       <div class="flex-1 min-w-0 min-h-0 flex flex-col bg-modal">
         <!-- Slim Contextual Pane Header -->
-        <header class="flex-none h-[48px] px-5 border-0 border-b border-solid border-line/70 flex items-center justify-between gap-2">
+        <header class="hidden md:flex flex-none h-[48px] px-5 border-0 border-b border-solid border-line/70 items-center justify-between gap-2">
           <span class="text-[13.5px] fw-600 text-ink truncate">{{ activePaneTitle }}</span>
           <div class="flex items-center gap-1 flex-none">
             <template v-if="isEdit && (activeTab === 'soul' || activeTab === 'memory' || activeTab === 'roster')">
@@ -606,7 +614,7 @@ async function submit() {
                     </button>
                   </div>
                 </div>
-                <div v-if="allBots.length > 0" class="grid grid-cols-2 gap-1.5 max-h-[176px] overflow-y-auto">
+                <div v-if="allBots.length > 0" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[176px] overflow-y-auto">
                   <button
                     v-for="b in allBots"
                     :key="b.id"
@@ -795,7 +803,7 @@ async function submit() {
                 <div class="text-[12px] text-ink-2">
                   从当前空间的协作成员中指定 1 位担任超管：
                 </div>
-                <div v-if="selectedBots.length > 0" class="grid grid-cols-2 gap-1.5">
+                <div v-if="selectedBots.length > 0" class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                   <button
                     v-for="b in selectedBots"
                     :key="b.id"

@@ -23,6 +23,7 @@ import {
   botById,
   deleteSpace,
   deleteSpaceSession,
+  hasTrafficLights,
   isArchived,
   isDark,
   isMac,
@@ -1376,7 +1377,7 @@ async function confirmDeleteSpaceSession() {
     <!-- Top Titlebar: 3-Mode Icon Switcher (Chat / Bot / Space) + Collapse Sidebar -->
     <div
       class="h-titlebar flex-none flex items-center gap-1 pr-[10px] drag"
-      :class="isMac ? 'pl-[76px]' : 'pl-[10px]'"
+      :class="hasTrafficLights ? 'pl-[76px]' : 'pl-[10px]'"
     >
       <div class="flex-1 min-w-[8px]" />
       <div

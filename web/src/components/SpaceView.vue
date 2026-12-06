@@ -29,6 +29,7 @@ import {
   cancelSpaceSession,
   deleteSpace,
   ensureSpaceItem,
+  hasTrafficLights,
   isMac,
   loadSpaceOlder,
   openSpaceBotInspect,
@@ -1324,7 +1325,7 @@ async function confirmDelete() {
     <div class="flex-1 min-w-0 flex flex-col h-full min-h-0 relative">
       <!-- Slack-style Channel Top Bar -->
       <header class="xc-chat-topbar flex-none h-titlebar flex items-center gap-2 pl-[16px] pr-3 bg-sidebar glass border-0 border-b border-solid border-line relative z-12">
-        <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden drag" :class="{ 'pl-[66px]': isMac && store.sidebarCollapsed }">
+        <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden drag" :class="{ 'pl-[66px]': hasTrafficLights && store.sidebarCollapsed }">
           <Tooltip v-if="store.sidebarCollapsed" :title="`展开侧栏 (${isMac ? '⌘' : 'Ctrl'} B)`" :mouse-enter-delay="0.4">
             <button class="icon-btn text-[14px] no-drag" @click="store.sidebarCollapsed = false">
               <MenuUnfoldOutlined />
@@ -1900,7 +1901,7 @@ async function confirmDelete() {
       </div>
 
       <!-- Slack-style Bottom Composer Area -->
-      <div class="flex-none relative px-4 pb-3 pt-1 bg-transparent z-10">
+      <div class="flex-none relative px-3 sm:px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-1 bg-transparent z-10">
         <div class="max-w-[960px] mx-auto relative">
           <!-- Pending Permission Requests Deck -->
           <div

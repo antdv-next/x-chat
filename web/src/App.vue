@@ -16,6 +16,7 @@ import {
   init,
   initEditorWindow,
   isDark,
+  isMobile,
   newConversation,
   openWorkspaceFile,
   openWorkspaceSearch,
@@ -74,6 +75,11 @@ const textAreaConfig = { changeOnComposing: true };
 const mod = navigator.platform.includes("Mac") ? (e: KeyboardEvent) => e.metaKey : (e: KeyboardEvent) => e.ctrlKey;
 
 function onKey(e: KeyboardEvent) {
+  if (e.key === "Escape" && isMobile.value && !store.sidebarCollapsed) {
+    e.preventDefault();
+    store.sidebarCollapsed = true;
+    return;
+  }
   if (!mod(e)) return;
   const key = e.key.toLowerCase();
   if (key === "n") {
@@ -298,7 +304,16 @@ onBeforeUnmount(() => {
               </div>
               <template v-else>
                 <div
+                  v-if="isMobile && !store.sidebarCollapsed"
+                  class="fixed inset-0 z-39 bg-[var(--avatar-mask)] backdrop-blur-[2px] transition-opacity duration-200"
+                  aria-hidden="true"
+                  @click="store.sidebarCollapsed = true"
+                />
+                <div
                   class="xc-sidebar-slot flex-none h-full overflow-hidden relative z-2 glass border-0 border-r border-solid transition-[width,background-color,border-color] ease-xc"
+                  :role="isMobile && !store.sidebarCollapsed ? 'dialog' : undefined"
+                  :aria-modal="isMobile && !store.sidebarCollapsed ? 'true' : undefined"
+                  :aria-label="isMobile && !store.sidebarCollapsed ? '导航侧栏' : undefined"
                   :class="
                     store.sidebarCollapsed
                       ? 'is-collapsed w-0 bg-transparent border-r-transparent pointer-events-none duration-220'
@@ -307,7 +322,10 @@ onBeforeUnmount(() => {
                 >
                   <AppSidebar />
                 </div>
-                <main class="flex-1 min-w-0 flex relative z-1 bg-transparent">
+                <main
+                  class="flex-1 min-w-0 flex relative z-1 bg-transparent"
+                  :inert="isMobile && !store.sidebarCollapsed"
+                >
                   <div class="flex-1 min-w-0 flex flex-col h-full min-h-0">
                     <template v-if="store.navMode === 'space'">
                       <SpaceView v-if="store.activeSpaceId && store.spaces[store.activeSpaceId]" />

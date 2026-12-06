@@ -114,8 +114,8 @@ export const store = reactive({
   /** Optional one-shot agent hint when opening NewChat from an existing conversation. */
   preferredAgentId: "" as string,
   loading: {} as Record<string, boolean>,
-  sidebarCollapsed: localStorage.getItem("x-chat.sidebar") === "0",
-  workspaceOpen: localStorage.getItem("x-chat.workspaceOpen") === "1",
+  sidebarCollapsed: (typeof window !== "undefined" && window.innerWidth <= 768) || localStorage.getItem("x-chat.sidebar") === "0",
+  workspaceOpen: typeof window !== "undefined" && window.innerWidth <= 768 ? false : localStorage.getItem("x-chat.workspaceOpen") === "1",
   workspaceTab: ((): WorkspaceTab => {
     const v = localStorage.getItem("x-chat.workspaceTab");
     if (v === "changes" || v === "terminal" || v === "bots") return v;
@@ -211,13 +211,43 @@ watch(
   },
   { immediate: true },
 );
+const mobileMql = typeof window !== "undefined" ? window.matchMedia("(max-width: 768px)") : null;
+export const isMobile = ref(Boolean(mobileMql?.matches));
+if (mobileMql) {
+  const onMobileChange = (e: MediaQueryListEvent) => {
+    isMobile.value = e.matches;
+    if (e.matches) {
+      store.sidebarCollapsed = true;
+      store.workspaceOpen = false;
+    }
+  };
+  mobileMql.addEventListener("change", onMobileChange);
+}
+
+export function closeSidebarOnMobile() {
+  if (isMobile.value && !store.sidebarCollapsed) {
+    store.sidebarCollapsed = true;
+  }
+}
+
 watch(
   () => store.sidebarCollapsed,
-  (v) => localStorage.setItem("x-chat.sidebar", v ? "0" : "1"),
+  (v) => {
+    if (!isMobile.value) localStorage.setItem("x-chat.sidebar", v ? "0" : "1");
+  },
 );
 watch(
   () => store.workspaceOpen,
-  (v) => localStorage.setItem("x-chat.workspaceOpen", v ? "1" : "0"),
+  (v) => {
+    if (!isMobile.value) localStorage.setItem("x-chat.workspaceOpen", v ? "1" : "0");
+    if (v && isMobile.value) store.sidebarCollapsed = true;
+  },
+);
+watch(
+  () => store.settingsOpen,
+  (open) => {
+    if (open) closeSidebarOnMobile();
+  },
 );
 watch(
   () => store.workspaceTab,
@@ -554,6 +584,7 @@ export function agentById(id: string): AgentInfo | undefined {
 
 export const platform = computed(() => store.boot?.platform ?? "");
 export const isMac = computed(() => platform.value === "darwin" || (!inApp && /Mac/.test(navigator.platform)));
+export const hasTrafficLights = computed(() => inApp && isMac.value);
 
 // ------------------------------------------------------------------ boot
 
@@ -1066,6 +1097,7 @@ let lastChatId: string | null = localStorage.getItem("x-chat.activeChat") || nul
 export async function select(id: string | null) {
   store.activeId = id;
   if (id) {
+    closeSidebarOnMobile();
     localStorage.setItem("x-chat.active", id);
     if (store.turnOutcome[id] === "unseen") store.turnOutcome[id] = "done";
   } else {
@@ -1089,6 +1121,7 @@ export function newConversation() {
   store.navMode = "chat";
   lastChatId = null;
   localStorage.removeItem("x-chat.activeChat");
+  closeSidebarOnMobile();
   void select(null);
 }
 
@@ -1098,6 +1131,7 @@ export function newConversationInDir(dir: string, agentId?: string) {
   localStorage.removeItem("x-chat.activeChat");
   store.currentCwd = dir;
   if (agentId) store.preferredAgentId = agentId;
+  closeSidebarOnMobile();
   void select(null);
 }
 
@@ -1361,6 +1395,7 @@ export function botById(id?: string) {
 }
 
 export function openBots(initialMode: "list" | "create" = "list", botId?: string) {
+  closeSidebarOnMobile();
   store.botsInitialMode = initialMode;
   store.botsInitialBotId = botId ?? null;
   store.botsOpen = true;
@@ -1411,6 +1446,7 @@ export function setNavMode(mode: NavMode) {
 }
 
 export function openSpaceDialog(editId: string | null = null) {
+  closeSidebarOnMobile();
   store.spaceDialogEditId = editId;
   store.spaceDialogOpen = true;
 }
@@ -1507,6 +1543,7 @@ export async function selectSpace(id: string | null, switchMode = true) {
   if (switchMode && id) store.navMode = "space";
   store.activeSpaceId = id;
   if (id) {
+    closeSidebarOnMobile();
     const sid = store.spaces[id]?.activeSessionId ?? "";
     if (sid && store.spaceOutcome[sid] === "unseen") store.spaceOutcome[sid] = "done";
   } else {
@@ -1518,6 +1555,7 @@ export async function selectSpace(id: string | null, switchMode = true) {
 }
 
 export async function selectSpaceSession(spaceId: string, sessionId: string) {
+  closeSidebarOnMobile();
   const generation = ++spaceSelectionGeneration;
   store.activeSpaceId = spaceId;
   store.navMode = "space";

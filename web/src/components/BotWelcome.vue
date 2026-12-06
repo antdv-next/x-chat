@@ -3,7 +3,7 @@ import { MenuUnfoldOutlined } from "@antdv-next/icons";
 import { Icon } from "@iconify/vue";
 import { Tooltip, message } from "antdv-next";
 import { computed } from "vue";
-import { isMac, openBotChat, openBots, store } from "../store";
+import { hasTrafficLights, isMac, openBotChat, openBots, store } from "../store";
 import type { Bot, ConfigSelectOption } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import ProviderIcon from "./ProviderIcon.vue";
@@ -52,7 +52,7 @@ async function chatWith(botId: string) {
 <template>
   <div class="flex-1 min-w-0 flex flex-col h-full min-h-0">
     <header class="flex-none h-titlebar flex items-center justify-between px-3 bg-transparent drag">
-      <div class="flex items-center gap-2 no-drag" :class="{ 'pl-[66px]': isMac && store.sidebarCollapsed }">
+      <div class="flex items-center gap-2 no-drag" :class="{ 'pl-[66px]': hasTrafficLights && store.sidebarCollapsed }">
         <Tooltip v-if="store.sidebarCollapsed" :title="`展开侧栏 (${isMac ? '⌘' : 'Ctrl'} B)`" :mouse-enter-delay="0.4">
           <button class="icon-btn text-[14px]" @click="store.sidebarCollapsed = false">
             <MenuUnfoldOutlined />
@@ -64,7 +64,7 @@ async function chatWith(botId: string) {
       </div>
     </header>
 
-    <div class="flex-1 min-h-0 overflow-y-auto flex items-center justify-center px-6 pb-12">
+    <div class="flex-1 min-h-0 overflow-y-auto flex items-center justify-center px-4 sm:px-6 pb-12">
       <div class="max-w-[520px] w-full flex flex-col items-center gap-7 -mt-6 animate-xc-bubble-in">
         <!-- Centered Hero with Fixed Dot Mascot Deck -->
         <div class="flex flex-col items-center text-center gap-3">

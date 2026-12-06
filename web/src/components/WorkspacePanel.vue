@@ -716,7 +716,7 @@ async function refreshFiles() {
 
 <template>
   <aside
-    class="flex-none h-full min-h-0 relative overflow-hidden glass border-0 border-l border-solid z-8"
+    class="xc-workspace-slot flex-none h-full min-h-0 relative overflow-hidden glass border-0 border-l border-solid z-8"
     :class="[
       resizing ? 'select-none transition-none' : '',
       animating
@@ -725,15 +725,15 @@ async function refreshFiles() {
           : 'transition-[width,background-color,border-color,opacity] ease-xc duration-220'
         : 'transition-none',
       props.open
-        ? 'bg-sidebar border-l-line opacity-100'
+        ? 'is-open bg-sidebar border-l-line opacity-100'
         : 'bg-transparent border-l-transparent opacity-0 pointer-events-none',
     ]"
     :style="{ width: props.open ? `${effectiveWidth}px` : '0px' }"
   >
-    <div class="h-full min-h-0 flex flex-col relative" :style="{ width: `${effectiveWidth}px` }">
+    <div class="xc-workspace-inner h-full min-h-0 flex flex-col relative" :style="{ width: `${effectiveWidth}px` }">
       <div
         v-if="props.open"
-        class="group/resizer absolute top-0 bottom-0 -left-[3px] w-[6px] cursor-col-resize z-20"
+        class="hidden md:block group/resizer absolute top-0 bottom-0 -left-[3px] w-[6px] cursor-col-resize z-20"
         title="拖动调整宽度"
         @pointerdown="onResizeStart"
       >

@@ -438,12 +438,14 @@ function formatTime(ms?: number): string {
       <section class="rounded-[12px] border border-solid border-line bg-hover p-3.5 flex flex-col gap-3">
         <div class="flex items-center justify-between gap-2 flex-wrap">
           <div class="text-[13px] font-semibold text-ink">1. 选择连接方式</div>
-          <Segmented
-            :value="remote.mode || 'lan'"
-            size="small"
-            :options="modeOptions"
-            @change="onModeChange"
-          />
+          <div class="overflow-x-auto max-w-full">
+            <Segmented
+              :value="remote.mode || 'lan'"
+              size="small"
+              :options="modeOptions"
+              @change="onModeChange"
+            />
+          </div>
         </div>
 
         <!-- Mode: LAN -->
@@ -539,7 +541,7 @@ function formatTime(ms?: number): string {
 
         <!-- Mode: Self-hosted Relay -->
         <div v-else class="flex flex-col gap-2">
-          <div class="grid grid-cols-2 gap-2">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <Input
               v-model:value="remote.relayUrl"
               size="small"
@@ -668,7 +670,7 @@ function formatTime(ms?: number): string {
         </button>
 
         <div v-if="advancedOpen" class="px-3.5 pb-3.5 pt-2 border-0 border-t border-solid border-line flex flex-col gap-3">
-          <div class="grid grid-cols-2 gap-2.5">
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <label class="flex flex-col gap-1">
               <span class="text-[11.5px] text-ink-3">设备显示名称</span>
               <Input v-model:value="remote.deviceName" size="small" :placeholder="status?.deviceName || '我的电脑'" />

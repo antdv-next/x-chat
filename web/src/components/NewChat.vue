@@ -2,7 +2,7 @@
 import { CopyOutlined, DeleteOutlined, MenuUnfoldOutlined, WarningOutlined } from "@antdv-next/icons";
 import { Checkbox, Input, Modal, Popover, Select, Switch, Tooltip, message } from "antdv-next";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { isMac, listWorktrees, refreshAgents, removeWorktreeByPath, start, store } from "../store";
+import { hasTrafficLights, isMac, listWorktrees, refreshAgents, removeWorktreeByPath, start, store } from "../store";
 import type { Block, WorktreeInfo } from "../types";
 import Composer from "./Composer.vue";
 import FolderPicker from "./FolderPicker.vue";
@@ -300,7 +300,7 @@ const noAgent = computed(() => agents.value.length === 0);
       <Tooltip v-if="store.sidebarCollapsed" :title="`展开侧栏 (${isMac ? '⌘' : 'Ctrl'} B)`" :mouse-enter-delay="0.4">
         <button
           class="icon-btn no-drag"
-          :class="{ 'ml-[72px]': isMac && store.sidebarCollapsed }"
+          :class="{ 'ml-[72px]': hasTrafficLights && store.sidebarCollapsed }"
           @click="store.sidebarCollapsed = false"
         >
           <MenuUnfoldOutlined />
@@ -331,7 +331,7 @@ const noAgent = computed(() => agents.value.length === 0);
       <WindowControls />
     </header>
 
-    <div class="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-7 pb-24 gap-[18px] animate-xc-rise [&>*]:w-full [&>*]:max-w-[680px]">
+    <div class="flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-3.5 sm:px-7 pb-[max(24px,env(safe-area-inset-bottom))] sm:pb-24 gap-[18px] animate-xc-rise [&>*]:w-full [&>*]:max-w-[680px]">
       <div class="text-center">
         <h1 class="m-0 text-[24px] font-semibold tracking-[-0.025em] text-ink leading-[1.3]">{{ projectTitle }}</h1>
       </div>

@@ -23,6 +23,7 @@ import {
   cancel,
   connect,
   enqueueMessage,
+  hasTrafficLights,
   isArchived,
   isMac,
   newConversationInDir,
@@ -639,7 +640,7 @@ async function changeDir(path: string) {
   <div class="flex h-full min-h-0 min-w-0 w-full">
     <div class="flex-1 min-w-0 flex flex-col h-full min-h-0 relative">
       <header class="xc-chat-topbar flex-none h-titlebar flex items-center gap-[10px] pl-[18px] pr-3 bg-sidebar glass border-0 border-b border-solid border-line relative z-12">
-        <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden drag" :class="{ 'pl-[66px]': isMac && store.sidebarCollapsed }">
+        <div class="flex items-center gap-2 min-w-0 flex-1 overflow-hidden drag" :class="{ 'pl-[66px]': hasTrafficLights && store.sidebarCollapsed }">
           <Tooltip v-if="store.sidebarCollapsed" :title="`展开侧栏 (${isMac ? '⌘' : 'Ctrl'} B)`" :mouse-enter-delay="0.4">
             <button class="icon-btn text-[14px] no-drag" @click="store.sidebarCollapsed = false">
               <MenuUnfoldOutlined />
@@ -905,7 +906,7 @@ async function changeDir(path: string) {
       </MessageScroller>
       </div>
 
-      <div class="flex-none relative px-5 pb-[14px] bg-transparent z-10">
+      <div class="flex-none relative px-3 sm:px-5 pb-[max(12px,env(safe-area-inset-bottom))] sm:pb-[14px] bg-transparent z-10">
         <div class="max-w-content mx-auto">
           <Composer
             v-model:value="draft"

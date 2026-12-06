@@ -1360,7 +1360,7 @@ defineExpose({ addFiles });
     </div>
 
     <!-- Below Sender: Permission Select (downward), Directory, and Git Branch -->
-    <div class="flex items-center gap-1 px-[6px] pt-2 h-8 flex-nowrap overflow-hidden">
+    <div class="flex items-center gap-1 px-[6px] pt-2 min-h-8 flex-nowrap overflow-x-auto sm:overflow-hidden">
       <Dropdown :menu="permissionMenu" :trigger="['click']" placement="bottomLeft" :disabled="isPi">
         <Tooltip :title="isPi ? 'Pi 仅支持完全访问模式' : '选择权限模式'" :mouse-enter-delay="0.35">
           <button

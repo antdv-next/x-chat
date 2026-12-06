@@ -524,15 +524,15 @@ async function revealBotDir() {
     @cancel="emit('update:open', false)"
   >
     <div
-      class="flex w-full overflow-hidden"
-      :class="creating ? 'max-h-[min(84dvh,660px)]' : 'h-[min(80dvh,640px)] min-h-[480px]'"
+      class="flex flex-col md:flex-row w-full overflow-hidden"
+      :class="creating ? 'max-h-[min(88dvh,660px)]' : 'h-[min(88dvh,660px)] md:h-[min(80dvh,640px)] min-h-0 md:min-h-[480px]'"
     >
-      <!-- Left Bots Rail -->
+      <!-- Left Bots Rail (horizontal scrollable strip on mobile) -->
       <aside
         v-if="!creating"
-        class="w-[216px] flex-none bg-hover/35 border-0 border-r border-solid border-line flex flex-col select-none"
+        class="w-full md:w-[216px] flex-none bg-hover/35 border-0 border-b md:border-b-0 md:border-r border-solid border-line flex flex-col select-none"
       >
-        <div class="flex-none px-3.5 pt-3.5 pb-2 flex items-center justify-between gap-2">
+        <div class="flex-none px-3.5 pt-2.5 md:pt-3.5 pb-2 flex items-center justify-between gap-2">
           <div class="flex items-center gap-1.5">
             <span class="text-[12.5px] fw-600 text-ink">AI Bots</span>
             <span class="text-[10.5px] font-mono text-ink-3 px-1.5 rounded-full bg-hover">{{ bots.length }}</span>
@@ -549,7 +549,7 @@ async function revealBotDir() {
           </Tooltip>
         </div>
 
-        <div v-if="bots.length > 5" class="flex-none px-2.5 pb-2">
+        <div v-if="bots.length > 5" class="hidden md:block flex-none px-2.5 pb-2">
           <Input
             v-model:value="railFilter"
             size="small"
@@ -558,12 +558,12 @@ async function revealBotDir() {
           />
         </div>
 
-        <nav class="flex-1 min-h-0 overflow-y-auto px-2.5 pb-2.5 flex flex-col gap-1" aria-label="Bot 列表">
+        <nav class="flex-1 min-h-0 overflow-x-auto md:overflow-x-visible md:overflow-y-auto px-2.5 pb-2.5 flex flex-row md:flex-col gap-1.5 md:gap-1" aria-label="Bot 列表">
           <button
             v-for="b in filteredBots"
             :key="b.id"
             type="button"
-            class="w-full px-2 py-2 border-0 rounded-[9px] flex items-center gap-2.5 text-left cursor-pointer transition-all duration-130"
+            class="w-auto md:w-full flex-none px-2.5 md:px-2 py-1.5 md:py-2 border-0 rounded-[9px] flex items-center gap-2 md:gap-2.5 text-left cursor-pointer transition-all duration-130"
             :class="
               selectedId === b.id
                 ? 'bg-modal text-ink shadow-card'
@@ -573,11 +573,11 @@ async function revealBotDir() {
             @click="onClickSelectBot(b)"
           >
             <div class="relative flex-none">
-              <span class="w-[30px] h-[30px] rounded-[8px] bg-surface border border-solid border-line grid place-items-center">
+              <span class="w-[26px] h-[26px] md:w-[30px] md:h-[30px] rounded-[8px] bg-surface border border-solid border-line grid place-items-center">
                 <BotAvatar
                   :avatar="b.avatar"
                   :name="b.name"
-                  :size="25"
+                  :size="22"
                   :state="activeRunOf(b.id) ? 'working' : 'idle'"
                   :halo="false"
                 />
@@ -588,18 +588,18 @@ async function revealBotDir() {
                 title="运行中"
               />
             </div>
-            <div class="min-w-0 flex-1">
+            <div class="min-w-0 md:flex-1">
               <div class="flex items-center gap-1 min-w-0">
-                <span class="text-[12.5px] truncate" :class="selectedId === b.id ? 'fw-600 text-ink' : 'fw-530'">
+                <span class="text-[12.5px] truncate max-w-[110px] md:max-w-none" :class="selectedId === b.id ? 'fw-600 text-ink' : 'fw-530'">
                   {{ b.name }}
                 </span>
               </div>
-              <div class="text-[10.5px] text-ink-3 truncate mt-[1px]">{{ b.description || botAgentName(b.agentId) }}</div>
+              <div class="hidden md:block text-[10.5px] text-ink-3 truncate mt-[1px]">{{ b.description || botAgentName(b.agentId) }}</div>
             </div>
           </button>
         </nav>
 
-        <div class="flex-none p-2.5 border-0 border-t border-solid border-line">
+        <div class="hidden md:block flex-none p-2.5 border-0 border-t border-solid border-line">
           <button
             type="button"
             class="w-full h-[30px] px-2.5 rounded-[8px] border border-solid border-line bg-modal/80 text-ink-2 text-[12px] fw-540 flex items-center justify-center gap-1.5 cursor-pointer transition-colors hover:bg-modal hover:border-line-strong hover:text-ink"
@@ -612,9 +612,9 @@ async function revealBotDir() {
       </aside>
 
       <!-- Right Detail / Standalone Create Pane -->
-      <div class="flex-1 min-w-0 flex flex-col bg-modal">
+      <div class="flex-1 min-w-0 min-h-0 flex flex-col bg-modal">
         <!-- Pane Header -->
-        <header class="flex-none h-[54px] px-5 border-0 border-b border-solid border-line flex items-center justify-between gap-3">
+        <header class="flex-none h-[50px] md:h-[54px] px-3.5 md:px-5 border-0 border-b border-solid border-line flex items-center justify-between gap-2 md:gap-3">
           <div class="min-w-0 flex items-center gap-2.5">
             <template v-if="creating">
               <button
