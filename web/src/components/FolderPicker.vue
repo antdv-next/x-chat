@@ -34,6 +34,7 @@ watch(
   (open) => {
     if (open) void go(props.path || store.settings?.recentDirs?.[0] || "~");
   },
+  { immediate: true },
 );
 
 const breadcrumbs = computed<{ label: string; path: string }[]>(() => {

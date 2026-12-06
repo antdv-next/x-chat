@@ -141,6 +141,7 @@ watch(
       if (target) void selectBot(target);
     }
   },
+  { immediate: true },
 );
 
 watch(enabledAgents, () => {

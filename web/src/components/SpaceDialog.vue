@@ -269,6 +269,7 @@ watch(
     }
     memberDetailId.value = allBots.value.find((b) => memberBotIds.value.includes(b.id))?.id ?? "";
   },
+  { immediate: true },
 );
 
 async function reloadFiles(spaceId: string) {
