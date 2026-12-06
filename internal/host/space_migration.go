@@ -525,6 +525,22 @@ func validateSpaceMigrationGroup(group spaceMigrationGroup) error {
 	return nil
 }
 
+// nextSpaceMigrationSeq assigns a strictly increasing sequence number for each
+// event in legacy transcript order. Legacy v1 compaction folded tool_call_update
+// in place onto an earlier tool_call and overwrote its seq with the later update
+// seq, leaving interleaved events (such as permission_request) with smaller seq
+// values even though array order is already chronological.
+func nextSpaceMigrationSeq(original Event, index int, lastSeq int64) int64 {
+	seq := eventSeq(original)
+	if seq <= 0 {
+		seq = int64(index + 1)
+	}
+	if seq <= lastSeq {
+		seq = lastSeq + 1
+	}
+	return seq
+}
+
 func groupSpaceMigrationEvents(root string, artifacts *spaceArtifactStore, source []Event, manifest *SpaceSessionManifest) ([]spaceMigrationGroup, error) {
 	var groups []spaceMigrationGroup
 	groupIndex := map[string]int{}
@@ -532,6 +548,7 @@ func groupSpaceMigrationEvents(root string, artifacts *spaceArtifactStore, sourc
 	permissionIDs := map[string]string{}
 	lastByItem := map[string]Event{}
 	usedIDs := map[string]string{}
+	var lastSeq int64
 	for i, original := range source {
 		// externalizeSpaceToolEvent must see rawInput/rawOutput before the
 		// normalizer strips rawOutput from the canonical event.
@@ -543,10 +560,8 @@ func groupSpaceMigrationEvents(root string, artifacts *spaceArtifactStore, sourc
 		if err != nil {
 			return nil, err
 		}
-		seq := eventSeq(original)
-		if seq <= 0 {
-			seq = int64(i + 1)
-		}
+		seq := nextSpaceMigrationSeq(original, i, lastSeq)
+		lastSeq = seq
 		event["seq"] = seq
 		itemID := spaceMigrationItemID(event, seq)
 		event["eventId"] = spaceMigrationEventID(event, seq, itemID, lastByItem, toolIDs, permissionIDs, usedIDs)
@@ -1052,12 +1067,11 @@ func spaceMigrationExpectedEventCount(source []Event) int {
 	permissionIDs := map[string]string{}
 	used := map[string]string{}
 	identities := map[string]bool{}
+	var lastSeq int64
 	for i, original := range source {
 		event := cloneSpaceEventValue(original).(Event)
-		seq := eventSeq(event)
-		if seq <= 0 {
-			seq = int64(i + 1)
-		}
+		seq := nextSpaceMigrationSeq(original, i, lastSeq)
+		lastSeq = seq
 		itemID := spaceMigrationItemID(event, seq)
 		id := spaceMigrationEventID(event, seq, itemID, lastByItem, toolIDs, permissionIDs, used)
 		event["eventId"] = id

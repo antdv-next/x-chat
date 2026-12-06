@@ -615,3 +615,43 @@ func TestSpaceMigrationEmptyRunIDStartStaysOpen(t *testing.T) {
 		t.Fatalf("unexpected open runs after empty runId migration: %+v", manifest.OpenRuns)
 	}
 }
+
+func TestSpaceMigrationCompactedNonMonotonicSeq(t *testing.T) {
+	// Real v1 transcripts compacted tool_call_update into earlier tool_call events
+	// and overwrote tool_call.seq with the update's seq, leaving interleaved
+	// permission_request events with smaller seq values.
+	store, sess, _, _ := newSpaceMigrationFixture(t, []Event{
+		{"type": "user_message", "id": "u-1", "seq": 1, "t": 1000, "blocks": []any{map[string]any{"type": "text", "text": "check"}}},
+		{"type": "bot_run_start", "runId": "run-1", "botId": "__leader__", "botName": "PM", "seq": 2, "t": 1001},
+		{"type": "thought_delta", "runId": "run-1", "seq": 17, "text": "thinking"},
+		{"type": "tool_call", "runId": "run-1", "seq": 25, "toolCall": map[string]any{"toolCallId": "tc-1", "title": "run cmd", "status": "completed"}},
+		{"type": "permission_request", "runId": "run-1", "requestId": "perm-1", "seq": 21, "toolCall": map[string]any{"toolCallId": "tc-1", "title": "run cmd"}},
+		{"type": "tool_call", "runId": "run-1", "seq": 29, "toolCall": map[string]any{"toolCallId": "tc-2", "title": "edit", "status": "completed"}},
+		{"type": "permission_request", "runId": "run-1", "requestId": "perm-2", "seq": 26, "toolCall": map[string]any{"toolCallId": "tc-2", "title": "edit"}},
+		{"type": "message_delta", "runId": "run-1", "seq": 30, "text": "done"},
+		{"type": "bot_run_end", "runId": "run-1", "seq": 31, "stopReason": "end_turn", "t": 1020},
+	})
+	if err := migrateLegacySpaceSession(store, "space-synthetic", sess.ID, sess); err != nil {
+		t.Fatalf("compacted non-monotonic seq transcript did not migrate: %v", err)
+	}
+	repo, err := newSpaceSessionRepository(store, "space-synthetic", sess.ID, sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.close()
+	events, err := repo.fullTranscript()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 9 {
+		t.Fatalf("expected 9 migrated events, got %d", len(events))
+	}
+	var prev int64
+	for i, ev := range events {
+		seq := eventSeq(ev)
+		if seq <= prev {
+			t.Fatalf("event %d seq %d not strictly increasing after %d", i, seq, prev)
+		}
+		prev = seq
+	}
+}
