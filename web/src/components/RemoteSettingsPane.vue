@@ -56,6 +56,9 @@ function ensureRemote(): RemoteSettings {
 const remote = computed(() => ensureRemote());
 
 const activePair = computed(() => status.value?.activePair ?? null);
+const hasSecureEndpoint = computed(() =>
+  (status.value?.endpoints ?? []).some((ep) => ep.url.startsWith("wss://")),
+);
 const pairRemainSec = computed(() => {
   if (!activePair.value) return 0;
   return Math.max(0, Math.ceil((activePair.value.expiresAt - nowMs.value) / 1000));
@@ -384,6 +387,18 @@ function formatTime(ms?: number): string {
             {{ activePair ? "刷新配对码" : "生成配对码" }}
           </Button>
         </div>
+      </div>
+
+      <div
+        v-if="!hasSecureEndpoint"
+        class="rounded-[9px] border border-solid border-line bg-warn-soft px-3 py-2 text-[12px] text-ink flex items-center justify-between gap-2 flex-wrap"
+      >
+        <div class="min-w-0 flex-1">
+          <strong>需要先开启 HTTPS / WSS 通道：</strong>线上控制端为 HTTPS 网页，浏览器禁止连接明文局域网 <code class="font-mono">ws://</code>。请先开启下方临时公网隧道、Tailscale Serve HTTPS 或自部署 Relay 后再扫码。
+        </div>
+        <Button size="small" type="primary" :loading="busyTunnel" @click="toggleTunnel">
+          一键开启临时公网
+        </Button>
       </div>
 
       <div v-if="activePair && pairRemainSec > 0" class="flex flex-wrap items-center gap-4 pt-1">

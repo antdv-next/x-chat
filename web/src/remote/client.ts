@@ -145,10 +145,15 @@ export class RemoteConnection {
     }
 
     const usable = sorted.filter((ep) => !isMixedContentBlocked(ep.url));
-    const candidates = usable.length > 0 ? usable : sorted;
+    if (usable.length === 0) {
+      const msg =
+        "当前为 HTTPS 页面，浏览器禁止连接明文 ws:// 局域网地址。请先在桌面端「设置 → 远程控制」开启「一键临时公网」或配置 Tailscale HTTPS / 自部署 Relay（wss://）后，刷新配对码再扫码。";
+      this.setState("error", "", msg);
+      throw new Error(msg);
+    }
 
     let lastErr: Error = new Error("无法连接到远程桌面端");
-    for (const ep of candidates) {
+    for (const ep of usable) {
       if (this.closed) throw new Error("连接已取消");
       this.activeRoute = ep.label || ep.kind;
       this.setState(this.hasConnectedOnce ? "reconnecting" : "connecting", this.activeRoute);

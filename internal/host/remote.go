@@ -553,29 +553,34 @@ func (rm *RemoteManager) webAppBaseURL() string {
 	return base
 }
 
-// compactEndpointsForQR keeps QR payloads short and fast to scan on phone screens:
-// omits verbose human labels (the client derives display names from kind/url) and
-// caps redundant LAN interfaces to the primary LAN address.
+// compactEndpointsForQR keeps QR payloads short and HTTPS-ready:
+// when at least one wss:// route is available, include only wss:// routes so
+// HTTPS web/PWA clients connect immediately without mixed-content failures.
 func compactEndpointsForQR(endpoints []RemoteEndpoint) []RemoteEndpoint {
-	var out []RemoteEndpoint
+	var secure, plain []RemoteEndpoint
 	lanCount := 0
 	for _, ep := range endpoints {
+		compact := RemoteEndpoint{Kind: ep.Kind, URL: ep.URL, Priority: ep.Priority}
+		if strings.HasPrefix(ep.URL, "wss://") {
+			secure = append(secure, compact)
+			continue
+		}
 		if ep.Kind == "lan" {
 			if lanCount >= 1 {
 				continue
 			}
 			lanCount++
 		}
-		out = append(out, RemoteEndpoint{
-			Kind:     ep.Kind,
-			URL:      ep.URL,
-			Priority: ep.Priority,
-		})
-		if len(out) >= 4 {
-			break
-		}
+		plain = append(plain, compact)
 	}
-	return out
+	chosen := secure
+	if len(chosen) == 0 {
+		chosen = plain
+	}
+	if len(chosen) > 4 {
+		chosen = chosen[:4]
+	}
+	return chosen
 }
 
 func (rm *RemoteManager) buildPairSessionLocked(ap *activePairEntry, endpoints []RemoteEndpoint) *ActivePairSession {

@@ -50,61 +50,80 @@ func (rm *RemoteManager) discoverEndpoints() ([]RemoteEndpoint, bool) {
 		out = append(out, ep)
 	}
 
-	// 1. LAN IPv4 addresses.
-	for _, ip := range discoverLANIPs() {
+	// Prioritize HTTPS/WSS channels first so HTTPS web/PWA clients (e.g. GitHub Pages)
+	// always connect cleanly without hitting browser mixed-content blocks.
+
+	// 1. Tailscale detection (prefer Tailscale Serve HTTPS wss:// when active).
+	tsIPs, tsDNS, tsServeHTTPS, tsFound := rm.detectTailscale(port)
+	if tsServeHTTPS && tsDNS != "" {
 		add(RemoteEndpoint{
-			Kind:     "lan",
-			Label:    "局域网 " + ip,
-			URL:      fmt.Sprintf("ws://%s:%s/api/remote/ws", ip, port),
+			Kind:     "tailscale",
+			Label:    "Tailscale HTTPS (" + tsDNS + ")",
+			URL:      fmt.Sprintf("wss://%s/api/remote/ws", tsDNS),
 			Priority: 10,
 		})
 	}
 
-	// 2. Tailscale detection (IP + optional MagicDNS).
-	tsIPs, tsDNS, tsFound := rm.detectTailscale()
+	// 2. User-configured Custom URL (reverse proxy / Named Tunnel / Tailscale Serve).
+	s := rm.h.getSettings().Remote
+	if custom := normalizeRemoteWSURL(s.CustomURL, "/api/remote/ws"); custom != "" {
+		prio := 15
+		if strings.HasPrefix(custom, "ws://") {
+			prio = 75
+		}
+		add(RemoteEndpoint{
+			Kind:     "custom",
+			Label:    "自定义域名",
+			URL:      custom,
+			Priority: prio,
+		})
+	}
+
+	// 3. Active cloudflared Quick Tunnel (always HTTPS/WSS).
+	if tunnelURL != "" {
+		if wsURL := normalizeRemoteWSURL(tunnelURL, "/api/remote/ws"); wsURL != "" {
+			add(RemoteEndpoint{
+				Kind:     "cloudflared",
+				Label:    "Cloudflare 临时隧道 (HTTPS)",
+				URL:      wsURL,
+				Priority: 20,
+			})
+		}
+	}
+
+	// 4. Optional self-hosted Relay endpoint.
+	if relay := normalizeRelayClientWSURL(s.RelayURL, rm.deviceID, s.RelayToken); relay != "" {
+		prio := 30
+		if strings.HasPrefix(relay, "ws://") {
+			prio = 78
+		}
+		add(RemoteEndpoint{
+			Kind:     "relay",
+			Label:    "自部署中继 Relay",
+			URL:      relay,
+			Priority: prio,
+		})
+	}
+
+	// 5. Direct plain ws:// fallbacks (LAN / Tailscale raw IP; only usable from http:// or local dev).
+	for _, ip := range discoverLANIPs() {
+		add(RemoteEndpoint{
+			Kind:     "lan",
+			Label:    "局域网 " + ip + " (仅 HTTP)",
+			URL:      fmt.Sprintf("ws://%s:%s/api/remote/ws", ip, port),
+			Priority: 80,
+		})
+	}
 	for _, ip := range tsIPs {
-		label := "Tailscale " + ip
+		label := "Tailscale " + ip + " (仅 HTTP)"
 		if tsDNS != "" {
-			label = "Tailscale (" + tsDNS + ")"
+			label = "Tailscale " + tsDNS + " (仅 HTTP)"
 		}
 		add(RemoteEndpoint{
 			Kind:     "tailscale",
 			Label:    label,
 			URL:      fmt.Sprintf("ws://%s:%s/api/remote/ws", ip, port),
-			Priority: 20,
-		})
-	}
-
-	// 3. User-configured Custom URL (reverse proxy / Named Tunnel / Tailscale Serve).
-	s := rm.h.getSettings().Remote
-	if custom := normalizeRemoteWSURL(s.CustomURL, "/api/remote/ws"); custom != "" {
-		add(RemoteEndpoint{
-			Kind:     "custom",
-			Label:    "自定义域名",
-			URL:      custom,
-			Priority: 30,
-		})
-	}
-
-	// 4. Active cloudflared Quick Tunnel.
-	if tunnelURL != "" {
-		if wsURL := normalizeRemoteWSURL(tunnelURL, "/api/remote/ws"); wsURL != "" {
-			add(RemoteEndpoint{
-				Kind:     "cloudflared",
-				Label:    "Cloudflare 临时隧道",
-				URL:      wsURL,
-				Priority: 40,
-			})
-		}
-	}
-
-	// 5. Optional self-hosted Relay endpoint.
-	if relay := normalizeRelayClientWSURL(s.RelayURL, rm.deviceID, s.RelayToken); relay != "" {
-		add(RemoteEndpoint{
-			Kind:     "relay",
-			Label:    "自部署中继 Relay",
-			URL:      relay,
-			Priority: 50,
+			Priority: 85,
 		})
 	}
 
@@ -154,7 +173,7 @@ func discoverLANIPs() []string {
 	return append(priv, other...)
 }
 
-func (rm *RemoteManager) detectTailscale() (ips []string, dnsName string, found bool) {
+func (rm *RemoteManager) detectTailscale(listenPort string) (ips []string, dnsName string, serveHTTPS bool, found bool) {
 	// Fast check from network interfaces for 100.64.0.0/10 (Tailscale CGNAT).
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, iface := range ifaces {
@@ -184,7 +203,7 @@ func (rm *RemoteManager) detectTailscale() (ips []string, dnsName string, found 
 
 	bin := lookPath(rm.h.environ(), "tailscale")
 	if bin == "" {
-		return ips, "", found
+		return ips, "", false, found
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
@@ -193,7 +212,7 @@ func (rm *RemoteManager) detectTailscale() (ips []string, dnsName string, found 
 	hideWindow(cmd)
 	raw, err := cmd.Output()
 	if err != nil {
-		return ips, "", found
+		return ips, "", false, found
 	}
 	var st struct {
 		BackendState string `json:"BackendState"`
@@ -203,7 +222,7 @@ func (rm *RemoteManager) detectTailscale() (ips []string, dnsName string, found 
 		} `json:"Self"`
 	}
 	if json.Unmarshal(raw, &st) != nil || st.BackendState != "Running" {
-		return ips, "", found
+		return ips, "", false, found
 	}
 	found = true
 	dnsName = strings.TrimSuffix(strings.TrimSpace(st.Self.DNSName), ".")
@@ -216,7 +235,18 @@ func (rm *RemoteManager) detectTailscale() (ips []string, dnsName string, found 
 	if len(v4) > 0 {
 		ips = v4
 	}
-	return ips, dnsName, found
+	// Detect if `tailscale serve` is actively proxying HTTPS :443 to our local port.
+	if dnsName != "" && listenPort != "" {
+		sCtx, sCancel := context.WithTimeout(context.Background(), 1000*time.Millisecond)
+		sCmd := exec.CommandContext(sCtx, bin, "serve", "status", "--json")
+		sCmd.Env = rm.h.environ()
+		hideWindow(sCmd)
+		if sRaw, sErr := sCmd.Output(); sErr == nil && strings.Contains(string(sRaw), ":"+listenPort) {
+			serveHTTPS = true
+		}
+		sCancel()
+	}
+	return ips, dnsName, serveHTTPS, found
 }
 
 func normalizeRemoteWSURL(raw, defaultPath string) string {
