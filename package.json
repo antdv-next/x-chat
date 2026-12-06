@@ -66,7 +66,7 @@
     "antdv-next": "1.8.2",
     "codemirror": "^6.0.2",
     "dayjs": "^1.11.23",
-    "mygo-runtime": "0.10.0",
+    "mygo-runtime": "0.11.1",
     "qrcode": "^1.5.4",
     "shiki": "^3.23.0",
     "vue": "^3.5.47"
@@ -76,7 +76,7 @@
     "@types/qrcode": "^1.5.6",
     "@vitejs/plugin-vue": "^6.1.1",
     "esbuild": "^0.28.2",
-    "mygo-cli": "0.10.0",
+    "mygo-cli": "0.11.1",
     "typescript": "^5.9.3",
     "unocss": "^66.13.1",
     "vite": "^7.3.8",
