@@ -31,6 +31,7 @@ import {
 import type { Bot, SpaceFiles, SpaceInput } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import BotAvatarPicker from "./BotAvatarPicker.vue";
+import FolderPicker from "./FolderPicker.vue";
 import SpaceAvatarStack, { type SpaceStackAvatar } from "./SpaceAvatarStack.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 
@@ -53,6 +54,8 @@ const activeTab = ref<DialogTab>("basic");
 const name = ref("");
 const description = ref("");
 const cwd = ref("");
+const originalCwd = ref("");
+const folderOpen = ref(false);
 const leaderMode = ref<LeaderMode>("agent");
 const leaderName = ref("超管");
 const leaderAvatar = ref("");
@@ -285,6 +288,7 @@ watch(
       name.value = sp.name;
       description.value = sp.description ?? "";
       cwd.value = sp.cwd ?? "";
+      originalCwd.value = sp.cwd ?? "";
       const mode: LeaderMode =
         sp.leaderMode === "agent" || (!sp.leaderMode && Boolean(sp.leaderAgentId)) ? "agent" : "bot";
       leaderMode.value = mode;
@@ -306,6 +310,7 @@ watch(
       name.value = "";
       description.value = "";
       cwd.value = "";
+      originalCwd.value = "";
       leaderMode.value = "agent";
       leaderName.value = "超管";
       leaderAvatar.value = randomBotAvatar();
@@ -380,6 +385,31 @@ function onPickLeaderModel(value: string) {
 function onPickLeaderThought(value: string) {
   leaderThoughtValue.value = value || "";
   leaderThoughtConfigId.value = value ? leaderThoughtOpt.value?.id || "thought_level" : "";
+}
+
+const recentDirs = computed(() => (store.settings?.recentDirs ?? []).filter(Boolean).slice(0, 5));
+
+function shortDirName(p: string): string {
+  const norm = p.replace(/\\/g, "/").replace(/\/+$/, "");
+  return norm.split("/").filter(Boolean).pop() || p;
+}
+
+function onPickCwd(picked: string) {
+  const next = picked.trim();
+  cwd.value = next;
+  if (!isEdit.value && !name.value.trim() && next) {
+    name.value = shortDirName(next);
+  }
+  if (leaderMode.value === "agent" && leaderAgentId.value) {
+    void probeModels(leaderAgentId.value, next);
+  }
+}
+
+function clearCwd() {
+  cwd.value = "";
+  if (leaderMode.value === "agent" && leaderAgentId.value) {
+    void probeModels(leaderAgentId.value, "");
+  }
 }
 
 async function revealSpaceDir() {
@@ -590,14 +620,14 @@ async function submit() {
           <span class="text-[13.5px] fw-600 text-ink truncate">{{ activePaneTitle }}</span>
           <div class="flex items-center gap-1 flex-none">
             <template v-if="isEdit && (activeTab === 'soul' || activeTab === 'memory' || activeTab === 'roster')">
-              <Tooltip v-if="files?.dir && inApp" :title="`在访达中打开：${files.dir}`">
+              <Tooltip v-if="files?.dir && inApp" :title="`在访达中打开空间资料目录：${files.dir}`">
                 <button
                   type="button"
                   class="inline-flex items-center gap-1 h-6 px-2 rounded-[6px] border-0 bg-transparent text-[11px] text-ink-3 cursor-pointer transition-colors hover:bg-hover hover:text-ink"
                   @click="revealSpaceDir"
                 >
                   <FolderOpenOutlined />
-                  <span>打开目录</span>
+                  <span>资料目录</span>
                 </button>
               </Tooltip>
               <Tooltip v-if="editId" title="重新加载文件">
@@ -644,6 +674,76 @@ async function submit() {
                     :maxlength="120"
                     placeholder="可选：说明这个空间的目标与协作范围，会展示在顶栏"
                   />
+                </div>
+
+                <!-- Optional Bound Working Directory (Project Folder) -->
+                <div class="flex flex-col gap-1.5">
+                  <div class="flex items-center justify-between gap-2">
+                    <label class="text-[12px] fw-580 text-ink">
+                      工作目录
+                      <span class="ml-1 text-[11px] fw-400 text-ink-3">可选 · 绑定后类似于项目工作区</span>
+                    </label>
+                  </div>
+                  <div
+                    class="min-h-[36px] px-2.5 py-1.5 rounded-[9px] border border-solid border-line bg-hover/35 flex items-center gap-2 min-w-0"
+                  >
+                    <FolderOpenOutlined
+                      class="text-[13px] flex-none"
+                      :class="cwd ? 'text-ink-2' : 'text-ink-3'"
+                    />
+                    <span
+                      v-if="cwd"
+                      class="flex-1 min-w-0 font-mono text-[12px] text-ink truncate"
+                      :title="cwd"
+                    >
+                      {{ cwd }}
+                    </span>
+                    <span v-else class="flex-1 min-w-0 text-[12px] text-ink-3 truncate">
+                      默认使用空间独立工作区（与章程、记忆隔离）
+                    </span>
+                    <div class="flex items-center gap-1 flex-none">
+                      <button
+                        type="button"
+                        class="h-[24px] px-2 rounded-[6px] border border-solid border-line bg-modal text-[11.5px] text-ink-2 cursor-pointer transition-colors hover:border-line-strong hover:text-ink"
+                        @click="folderOpen = true"
+                      >
+                        {{ cwd ? "更换" : "绑定目录" }}
+                      </button>
+                      <button
+                        v-if="cwd"
+                        type="button"
+                        class="h-[24px] px-2 rounded-[6px] border border-solid border-transparent bg-transparent text-[11.5px] text-ink-3 cursor-pointer transition-colors hover:bg-hover hover:text-ink"
+                        title="解除项目目录绑定，恢复使用空间独立工作区"
+                        @click="clearCwd"
+                      >
+                        清除
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="recentDirs.length > 0" class="flex items-center flex-wrap gap-1.5 pt-0.5">
+                    <span class="text-[11px] text-ink-3">最近：</span>
+                    <button
+                      v-for="dir in recentDirs"
+                      :key="dir"
+                      type="button"
+                      class="inline-flex items-center gap-1 h-[22px] max-w-[170px] px-2 rounded-[6px] border border-solid text-[11px] font-mono cursor-pointer transition-colors"
+                      :class="
+                        cwd === dir
+                          ? 'border-line-strong bg-modal text-ink fw-540'
+                          : 'border-line bg-transparent text-ink-3 hover:bg-hover hover:text-ink'
+                      "
+                      :title="dir"
+                      @click="onPickCwd(dir)"
+                    >
+                      <span class="truncate">{{ shortDirName(dir) }}</span>
+                    </button>
+                  </div>
+                  <div class="text-[11px] text-ink-3 leading-[1.5]">
+                    空间章程、共享记忆与聊天记录始终由 x-chat 独立托管，不会写入绑定的项目目录。
+                    <span v-if="isEdit && cwd.trim() !== originalCwd" class="text-warn">
+                      保存后，空间成员将在下次发言时切换到新工作目录。
+                    </span>
+                  </div>
                 </div>
               </div>
 
@@ -1114,5 +1214,5 @@ async function submit() {
     </div>
   </Modal>
 
-
+  <FolderPicker v-model:open="folderOpen" :path="cwd" @pick="onPickCwd" />
 </template>

@@ -139,8 +139,9 @@ type Space struct {
 	ID                  string   `json:"id"`
 	Name                string   `json:"name"`
 	Description         string   `json:"description,omitempty"`
-	Cwd                 string   `json:"cwd,omitempty"`        // optional bound project directory
-	Dir                 string   `json:"dir,omitempty"`        // on-disk space directory (~/.config/x-chat/spaces/<id>)
+	Cwd                 string   `json:"cwd,omitempty"`          // optional bound external project directory
+	Dir                 string   `json:"dir,omitempty"`          // on-disk space metadata directory (~/.config/x-chat/spaces/<id>)
+	WorkspaceDir        string   `json:"workspaceDir,omitempty"` // derived effective working directory (Cwd when bound, otherwise Dir/workspace)
 	LeaderMode          string   `json:"leaderMode,omitempty"` // "agent" (space super-admin Leader Bot) | "bot" (an existing member Bot)
 	LeaderName          string   `json:"leaderName,omitempty"`
 	LeaderAvatar        string   `json:"leaderAvatar,omitempty"`

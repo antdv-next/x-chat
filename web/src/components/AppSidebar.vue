@@ -1210,6 +1210,7 @@ const filteredSpaces = computed(() => {
         !q ||
         sp.name.toLowerCase().includes(q) ||
         (sp.description ?? "").toLowerCase().includes(q) ||
+        (sp.cwd ?? "").toLowerCase().includes(q) ||
         (sp.preview ?? "").toLowerCase().includes(q) ||
         sp.memberBotIds.some((bid) => (botById(bid)?.name ?? "").toLowerCase().includes(q)),
     );
@@ -1906,12 +1907,24 @@ async function confirmDeleteSpaceSession() {
 
               <SpaceAvatarStack :avatars="spaceStackAvatars(sp)" :max="3" :size="20" />
 
-              <span
-                class="flex-1 min-w-0 truncate text-[12.5px] fw-600 group-hover/sp:pr-[42px] group-focus-within/sp:pr-[42px]"
-                :class="[store.activeSpaceId === sp.id ? 'text-ink' : '', spaceNamePadClass(sp)]"
+              <div
+                class="flex-1 min-w-0 flex flex-col group-hover/sp:pr-[42px] group-focus-within/sp:pr-[42px]"
+                :class="spaceNamePadClass(sp)"
               >
-                {{ sp.name }}
-              </span>
+                <span
+                  class="truncate text-[12.5px] fw-600 leading-[1.3]"
+                  :class="store.activeSpaceId === sp.id ? 'text-ink' : ''"
+                >
+                  {{ sp.name }}
+                </span>
+                <span
+                  v-if="sp.cwd"
+                  class="truncate text-[10px] font-mono text-ink-3 leading-[1.25] mt-[1px]"
+                  :title="`工作目录：${sp.cwd}`"
+                >
+                  {{ shortDir(sp.cwd) }}
+                </span>
+              </div>
 
               <!-- Compact Pin & Status Indicator (fades out on hover / open menu; never uses display:none) -->
               <div
@@ -2441,7 +2454,10 @@ async function confirmDeleteSpaceSession() {
       @cancel="spaceToDelete = null"
     >
       <p class="m-0 text-[13px] text-ink-2">
-        将删除「{{ spaceToDelete?.name }}」的聊天记录与空间目录（SOUL.md / MEMORY.md / ROSTER.md），各个 Bot 本身不受影响。
+        将删除「{{ spaceToDelete?.name }}」的聊天记录与空间资料目录（SOUL.md / MEMORY.md / ROSTER.md），各个 Bot 本身不受影响。
+      </p>
+      <p v-if="spaceToDelete?.cwd" class="m-0 mt-2 text-[12px] text-ink-3">
+        已绑定的项目目录 <code class="font-mono text-ink-2">{{ spaceToDelete.cwd }}</code> 不会被删除。
       </p>
     </Modal>
 

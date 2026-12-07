@@ -1351,3 +1351,175 @@ func TestParseSpaceDispatchesDedicatedLeaderSelfDispatch(t *testing.T) {
 		t.Fatalf("leader mention prompt missing self-dispatch guard:\n%s", prompt)
 	}
 }
+
+func TestSpaceWorkspaceDirIsolationAndBinding(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	h.settings.DefaultAgent = "claude-code"
+
+	// 1. Unbound space uses an isolated <sp.Dir>/workspace directory, keeping
+	// SOUL.md / MEMORY.md / ROSTER.md / sessions out of the working directory.
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:          "研发协作群",
+		LeaderMode:    "agent",
+		LeaderName:    "超管",
+		LeaderAgentID: "claude-code",
+		MemberBotIDs:  []string{"bot-fe", "bot-qa"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+	wantDefaultWS := filepath.Join(sp.Dir, "workspace")
+	if sp.Cwd != "" {
+		t.Fatalf("expected empty Cwd, got %q", sp.Cwd)
+	}
+	if sp.WorkspaceDir != wantDefaultWS {
+		t.Fatalf("expected default WorkspaceDir %q, got %q", wantDefaultWS, sp.WorkspaceDir)
+	}
+	if !isDir(wantDefaultWS) {
+		t.Fatalf("expected default workspace directory to exist at %q", wantDefaultWS)
+	}
+	nodes, err := listWorkspaceTree(sp.WorkspaceDir)
+	if err != nil {
+		t.Fatalf("listWorkspaceTree(default): %v", err)
+	}
+	if len(nodes) != 0 {
+		t.Fatalf("expected clean default workspace free of SOUL/MEMORY/sessions, got %+v", nodes)
+	}
+
+	// Seed persisted member ACP sessions across multiple space sessions so we can
+	// verify switching cwd resets EVERY member (leader + all member bots).
+	sess2, err := api.NewSpaceSession(sp.ID, "需求二")
+	if err != nil {
+		t.Fatalf("NewSpaceSession: %v", err)
+	}
+	for _, sid := range []string{sp.ActiveSessionID, sess2.ID} {
+		for _, bid := range []string{spaceLeaderBotID, "bot-fe", "bot-qa"} {
+			h.spaces.setMemberState(sp.ID, sid, bid, func(ms *SpaceMemberState) {
+				ms.AcpSessionID = "acp-" + sid + "-" + bid
+			})
+		}
+	}
+
+	// 2. Bind external project directory via SetSpaceCwd.
+	projectA := t.TempDir()
+	sentinelA := filepath.Join(projectA, "README.md")
+	if err := os.WriteFile(sentinelA, []byte("# project A\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	bound, err := api.SetSpaceCwd(sp.ID, projectA)
+	if err != nil {
+		t.Fatalf("SetSpaceCwd(projectA): %v", err)
+	}
+	if bound.Cwd != projectA || bound.WorkspaceDir != projectA {
+		t.Fatalf("expected Cwd and WorkspaceDir = %q, got cwd=%q ws=%q", projectA, bound.Cwd, bound.WorkspaceDir)
+	}
+	if bound.Dir != sp.Dir {
+		t.Fatalf("metadata Dir must stay unchanged: got %q want %q", bound.Dir, sp.Dir)
+	}
+	// External project directory must remain completely unpolluted by space metadata.
+	for _, metaFile := range []string{"SOUL.md", "MEMORY.md", "ROSTER.md", "sessions"} {
+		if _, err := os.Stat(filepath.Join(projectA, metaFile)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("external project dir polluted with %s", metaFile)
+		}
+	}
+	// RecentDirs should remember projectA without altering DefaultAgent.
+	if len(h.settings.RecentDirs) == 0 || h.settings.RecentDirs[0] != projectA {
+		t.Fatalf("expected RecentDirs[0] = %q, got %v", projectA, h.settings.RecentDirs)
+	}
+	if h.settings.DefaultAgent != "claude-code" {
+		t.Fatalf("DefaultAgent should remain untouched, got %q", h.settings.DefaultAgent)
+	}
+	// Every member across every session must have its AcpSessionID cleared.
+	for _, sid := range []string{sp.ActiveSessionID, sess2.ID} {
+		for _, bid := range []string{spaceLeaderBotID, "bot-fe", "bot-qa"} {
+			if got := h.spaces.memberState(sp.ID, sid, bid).AcpSessionID; got != "" {
+				t.Fatalf("expected AcpSessionID reset for session=%s bot=%s, still %q", sid, bid, got)
+			}
+		}
+	}
+	// ROSTER.md should reflect both bound project dir and space metadata dir.
+	files, err := api.GetSpaceFiles(sp.ID)
+	if err != nil {
+		t.Fatalf("GetSpaceFiles: %v", err)
+	}
+	if !strings.Contains(files.Roster, projectA) || !strings.Contains(files.Roster, sp.Dir) {
+		t.Fatalf("expected ROSTER.md to include both projectA and metadata dir:\n%s", files.Roster)
+	}
+
+	// 3. Clearing cwd restores the isolated default workspace and resets members again.
+	h.spaces.setMemberState(sp.ID, bound.ActiveSessionID, "bot-fe", func(ms *SpaceMemberState) {
+		ms.AcpSessionID = "acp-after-bind"
+	})
+	unbound, err := api.SetSpaceCwd(sp.ID, "")
+	if err != nil {
+		t.Fatalf("SetSpaceCwd(clear): %v", err)
+	}
+	if unbound.Cwd != "" || unbound.WorkspaceDir != wantDefaultWS {
+		t.Fatalf("expected cleared cwd and default workspace %q, got cwd=%q ws=%q", wantDefaultWS, unbound.Cwd, unbound.WorkspaceDir)
+	}
+	if got := h.spaces.memberState(sp.ID, bound.ActiveSessionID, "bot-fe").AcpSessionID; got != "" {
+		t.Fatalf("expected member AcpSessionID reset after clearing cwd, got %q", got)
+	}
+
+	// 4. Re-bind projectA and delete space: space metadata Dir is deleted, but
+	// user's bound project directory and its files must NEVER be deleted.
+	if _, err := api.SetSpaceCwd(sp.ID, projectA); err != nil {
+		t.Fatalf("re-bind projectA: %v", err)
+	}
+	if err := api.DeleteSpace(sp.ID); err != nil {
+		t.Fatalf("DeleteSpace: %v", err)
+	}
+	if _, err := os.Stat(sentinelA); err != nil {
+		t.Fatalf("bound external project file should survive DeleteSpace: %v", err)
+	}
+}
+
+func TestSpacePromptDirectoryBoundaries(t *testing.T) {
+	sf := SpaceFiles{
+		SpaceID:    "sp-1",
+		Dir:        "/tmp/spaces/sp-1",
+		SoulPath:   "/tmp/spaces/sp-1/SOUL.md",
+		MemoryPath: "/tmp/spaces/sp-1/MEMORY.md",
+		Soul:       "# 章程",
+		Memory:     "# 记忆",
+		Roster:     "# 花名册",
+	}
+	bf := BotFiles{MemoryPath: "/tmp/bots/bot-fe/MEMORY.md"}
+	member := Bot{ID: "bot-fe", Name: "前端"}
+
+	// Unbound space: uses <dir>/workspace and allows outputs/ in current working dir.
+	unboundSp := Space{
+		ID:           "sp-1",
+		Name:         "创作群",
+		Dir:          "/tmp/spaces/sp-1",
+		LeaderMode:   "agent",
+		MemberBotIDs: []string{"bot-fe"},
+	}
+	unboundHashes := computeSpacePromptHashes(unboundSp, sf, bf, false, false)
+	unboundPrompt := buildSpaceMemberPrompt(unboundSp, member, sf, bf, SpaceMemberState{}, unboundHashes, true, "", "dispatch", "写大纲")
+	if !strings.Contains(unboundPrompt, "当前执行工作目录（空间独立工作区）: "+filepath.Join("/tmp/spaces/sp-1", "workspace")) {
+		t.Fatalf("unbound prompt missing isolated workspace dir:\n%s", unboundPrompt)
+	}
+	if !strings.Contains(unboundPrompt, "长产物优先落盘") {
+		t.Fatalf("unbound prompt should keep outputs/ guidance:\n%s", unboundPrompt)
+	}
+
+	// Bound project space: distinguishes project cwd vs metadata dir and forbids polluting repo root.
+	boundSp := unboundSp
+	boundSp.Cwd = "/tmp/projects/my-app"
+	boundHashes := computeSpacePromptHashes(boundSp, sf, bf, false, false)
+	boundPrompt := buildSpaceMemberPrompt(boundSp, member, sf, bf, SpaceMemberState{}, boundHashes, true, "", "dispatch", "修 bug")
+	if !strings.Contains(boundPrompt, "当前执行工作目录（已绑定项目目录）: /tmp/projects/my-app") {
+		t.Fatalf("bound prompt missing bound project dir:\n%s", boundPrompt)
+	}
+	if !strings.Contains(boundPrompt, "空间元数据目录（章程/记忆）: /tmp/spaces/sp-1") {
+		t.Fatalf("bound prompt missing metadata dir:\n%s", boundPrompt)
+	}
+	if !strings.Contains(boundPrompt, "不要随意在项目根目录新建 `outputs/`") {
+		t.Fatalf("bound prompt missing anti-pollution guard:\n%s", boundPrompt)
+	}
+	if unboundHashes.rulesHash == boundHashes.rulesHash {
+		t.Fatalf("expected rulesHash to differ between unbound and project-bound spaces")
+	}
+}

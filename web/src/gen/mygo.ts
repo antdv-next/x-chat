@@ -468,10 +468,12 @@ export interface Space {
   id: string;
   name: string;
   description?: string;
-  /** optional bound project directory */
+  /** optional bound external project directory */
   cwd?: string;
-  /** on-disk space directory (~/.config/x-chat/spaces/<id>) */
+  /** on-disk space metadata directory (~/.config/x-chat/spaces/<id>) */
   dir?: string;
+  /** derived effective working directory (Cwd when bound, otherwise Dir/workspace) */
+  workspaceDir?: string;
   /** "agent" (space super-admin Leader Bot) | "bot" (an existing member Bot) */
   leaderMode?: string;
   leaderName?: string;
@@ -1049,6 +1051,8 @@ export const Host = {
   termWrite: bind<[string, string], void>("Host.TermWrite", (id: string, data: string) => [id, data]),
   /** UninstallAgent removes an installed agent via its detected original channel. */
   uninstallAgent: bind<[string], AgentUpdateResult | null>("Host.UninstallAgent", (agentID: string) => [agentID]),
+  /** SetSpaceCwd binds, switches, or clears (empty string) a space's external working directory. */
+  setSpaceCwd: bind<[string, string], Space>("Host.SetSpaceCwd", (id: string, cwd: string) => [id, cwd]),
   /** UpdateSpace updates a space's name, members, lead, directory, or permission policy and refreshes ROSTER.md. */
   updateSpace: bind<[string, SpaceInput], Space>("Host.UpdateSpace", (id: string, in_: SpaceInput) => [id, in_]),
   /**

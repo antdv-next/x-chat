@@ -23,7 +23,7 @@ import type { VNodeChild } from "vue";
 import { api, inApp } from "../api";
 import { defineSkeletonAsyncComponent } from "../asyncComponent";
 import { renderFileIcon } from "../fileIcons";
-import { fileViewerMode, store } from "../store";
+import { activeSpace, fileViewerMode, store } from "../store";
 import type { WorkspaceNode } from "../types";
 import {
   hasDirtyTabUnder,
@@ -126,6 +126,9 @@ watch(activeEditorPath, (activePath) => {
 });
 
 const shortFolder = computed(() => {
+  if (store.navMode === "space" && activeSpace.value && !activeSpace.value.cwd) {
+    return "独立工作区";
+  }
   const parts = props.cwd.replace(/\\/g, "/").split("/").filter(Boolean);
   return parts[parts.length - 1] || props.cwd || "~";
 });
@@ -885,7 +888,7 @@ async function refreshFiles() {
             >
               <!-- Exact 38px Header aligned with Editor Tab Bar: Left-aligned Icon-only Mode Switcher -->
               <div class="flex-none h-[38px] flex items-center justify-between gap-2 px-2 border-0 border-b border-solid border-line bg-surface-2">
-                <div class="inline-flex items-center gap-1" role="tablist" aria-label="文件面板模式">
+                <div class="inline-flex items-center gap-1 flex-none" role="tablist" aria-label="文件面板模式">
                   <Tooltip title="文件树" :mouse-enter-delay="0.35">
                     <button
                       type="button"
@@ -919,6 +922,11 @@ async function refreshFiles() {
                     </button>
                   </Tooltip>
                 </div>
+                <Tooltip v-if="props.cwd" :title="props.cwd" :mouse-enter-delay="0.35">
+                  <span class="min-w-0 truncate text-[11px] font-mono text-ink-3 px-1">
+                    {{ shortFolder }}
+                  </span>
+                </Tooltip>
               </div>
 
               <!-- Explorer Tree Sub-view -->

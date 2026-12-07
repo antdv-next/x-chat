@@ -39,6 +39,7 @@ export interface Space {
   description?: string;
   cwd?: string;
   dir?: string;
+  workspaceDir?: string;
   leaderMode?: "agent" | "bot";
   leaderName?: string;
   leaderAvatar?: string;
