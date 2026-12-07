@@ -103,25 +103,45 @@ function runsOfBot(botId: string): BotRunItem[] {
   return list.filter((it): it is BotRunItem => it.kind === "bot_run" && it.botId === botId);
 }
 
+const dispatchTaskByRunId = computed(() => {
+  const map = new Map<string, string>();
+  const all = activeSpaceTranscript.value?.items ?? [];
+  for (const it of all) {
+    if (it.kind !== "bot_run") continue;
+    for (const seg of it.segments) {
+      if (seg.kind !== "dispatch") continue;
+      for (const d of seg.dispatches) {
+        if (d.runId && d.task) map.set(d.runId, d.task);
+      }
+    }
+  }
+  return map;
+});
+
 const inspectTurns = computed<InspectTurn[]>(() => {
   if (!inspectDisplay.value) return [];
   const all = activeSpaceTranscript.value?.items ?? [];
   const botId = inspectDisplay.value.botId;
+  const fullTasks = dispatchTaskByRunId.value;
   const out: InspectTurn[] = [];
 
   for (let i = 0; i < all.length; i++) {
     const it = all[i];
     if (it.kind !== "bot_run" || it.botId !== botId) continue;
 
-    if (it.source === "dispatch" && it.task) {
-      out.push({
-        run: it,
-        promptText: it.task,
-        promptFrom: "lead",
-        promptSenderName: it.dispatchedBy || leadMember.value?.botName || "超管",
-        promptTime: it.startedAt,
-      });
-      continue;
+    if (it.source === "dispatch") {
+      const fullTask = fullTasks.get(it.id);
+      const taskText = fullTask && fullTask.length >= (it.task?.length ?? 0) ? fullTask : it.task;
+      if (taskText) {
+        out.push({
+          run: it,
+          promptText: taskText,
+          promptFrom: "lead",
+          promptSenderName: it.dispatchedBy || leadMember.value?.botName || "超管",
+          promptTime: it.startedAt,
+        });
+        continue;
+      }
     }
 
     if (it.source === "handoff") {

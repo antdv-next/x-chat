@@ -3452,7 +3452,7 @@ func (h *Host) invokeSpaceBot(
 		}
 		h.spaceMu.Unlock()
 		h.pushSpaceLive(spaceID, sessionID)
-		h.emitSpace(runKey, Event{
+		errStartEv := Event{
 			"type":      "bot_run_start",
 			"runId":     runID,
 			"botId":     bot.ID,
@@ -3461,9 +3461,13 @@ func (h *Host) invokeSpaceBot(
 			"agentName": agentName,
 			"isLead":    isLead,
 			"source":    source,
-			"task":      oneLine(instruction, 120),
 			"t":         now(),
-		})
+		}
+		if source == "dispatch" || source == "handoff" {
+			errStartEv["task"] = strings.TrimSpace(instruction)
+			errStartEv["dispatchedBy"] = dispatchedBy
+		}
+		h.emitSpace(runKey, errStartEv)
 		h.emitSpace(runKey, Event{
 			"type":       "bot_run_end",
 			"runId":      runID,
@@ -3602,7 +3606,7 @@ func (h *Host) invokeSpaceBot(
 		"t":         run.startedAt,
 	}
 	if source == "dispatch" || source == "handoff" {
-		startEv["task"] = oneLine(instruction, 140)
+		startEv["task"] = strings.TrimSpace(instruction)
 		startEv["dispatchedBy"] = dispatchedBy
 	}
 	h.emitSpace(runKey, startEv)

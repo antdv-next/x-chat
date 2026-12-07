@@ -1188,6 +1188,26 @@ function toggleWorkerQuote(runId: string) {
   expandedWorkerQuotes.value = next;
 }
 
+const dispatchTaskByRunId = computed(() => {
+  const map = new Map<string, string>();
+  for (const it of items.value) {
+    if (it.kind !== "bot_run") continue;
+    for (const seg of it.segments) {
+      if (seg.kind !== "dispatch") continue;
+      for (const d of seg.dispatches) {
+        if (d.runId && d.task) map.set(d.runId, d.task);
+      }
+    }
+  }
+  return map;
+});
+
+function workerTaskOf(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
+  const full = dispatchTaskByRunId.value.get(run.id);
+  if (full && full.length >= (run.task?.length ?? 0)) return full;
+  return run.task ?? "";
+}
+
 function isLongTaskQuote(task: string): boolean {
   return task.length > 64 || task.includes("\n");
 }
@@ -1780,21 +1800,21 @@ async function confirmDelete() {
                     <div class="min-w-0">
                       <!-- Feishu-style Single-Line Dispatched / Handed-off Task Quote -->
                       <div
-                        v-if="(item.source === 'dispatch' || item.source === 'handoff') && item.task"
+                        v-if="(item.source === 'dispatch' || item.source === 'handoff') && workerTaskOf(item)"
                         class="mb-2"
                       >
                         <div
                           v-if="!expandedWorkerQuotes.has(item.id)"
                           class="flex items-center gap-2 pl-2.5 pr-2 py-[3px] border-0 border-l-[2.5px] border-solid border-l-line-strong rounded-r-[6px] text-[12px] text-ink-3 leading-relaxed transition-colors duration-130"
                           :class="dispatchOriginRunId(item) ? 'cursor-pointer hover:bg-hover/65 hover:text-ink-2' : 'bg-hover/35'"
-                          :title="dispatchOriginRunId(item) ? '点击回跳至派发消息' : item.task"
+                          :title="dispatchOriginRunId(item) ? '点击回跳至派发消息' : workerTaskOf(item)"
                           @click="dispatchOriginRunId(item) && scrollToItemStart(dispatchOriginRunId(item), true, true)"
                         >
                           <span class="truncate flex-1 min-w-0">
-                            <span class="text-ink-2 fw-540">{{ quoteSenderName(item) }}：</span>{{ item.task.replace(/\s+/g, " ") }}
+                            <span class="text-ink-2 fw-540">{{ quoteSenderName(item) }}：</span>{{ workerTaskOf(item).replace(/\s+/g, " ") }}
                           </span>
                           <button
-                            v-if="isLongTaskQuote(item.task)"
+                            v-if="isLongTaskQuote(workerTaskOf(item))"
                             type="button"
                             class="flex-none p-0 border-0 bg-transparent text-[11.5px] fw-530 text-mention cursor-pointer hover:underline"
                             @click.stop="toggleWorkerQuote(item.id)"
@@ -1831,7 +1851,7 @@ async function confirmDelete() {
                             </div>
                           </div>
                           <TextBlock
-                            :content="item.task"
+                            :content="workerTaskOf(item)"
                             :streaming="false"
                             class-name="xc-md-task"
                             :config="spaceMarkdownConfig"
