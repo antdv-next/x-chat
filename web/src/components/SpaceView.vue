@@ -1607,8 +1607,44 @@ async function confirmDelete() {
           </template>
           <template #default="{ item: itemId, index: idx }">
             <template v-for="entry in [entryById.get(itemId)!]" :key="entry.summary.itemId">
-            <div v-if="!entry.item" class="flex justify-center py-5 text-[12px] text-ink-3">
-              <span class="animate-xc-pulse">正在加载消息…</span>
+            <div v-if="!entry.item" class="py-2" aria-busy="true">
+              <div v-if="entry.summary.kind === 'notice'" class="flex justify-center my-1.5 px-3">
+                <span class="xc-skel-bar h-[24px] w-[180px] rounded-full" />
+              </div>
+              <div v-else-if="entry.summary.kind === 'user'" class="flex items-start justify-end gap-2.5 pt-2 pb-1">
+                <div class="w-[min(340px,68%)] rounded-[16px] rounded-tr-[6px] bg-surface/80 border border-solid border-line px-4 py-3 flex flex-col gap-2">
+                  <span class="xc-skel-bar h-[13px] w-[88%] rounded-[6px]" />
+                  <span class="xc-skel-bar h-[13px] w-[54%] rounded-[6px]" />
+                </div>
+                <div class="mt-[5px] w-8 h-8 rounded-full inline-flex items-center justify-center overflow-hidden flex-none bg-surface border border-solid border-line text-ink-3 opacity-70">
+                  <img v-if="store.userAvatar" :src="store.userAvatar" alt="我" class="w-full h-full object-cover block" />
+                  <Icon v-else icon="lucide:user" :width="15" :height="15" />
+                </div>
+              </div>
+              <div v-else class="flex items-start gap-2.5 pt-2 pb-1">
+                <div class="w-8 h-8 flex-none opacity-75">
+                  <BotAvatar
+                    v-if="entry.summary.botId"
+                    :avatar="botAvatarOf(entry.summary.botId)"
+                    :name="entry.summary.botName || ''"
+                    :size="32"
+                    :halo="false"
+                  />
+                  <span v-else class="xc-skel-bar block w-8 h-8 rounded-[10px]" />
+                </div>
+                <div class="flex-1 min-w-0 max-w-[680px] flex flex-col gap-2.5">
+                  <div class="flex items-center gap-2 h-8">
+                    <span v-if="entry.summary.botName" class="text-[12.5px] fw-560 text-ink-3">{{ entry.summary.botName }}</span>
+                    <span v-else class="xc-skel-bar h-[13px] w-[76px] rounded-[5px]" />
+                    <span v-if="entry.summary.t" class="text-[11px] font-mono text-ink-3/70">{{ timeOnlyText(entry.summary.t) }}</span>
+                  </div>
+                  <div class="flex flex-col gap-2">
+                    <span class="xc-skel-bar h-[13px] w-[84%] rounded-[6px]" />
+                    <span class="xc-skel-bar h-[13px] w-[94%] rounded-[6px]" />
+                    <span class="xc-skel-bar h-[13px] w-[58%] rounded-[6px]" />
+                  </div>
+                </div>
+              </div>
             </div>
             <template v-else>
             <template v-for="item in [entry.item]" :key="item.id">
@@ -2350,5 +2386,32 @@ async function confirmDelete() {
 }
 .xc-mention-pill:hover {
   background: var(--mention-hover);
+}
+
+.xc-skel-bar {
+  display: block;
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--ink) 5%, transparent) 25%,
+    color-mix(in srgb, var(--ink) 11%, transparent) 50%,
+    color-mix(in srgb, var(--ink) 5%, transparent) 75%
+  );
+  background-size: 200% 100%;
+  animation: xc-skel-shimmer 1.5s ease-in-out infinite;
+}
+
+@keyframes xc-skel-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .xc-skel-bar {
+    animation: none;
+  }
 }
 </style>
