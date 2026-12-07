@@ -127,6 +127,7 @@ export function spaceEventKey(e: SpaceEvent): string {
   if (e.type === "permission_request" || e.type === "permission_resolved") return `${e.type}:${e.requestId}`;
   if (e.type === "tool_call" || e.type === "tool_call_update") return `tool:${e.runId ?? ""}:${e.toolCall.toolCallId}`;
   if (e.type === "plan") return `plan:${e.runId ?? ""}`;
+  if (e.type === "space_dispatch" && e.batchId) return `dispatch:${e.batchId}`;
   return `${e.type}:${e.seq ?? ""}:${e.t ?? ""}:${JSON.stringify(e)}`;
 }
 

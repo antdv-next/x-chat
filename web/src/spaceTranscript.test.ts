@@ -440,4 +440,52 @@ describe("space transcript equal-seq frames", () => {
     putCanonicalEvent(canonical, { ...request, resolved: { optionId: "allow", auto: false } });
     expect(canonical.get("permission-event")).toMatchObject({ resolved: { optionId: "allow", auto: false } });
   });
+
+  it("does not duplicate space_dispatch when resume snapshot and buffered live push race", async () => {
+    const summary = item("run-1", 1);
+    const initial = detail(summary, [], 2);
+    const dispatchEntry = { runId: "worker-1", botId: "worker", botName: "前端专家", task: "落地设计稿" };
+    const persistedDispatch: SpaceEvent = {
+      type: "space_dispatch",
+      eventId: "event-4",
+      seq: 4,
+      runId: "run-1",
+      botId: "lead",
+      batchId: "batch-1",
+      dispatches: [dispatchEntry],
+      t: 4000,
+    };
+    const liveDispatchWithoutEventId: SpaceEvent = {
+      type: "space_dispatch",
+      seq: 4,
+      runId: "run-1",
+      botId: "lead",
+      batchId: "batch-1",
+      dispatches: [dispatchEntry],
+      t: 4000,
+    };
+    const { session, host } = harness(initial, {
+      "run-1": { item: { ...summary, seqEnd: 2 }, events: [start(1), delta(2, "done")] },
+    });
+    await session.open(initial);
+    await session.ensureItem("run-1");
+
+    host.resumeSpaceStream.mockResolvedValueOnce({
+      latestSeq: 4,
+      items: [{ ...summary, seqEnd: 4 }],
+      shards: [{ item: { ...summary, seqEnd: 4 }, events: [start(1), delta(2, "done"), persistedDispatch] }],
+      nextAfterSeq: 4,
+      complete: true,
+    });
+    await session.resume();
+    session.push([liveDispatchWithoutEventId]);
+    session.flush();
+
+    const run = session.state.items[0];
+    expect(run.kind).toBe("bot_run");
+    if (run.kind !== "bot_run") return;
+    const dispatches = run.segments.filter((s) => s.kind === "dispatch");
+    expect(dispatches).toHaveLength(1);
+    expect(dispatches[0].kind === "dispatch" && dispatches[0].dispatches).toHaveLength(1);
+  });
 });

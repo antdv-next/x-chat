@@ -937,23 +937,6 @@ watch(
   },
 );
 
-function sourceLabel(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
-  switch (run.source) {
-    case "mention":
-      return "回复 @你";
-    case "dispatch":
-      return run.dispatchedBy ? `回复 @${run.dispatchedBy}` : "回复 @超管";
-    case "handoff":
-      return "接手成员任务";
-    case "callback":
-      return "汇总汇报";
-    case "summarize":
-      return "沉淀记忆";
-    default:
-      return "";
-  }
-}
-
 function mentionsMe(run: Extract<SpaceItem, { kind: "bot_run" }>): boolean {
   const text = spaceBotAnswerText(run);
   if (!text) return false;
@@ -1770,12 +1753,6 @@ async function confirmDelete() {
                         class="text-[10.5px] text-ink-3 px-1.5 py-[1px] rounded bg-hover border border-solid border-line"
                       >
                         {{ item.agentName }}
-                      </span>
-                      <span
-                        v-if="sourceLabel(item)"
-                        class="text-[10.5px] text-ink-3 px-1.5 py-[1px] rounded-[4px] bg-hover/80"
-                      >
-                        {{ sourceLabel(item) }}
                       </span>
                       <span
                         v-if="mentionsMe(item)"

@@ -974,3 +974,47 @@ func TestSpaceOpenLegacyAfterMigrationFailureServesLegacyEvents(t *testing.T) {
 		t.Fatalf("open lost legacy events after migration failure: state=%q events=%+v", detail.StorageState, detail.Events)
 	}
 }
+
+func TestSpaceV2LateEventStampsEventIDForLivePush(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{Name: "晚到事件 ID", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	if _, err := h.spaces.append(runKey,
+		Event{"type": "bot_run_start", "runId": "lead-run", "botId": "bot-lead", "botName": "Lead"},
+		Event{"type": "bot_run_end", "runId": "lead-run", "stopReason": "end_turn"},
+	); err != nil {
+		t.Fatal(err)
+	}
+	stamped, err := h.spaces.append(runKey, Event{
+		"type":    "space_dispatch",
+		"runId":   "lead-run",
+		"botId":   "bot-lead",
+		"batchId": "batch-1",
+		"dispatches": []map[string]any{
+			{"runId": "worker-1", "botId": "bot-worker", "botName": "Worker", "task": "do it"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stamped) != 1 {
+		t.Fatalf("expected 1 stamped event, got %d", len(stamped))
+	}
+	pushedID := spaceString(stamped[0], "eventId")
+	if pushedID == "" {
+		t.Fatalf("late space_dispatch push missing eventId: %+v", stamped[0])
+	}
+	shard, err := api.GetSpaceShard(sp.ID, sp.ActiveSessionID, "lead-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shard.Events) != 3 {
+		t.Fatalf("expected 3 events in shard, got %d", len(shard.Events))
+	}
+	if persistedID := spaceString(shard.Events[2], "eventId"); persistedID != pushedID {
+		t.Fatalf("pushed eventId %q != persisted eventId %q", pushedID, persistedID)
+	}
+}

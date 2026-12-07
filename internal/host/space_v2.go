@@ -1142,6 +1142,7 @@ func (r *spaceSessionRepository) appendLateEventLocked(item SpaceIndexItem, even
 	if eventID == "" {
 		eventID = fmt.Sprintf("event-%d", eventSeq(event))
 	}
+	event["eventId"] = eventID
 	record := spaceEventRecord{Seq: eventSeq(event), UpdateSeq: eventSeq(event), EventID: eventID, Event: event}
 	frame, err := encodeSpaceEventRecord(record)
 	if err != nil {

@@ -500,6 +500,15 @@ function applySpaceOne(tr: SpaceTranscript, e: SpaceEvent): void {
       const run = findBotRunForStream(tr, e.runId, e.botId);
       if (!run) return;
       closeThought(run, t);
+      if (e.batchId) {
+        const existing = run.segments.find(
+          (s): s is Extract<Segment, { kind: "dispatch" }> => s.kind === "dispatch" && s.batchId === e.batchId,
+        );
+        if (existing) {
+          existing.dispatches = e.dispatches ?? [];
+          return;
+        }
+      }
       run.segments.push({
         kind: "dispatch",
         id: sid(),
