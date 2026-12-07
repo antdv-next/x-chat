@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.8
+
+### English
+
+- Space streaming stability: stabilized per-item segment IDs across sharded v2 transcript rebuilds and cached unchanged reduced items, preventing `<ToolTimeline>` and `<TextBlock>` from remounting on every streaming delta (eliminating rapid thinking-phrase flicker and repeated body fade-in flashing).
+- Space scroll controls & navigation rail: moved the "Back to latest" button out of the virtual scroll flow with proper `!following` visibility so it centers cleanly without clipping or staying pinned at the bottom; replaced the interim Space rail capsule with a borderless, right-aligned navigation rail matching `MessageScroller` (distance-scaled ticks, scroll-spy active highlight, sliding single preview card, and scrollbar hiding/inset padding).
+- Full dispatch & handoff task text: stopped hard-truncating `bot_run_start.task` to 140 single-line characters on the Go host and added frontend fallback to `space_dispatch` payloads so both new and historical dispatched tasks display their complete multi-line content in Bot inspection views and expanded task quotes.
+
+### 简体中文
+
+- 协作空间流式稳定性：为分片 v2 消息记录的 `reduceSpaceItem` 生成确定性段 ID，并对未变更的历史分片增加归约结果缓存，避免流式推送期间每帧卸载重建 `<ToolTimeline>` 与 `<TextBlock>`，彻底修复思考状态文案高频乱闪与正文输出反复淡入闪烁的问题。
+- 协作空间滚底按钮与右侧导航轨：将「回到最新消息」按钮移出虚拟滚动文档流并补齐 `!following` 显隐判断，修复宽度拉满左移裁字与底端常驻问题；将临时胶囊样式的右侧导航替换为与单聊 `MessageScroller` 一致的无边框细刻度导轨（支持距离缩放、滚动高亮、悬停单例跟随预览卡以及桌面端滚动条隐藏与安全内边距）。
+- 完整展示派发与移交任务内容：移除后端写入 `bot_run_start.task` 时的 140 字单行硬截断，保留完整文本与换行；前端同步兼容从 `space_dispatch` 关联还原原文，新旧历史派发任务在成员详情与「全文」展开中均不再被截断。
+
 ## 0.0.7
 
 ### English
