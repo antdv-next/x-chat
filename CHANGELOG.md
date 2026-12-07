@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.9
+
+### English
+
+- Space completion notifications & click-to-open: moved Space completion notifications to a host-emitted `space_done` push that fires only when the entire session settles to idle (no running/connecting bots, pending dispatch batches, `space_wake` handoffs, queued invokes, or empty-turn retries). Clicking a Space notification now restores minimized windows, preserves warm v2 shard caches without wiping them, hydrates visible rows immediately, and observes viewport resize so the transcript never opens blank.
+- Space Leader self-dispatch guard: updated Leader rules and direct `@` mention prompts to prevent the Leader from dispatching tasks to itself, recognized dedicated-agent Leader self-dispatches cleanly instead of misreporting them as non-members, and eliminated duplicate dispatch warnings.
+- Space transcript polish: replaced repetitive centered loading text with message-shaped shimmer skeletons (bot, user, and notice variants), deduplicated late `space_dispatch` events, fixed navigation rail preview overflow, reply jump/highlight, and mention popover actions, and removed the redundant bottom running strip and source badge.
+
+### 简体中文
+
+- 协作空间完成通知与点击恢复：改为由后端在协作空间会话彻底空闲（无运行/连接中成员、无未完成派发批次、`space_wake` 移交、排队任务或空回复重试）时统一推送 `space_done`，避免协作中途提前发通知；点击通知时支持恢复最小化窗口、保留已缓存的 v2 分片并自动补拉可见消息，同时监听虚拟滚动视口尺寸恢复，彻底解决点击通知进入后页面空白的问题。
+- 协作空间超管防自派发：补全超管协作规则与被直接 `@` 时的提示词引导，防止超管把任务派发给自己；同时在派发解析中正确识别独立超管自派发，不再误报「不是本空间成员」并消除重复警告。
+- 协作空间交互与加载体验优化：将未加载分片时重复堆叠的「正在加载消息…」文字替换为按消息类型对齐的渐变骨架屏；修复迟到 `space_dispatch` 事件去重、右侧导航预览卡片溢出、回复跳转高亮与提及弹层交互，并移除冗余的底部运行条与来源徽标。
+
 ## 0.0.8
 
 ### English
