@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.0.10
+
+### English
+
+- Narrower adaptive right workspace panel: keep the right panel compact (`300px` default, down to `220px`) on `Bot`, `Changes`, `Terminal`, and `Files` tabs until a file is actually opened in docked split mode (`520px` default, `180px` explorer column), and remove the redundant folder path from the panel header while keeping the collapse icon unchanged.
+- Compact sidebar host switcher: simplified the remote machine switcher next to the user avatar into an icon-only `28×28` button matching the Settings and Theme controls, while preserving hover tooltips and remote connection indicators.
+- Space Leader update notice & release CI fix: stopped emitting a spurious "成员更新：Lead 切换为 …" notice when only changing a dedicated Leader's underlying agent, model, or reasoning settings, and fixed the `spaceTranscript.test.ts` typecheck failure from `v0.0.9` (includes all `0.0.9` Space notification, self-dispatch guard, shimmer skeleton, and `space_dispatch` deduplication fixes).
+
+### 简体中文
+
+- 右侧工作区面板收窄与自适应布局：`Bot`、`变更`、`终端` 以及尚未打开文件的 `文件` 标签页默认使用紧凑宽度（默认 `300px`，最小可拖至 `220px`），仅在停靠模式实际打开文件时平滑展开分栏（默认 `520px`，文件树 `180px`）；移除顶部标题栏冗余目录路径并保持收起图标不变。
+- 侧栏远程机器切换精简为纯图标按钮：头像旁的远程机器切换按钮不再展示机器名称，改为与「设置」「主题」一致的 `28×28` 图标按钮，保留悬停提示与远程连接状态指示。
+- 协作空间超管配置与发布修复：修改独立超管的底层 Agent / 模型 / 思考强度配置时不再误发「成员更新：Lead 切换为 …」提示；修复 `v0.0.9` 的 `spaceTranscript.test.ts` 类型检查报错（本版本完整包含 `0.0.9` 的空间空闲通知、防自派发、骨架屏与 `space_dispatch` 去重修复）。
+
 ## 0.0.9
 
 ### English
