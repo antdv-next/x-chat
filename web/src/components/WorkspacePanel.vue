@@ -976,16 +976,14 @@ async function refreshFiles() {
                   :trigger="['click']"
                   placement="bottomRight"
                 >
-                  <Tooltip :title="filesCwd" :mouse-enter-delay="0.35">
-                    <button
-                      type="button"
-                      class="inline-flex items-center gap-1 min-w-0 max-w-[140px] h-[24px] px-1.5 rounded-[6px] border-0 bg-transparent text-[11px] font-mono text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink"
-                      aria-label="切换文件目录视角"
-                    >
-                      <span class="truncate">{{ shortFolder }}</span>
-                      <DownOutlined class="text-[9px] text-ink-3 flex-none" />
-                    </button>
-                  </Tooltip>
+                  <button
+                    type="button"
+                    class="inline-flex items-center gap-1 min-w-0 max-w-[140px] h-[24px] px-1.5 rounded-[6px] border-0 bg-transparent text-[11px] font-mono text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink"
+                    aria-label="切换文件目录视角"
+                  >
+                    <span class="truncate">{{ shortFolder }}</span>
+                    <DownOutlined class="text-[9px] text-ink-3 flex-none" />
+                  </button>
                 </Dropdown>
                 <Tooltip v-else-if="filesCwd" :title="filesCwd" :mouse-enter-delay="0.35">
                   <span class="min-w-0 truncate text-[11px] font-mono text-ink-3 px-1">
