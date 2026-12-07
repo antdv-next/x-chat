@@ -752,6 +752,13 @@ export interface EditorSyncEvent {
   active?: string;
 }
 
+export interface SpaceSessionDone {
+  outcome: "done" | "error";
+  botId?: string;
+  botName?: string;
+  error?: string;
+}
+
 export type Push =
   | { kind: "events"; conversationId: string; events: HostEvent[] }
   | { kind: "live"; conversationId: string; live: LiveState }
@@ -765,6 +772,7 @@ export type Push =
   | { kind: "space_events"; spaceId: string; sessionId?: string; events: SpaceEvent[]; latestSeq?: number }
   | { kind: "space_meta"; spaceId: string; space: Space }
   | { kind: "space_live"; spaceId: string; sessionId?: string; spaceMembers: SpaceMemberLive[] }
+  | { kind: "space_done"; spaceId: string; sessionId?: string; spaceDone: SpaceSessionDone }
   | { kind: "space_session_removed"; spaceId: string; sessionId: string }
   | { kind: "space_removed"; spaceId: string }
   | { kind: "editor_open"; editorOpen: EditorOpenRequest }

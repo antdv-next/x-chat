@@ -749,24 +749,32 @@ function onPush(p: Push) {
             { spaceId: p.spaceId, sessionId: sid, spaceName, botName: ev.botName, viewing, settings: store.settings },
             detail,
           );
-        } else if (ev.type === "bot_run_end") {
-          const reason = String(ev.stopReason ?? "");
-          const errMsg = ev.error || (reason === "max_tokens" ? "回答超长被截断" : undefined);
-          if (reason === "error" || reason === "max_tokens" || reason === "refusal" || Boolean(errMsg)) {
-            store.spaceOutcome[sid] = "error";
-            notifySpaceRunDone(
-              { spaceId: p.spaceId, sessionId: sid, spaceName, botName: ev.botName, viewing, settings: store.settings },
-              "error",
-              errMsg,
-            );
-          } else if (reason === "end_turn") {
-            store.spaceOutcome[sid] = viewing ? "done" : "unseen";
-            notifySpaceRunDone(
-              { spaceId: p.spaceId, sessionId: sid, spaceName, botName: ev.botName, viewing, settings: store.settings },
-              "done",
-            );
-          }
         }
+      }
+      return;
+    }
+    case "space_done": {
+      const sid = p.sessionId ?? "";
+      const done = p.spaceDone;
+      if (!done) return;
+      const viewing =
+        store.navMode === "space" &&
+        store.activeSpaceId === p.spaceId &&
+        store.activeSpaceSessionId === sid;
+      const spaceName = store.spaces[p.spaceId]?.name || "协作空间";
+      if (done.outcome === "error") {
+        if (sid) store.spaceOutcome[sid] = "error";
+        notifySpaceRunDone(
+          { spaceId: p.spaceId, sessionId: sid, spaceName, botName: done.botName, viewing, settings: store.settings },
+          "error",
+          done.error,
+        );
+      } else {
+        if (sid) store.spaceOutcome[sid] = viewing ? "done" : "unseen";
+        notifySpaceRunDone(
+          { spaceId: p.spaceId, sessionId: sid, spaceName, botName: done.botName, viewing, settings: store.settings },
+          "done",
+        );
       }
       return;
     }
@@ -1534,6 +1542,7 @@ function touchSpaceSession(sid: string) {
 }
 
 async function loadSpace(id: string, sessionId?: string, selectionGeneration?: number) {
+  store.spaceLoading[id] = true;
   const run = (spaceLoadChains[id] ?? Promise.resolve())
     .catch(() => {})
     .then(async () => {
@@ -1542,9 +1551,20 @@ async function loadSpace(id: string, sessionId?: string, selectionGeneration?: n
         const detail = await api.openSpace(id, sessionId ?? "");
         const sid = detail.session.id;
         const selected = selectionGeneration === undefined || selectionGeneration === spaceSelectionGeneration;
-        const session = (store.spaceTranscriptSessions[sid] ??= markRaw(new SpaceTranscriptSession(id, sid)));
+        const existing = store.spaceTranscriptSessions[sid];
+        const warmV2 =
+          existing?.spaceId === id &&
+          existing.state.mode === "v2" &&
+          detail.storageState === "v2" &&
+          (existing.state.index.length > 0 || existing.state.latestSeq > 0);
+        const session = warmV2 ? existing : (store.spaceTranscriptSessions[sid] = existing?.spaceId === id ? existing : markRaw(new SpaceTranscriptSession(id, sid)));
         touchSpaceSession(sid);
-        await session.open(detail);
+        if (warmV2) {
+          session.flush();
+          await session.resume();
+        } else {
+          await session.open(detail);
+        }
         // A resumed session can still refresh member state, but stale session
         // responses must never become the active transcript.
         store.spaceMembers[sid] = detail.members ?? [];
@@ -1555,7 +1575,9 @@ async function loadSpace(id: string, sessionId?: string, selectionGeneration?: n
         store.spaceTranscripts[sid] = session.state;
         trimSpaceSessionCache();
       } finally {
-        store.spaceLoading[id] = false;
+        if (spaceLoadChains[id] === run) {
+          store.spaceLoading[id] = false;
+        }
       }
     });
   spaceLoadChains[id] = run;
@@ -1590,6 +1612,7 @@ export async function selectSpace(id: string | null, switchMode = true) {
   if (id) {
     closeSidebarOnMobile();
     const sid = store.spaces[id]?.activeSessionId ?? "";
+    store.activeSpaceSessionId = sid || null;
     if (sid && store.spaceOutcome[sid] === "unseen") store.spaceOutcome[sid] = "done";
   } else {
     store.activeSpaceSessionId = null;
@@ -1603,6 +1626,7 @@ export async function selectSpaceSession(spaceId: string, sessionId: string) {
   closeSidebarOnMobile();
   const generation = ++spaceSelectionGeneration;
   store.activeSpaceId = spaceId;
+  store.activeSpaceSessionId = sessionId;
   store.navMode = "space";
   if (store.spaceOutcome[sessionId] === "unseen") store.spaceOutcome[sessionId] = "done";
   await loadSpace(spaceId, sessionId, generation);

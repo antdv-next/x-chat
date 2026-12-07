@@ -67,12 +67,21 @@ function setNode(id: string, el: unknown) {
 function onResize(entries: ResizeObserverEntry[]) {
   const vp = viewport.value;
   if (!vp) return;
+  let viewportResized = false;
   let deltaAbove = 0;
   const oldFirst = layout.value.rows.find((row) => row.top + row.height > scrollTop.value);
   const oldTop = oldFirst?.top ?? 0;
   const oldOffsets = new Map(layout.value.rows.map((row) => [row.item, row.top]));
   const changed = new Set<string>();
   for (const entry of entries) {
+    if (entry.target === vp) {
+      const nextHeight = vp.clientHeight;
+      if (nextHeight > 0 && Math.abs(nextHeight - viewportHeight.value) >= 1) {
+        viewportHeight.value = nextHeight;
+        viewportResized = true;
+      }
+      continue;
+    }
     const id = (entry.target as HTMLElement).dataset.virtualId;
     if (!id) continue;
     const height = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height;
@@ -83,7 +92,13 @@ function onResize(entries: ResizeObserverEntry[]) {
     const index = props.itemIds.indexOf(id);
     if ((oldOffsets.get(id) ?? Infinity) < scrollTop.value) deltaAbove += height - previous;
   }
-  if (!changed.size) return;
+  if (!changed.size) {
+    if (viewportResized) {
+      if (props.follow) scrollToEnd();
+      emit("scroll", vp);
+    }
+    return;
+  }
   if (props.follow) vp.scrollTop = vp.scrollHeight;
   else if (deltaAbove) {
     adjusting = true;
@@ -184,6 +199,7 @@ function scrollToItemStart(id: string, smooth = true, attempt = 0) {
 
 onMounted(() => {
   observer = new ResizeObserver(onResize);
+  if (viewport.value) observer.observe(viewport.value);
   for (const node of nodes.values()) observer.observe(node);
   measure();
   if (props.follow) scrollToEnd();

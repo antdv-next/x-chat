@@ -571,9 +571,17 @@ type AgentUpdateProgress struct {
 	Result *AgentUpdateResult `json:"result,omitempty"`
 }
 
+// SpaceSessionDone reports that a space session has settled to idle after a run chain.
+type SpaceSessionDone struct {
+	Outcome string `json:"outcome"` // done | error
+	BotID   string `json:"botId,omitempty"`
+	BotName string `json:"botName,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
 // Push is what the host tells the pages, as the "push" event.
 type Push struct {
-	Kind           string               `json:"kind"` // events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_session_removed | space_removed | editor_open | editor_sync | remote_status
+	Kind           string               `json:"kind"` // events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_done | space_session_removed | space_removed | editor_open | editor_sync | remote_status
 	ConversationID string               `json:"conversationId,omitempty"`
 	SpaceID        string               `json:"spaceId,omitempty"`
 	SessionID      string               `json:"sessionId,omitempty"`
@@ -582,6 +590,7 @@ type Push struct {
 	Meta           *Meta                `json:"meta,omitempty"`
 	Space          *Space               `json:"space,omitempty"`
 	SpaceMembers   []SpaceMemberLive    `json:"spaceMembers,omitempty"`
+	SpaceDone      *SpaceSessionDone    `json:"spaceDone,omitempty"`
 	Settings       *Settings            `json:"settings,omitempty"`
 	AgentUpdate    *AgentUpdateProgress `json:"agentUpdate,omitempty"`
 	TermOut        *TermOut             `json:"termOut,omitempty"`

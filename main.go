@@ -228,7 +228,10 @@ func desktop() {
 			})
 			n.OnClick(func() {
 				mygo.App.Focus()
-				if win != nil {
+				if win != nil && !win.IsDestroyed() {
+					if win.IsMinimized() {
+						win.Restore()
+					}
 					win.Show()
 					win.Focus()
 				}

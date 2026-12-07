@@ -1201,3 +1201,95 @@ func TestLeadSpaceWakePreservesDispatchDiagnostics(t *testing.T) {
 		t.Fatalf("expected invalid dispatch target warning for ghost-bot")
 	}
 }
+
+func TestSpaceSessionDoneOnlyPushesWhenIdle(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	var donePushes []Push
+	origPush := h.opts.Push
+	h.opts.Push = func(p Push) {
+		if p.Kind == "space_done" {
+			donePushes = append(donePushes, p)
+		}
+		if origPush != nil {
+			origPush(p)
+		}
+	}
+
+	sp := newWakeTestSpace(t, h, api, "agent")
+	sessionID := sp.ActiveSessionID
+	runKey := spaceRunKey(sp.ID, sessionID)
+
+	// 1) Leader finishes with <dispatch>: must NOT emit space_done yet.
+	leadRun := &spaceRun{
+		runID:     "run-lead-1",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     spaceLeaderBotID,
+		botName:   "超管",
+		isLead:    true,
+		source:    "lead",
+		chainID:   "chain-done",
+		startedAt: now(),
+		handoffs:  map[string]*spaceHandoff{},
+	}
+	leadRun.textBuf.WriteString("派发给前端\n<dispatch>[{\"to\": \"bot-fe\", \"task\": \"修按钮\"}]</dispatch>")
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+		botID: spaceLeaderBotID, status: "running", acpSessionID: "acp-leader", pending: map[string]bool{}, activeRun: leadRun,
+	}
+	seedReadySession(rt, "bot-fe")
+	h.spaceMu.Unlock()
+
+	prompts := captureSpacePrompts(t, h)
+	h.finishSpaceRun(sp.ID, sessionID, spaceLeaderBotID, Event{"type": "turn_end", "stopReason": "end_turn"})
+	waitSpacePrompt(t, prompts)
+	h.spaceRunWG.Wait()
+
+	if len(donePushes) != 0 {
+		t.Fatalf("space_done pushed prematurely after leader dispatch: %+v", donePushes)
+	}
+
+	// 2) Worker finishes inside batch: triggers leader callback, still must NOT emit space_done.
+	h.finishSpaceRun(sp.ID, sessionID, "bot-fe", Event{"type": "turn_end", "stopReason": "end_turn"})
+	waitSpacePrompt(t, prompts)
+	h.spaceRunWG.Wait()
+
+	if len(donePushes) != 0 {
+		t.Fatalf("space_done pushed prematurely after batch worker finished: %+v", donePushes)
+	}
+
+	// 3) Leader callback finishes with plain text: entire session is idle, MUST emit space_done once.
+	h.finishSpaceRun(sp.ID, sessionID, spaceLeaderBotID, Event{"type": "turn_end", "stopReason": "end_turn"})
+	h.spaceRunWG.Wait()
+
+	if len(donePushes) != 1 {
+		t.Fatalf("expected 1 space_done push after full collaboration settled, got %d: %+v", len(donePushes), donePushes)
+	}
+	if donePushes[0].SpaceID != sp.ID || donePushes[0].SessionID != sessionID || donePushes[0].SpaceDone == nil || donePushes[0].SpaceDone.Outcome != "done" {
+		t.Fatalf("unexpected space_done payload: %+v", donePushes[0])
+	}
+
+	// 4) Cancelled run must NOT emit space_done.
+	cancelRun := &spaceRun{
+		runID:     "run-cancel",
+		spaceID:   sp.ID,
+		sessionID: sessionID,
+		botID:     "bot-fe",
+		botName:   "前端",
+		source:    "mention",
+		chainID:   "chain-cancel",
+		startedAt: now(),
+		handoffs:  map[string]*spaceHandoff{},
+	}
+	h.spaceMu.Lock()
+	rt.sessions["bot-fe"].activeRun = cancelRun
+	rt.sessions["bot-fe"].status = "running"
+	h.spaceMu.Unlock()
+	h.finishSpaceRun(sp.ID, sessionID, "bot-fe", Event{"type": "turn_end", "stopReason": "cancelled"})
+	h.spaceRunWG.Wait()
+
+	if len(donePushes) != 1 {
+		t.Fatalf("cancelled run should not emit space_done, got %d pushes", len(donePushes))
+	}
+}

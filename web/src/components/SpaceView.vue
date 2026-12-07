@@ -531,10 +531,29 @@ interface PendingSpacePerm {
   itemId?: string;
 }
 
+const lastVisibleItemIds = ref<string[]>([]);
+
 function ensureVisibleItems(ids: string[]) {
-  if (!paged.value) return;
+  lastVisibleItemIds.value = ids;
+  if (!paged.value || !sessionId.value) return;
   for (const id of ids) void ensureSpaceItem(space.value.id, sessionId.value, id);
 }
+
+watch(
+  [paged, () => space.value.id, sessionId, () => transcriptState.value?.version],
+  () => {
+    if (!paged.value || !sessionId.value) return;
+    const validVisible = lastVisibleItemIds.value.filter((id) => entryById.value.has(id));
+    const ids = validVisible.length > 0 ? validVisible : scrollerItemIds.value.slice(-12);
+    for (const id of ids) {
+      const entry = entryById.value.get(id);
+      if (entry && !entry.item) {
+        void ensureSpaceItem(space.value.id, sessionId.value, id);
+      }
+    }
+  },
+  { immediate: true },
+);
 
 function permissionOptions(p: PendingSpacePerm): PermissionOption[] {
   return p.options ?? [];

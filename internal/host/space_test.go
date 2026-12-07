@@ -1202,3 +1202,37 @@ func TestSpaceArtifactAPIRejectsOtherSession(t *testing.T) {
 		t.Fatal("cross-session artifact read was not rejected")
 	}
 }
+
+func TestParseSpaceDispatchesDedicatedLeaderSelfDispatch(t *testing.T) {
+	sp := Space{
+		ID:            "sp-agent",
+		LeaderMode:    "agent",
+		LeaderName:    "产品经理",
+		LeaderAgentID: "claude-code",
+		MemberBotIDs:  []string{"bot-fe", "bot-qa"},
+	}
+	bots := []Bot{
+		{ID: "bot-fe", Name: "前端专家"},
+		{ID: "bot-qa", Name: "代码审查"},
+	}
+
+	reply := "我重新讲一遍。\n<dispatch>\n[{\"to\": \"产品经理\", \"task\": \"重新阐述一遍逻辑\"}, {\"to\": \"__leader__\", \"task\": \"不要派给自己\"}]\n</dispatch>"
+	dispatches, diag := parseSpaceDispatches(reply, sp, bots)
+	if len(dispatches) != 0 {
+		t.Fatalf("expected 0 dispatches for self-dispatch, got %+v", dispatches)
+	}
+	if len(diag.invalidTargets) != 0 {
+		t.Fatalf("dedicated leader self-dispatch should not be classified as invalidTargets: %+v", diag.invalidTargets)
+	}
+	if len(diag.selfTargets) != 2 || diag.selfTargets[0] != "产品经理" || diag.selfTargets[1] != "__leader__" {
+		t.Fatalf("expected selfTargets [产品经理 __leader__], got %+v", diag.selfTargets)
+	}
+
+	lead := Bot{ID: spaceLeaderBotID, Name: "产品经理"}
+	sf := SpaceFiles{SpaceID: sp.ID, Dir: "/tmp/spaces/sp-agent", MemoryPath: "/tmp/spaces/sp-agent/MEMORY.md"}
+	hashes := computeSpacePromptHashes(sp, sf, BotFiles{}, true, true)
+	prompt := buildSpaceMemberPrompt(sp, lead, sf, BotFiles{}, SpaceMemberState{}, hashes, true, "", "mention", "@产品经理 再阐述一遍逻辑")
+	if !strings.Contains(prompt, "严禁向自己派发") || !strings.Contains(prompt, "你是本空间超管「产品经理」") {
+		t.Fatalf("leader mention prompt missing self-dispatch guard:\n%s", prompt)
+	}
+}

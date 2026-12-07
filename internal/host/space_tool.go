@@ -256,8 +256,8 @@ func (h *Host) launchSpaceHandoff(run *spaceRun, ho *spaceHandoff, target Bot, o
 	}
 	instruction := header + "\n" + report + extra
 	seq := h.spaces.latestSeq(spaceRunKey(run.spaceID, run.sessionID))
-	h.goSpaceBot(func() {
-		h.invokeSpaceBot(
+	h.launchSpaceBot(run.spaceID, run.sessionID, func(release func()) {
+		h.invokeSpaceBotWithRelease(
 			context.Background(),
 			run.spaceID,
 			run.sessionID,
@@ -272,6 +272,7 @@ func (h *Host) launchSpaceHandoff(run *spaceRun, ho *spaceHandoff, target Bot, o
 			seq,
 			run.cancelGen,
 			run.chainID,
+			release,
 		)
 	})
 }
