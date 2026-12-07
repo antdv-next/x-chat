@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import {
+  CheckOutlined,
   CloseOutlined,
   CodeOutlined,
   DeleteOutlined,
   DiffOutlined,
+  DownOutlined,
   EditOutlined,
   ExportOutlined,
   FileAddOutlined,
@@ -17,7 +19,7 @@ import {
   RobotOutlined,
   SearchOutlined,
 } from "@antdv-next/icons";
-import { App, Input, Modal, Spin, Tooltip, Tree, message } from "antdv-next";
+import { App, Dropdown, Input, Modal, Spin, Tooltip, Tree, message } from "antdv-next";
 import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { VNodeChild } from "vue";
 import { api, inApp } from "../api";
@@ -125,12 +127,53 @@ watch(activeEditorPath, (activePath) => {
   }
 });
 
-const shortFolder = computed(() => {
+const SPACE_META_HIDDEN = new Set(["sessions", "sessions.json", "transcript.json", "state.json", "workspace"]);
+
+const canSwitchSpaceScope = computed(() => store.navMode === "space" && Boolean(activeSpace.value?.dir));
+const isSpaceMetaScope = computed(() => canSwitchSpaceScope.value && store.spaceFileScope === "meta");
+const filesCwd = computed(() => (isSpaceMetaScope.value ? activeSpace.value?.dir || "" : props.cwd));
+
+const workspaceScopeLabel = computed(() => {
   if (store.navMode === "space" && activeSpace.value && !activeSpace.value.cwd) {
     return "独立工作区";
   }
   const parts = props.cwd.replace(/\\/g, "/").split("/").filter(Boolean);
   return parts[parts.length - 1] || props.cwd || "~";
+});
+
+const shortFolder = computed(() => (isSpaceMetaScope.value ? "空间资料" : workspaceScopeLabel.value));
+
+const spaceScopeMenu = computed(() => {
+  const cur = isSpaceMetaScope.value ? "meta" : "workspace";
+  const makeLabel = (title: string, desc: string, active: boolean) =>
+    h("div", { class: "flex items-center justify-between gap-3 min-w-[176px] py-[1px]" }, [
+      h("div", { class: "flex flex-col min-w-0" }, [
+        h("span", { class: ["text-[12px] leading-[1.3] truncate", active ? "text-ink fw-580" : "text-ink-2"] }, title),
+        h("span", { class: "text-[10.5px] text-ink-3 font-mono truncate" }, desc),
+      ]),
+      active ? h(CheckOutlined, { class: "text-[11px] text-ink flex-none" }) : h("span", { class: "w-[11px] flex-none" }),
+    ]);
+  const wsTitle = activeSpace.value?.cwd ? "项目工作空间" : "空间独立工作区";
+  const wsDesc = activeSpace.value?.cwd ? workspaceScopeLabel.value : "workspace/";
+  return {
+    items: [
+      {
+        key: "workspace",
+        icon: h(FolderOutlined),
+        label: makeLabel(wsTitle, wsDesc, cur === "workspace"),
+      },
+      {
+        key: "meta",
+        icon: h(FileTextOutlined),
+        label: makeLabel("空间资料", "SOUL / MEMORY / outputs", cur === "meta"),
+      },
+    ],
+    onClick: ({ key }: { key: string }) => {
+      if (key === "workspace" || key === "meta") {
+        store.spaceFileScope = key;
+      }
+    },
+  };
 });
 
 const viewportWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1200);
@@ -221,28 +264,33 @@ function onTreeExpand(keys: (string | number)[]) {
 
 function onTreeNodeClick(_e: MouseEvent, node: { key?: string | number; isLeaf?: boolean }) {
   const relPath = String(node.key ?? "");
-  if (!relPath || !node.isLeaf || !props.cwd) return;
+  if (!relPath || !node.isLeaf || !filesCwd.value) return;
   selectedKeys.value = [relPath];
-  openEditorFile(props.cwd, relPath, { pin: false });
+  openEditorFile(filesCwd.value, relPath, { pin: false });
 }
 
 function onTreeNodeDblClick(_e: MouseEvent, node: { key?: string | number; isLeaf?: boolean }) {
   const relPath = String(node.key ?? "");
-  if (!relPath || !node.isLeaf || !props.cwd) return;
+  if (!relPath || !node.isLeaf || !filesCwd.value) return;
   selectedKeys.value = [relPath];
-  openEditorFile(props.cwd, relPath, { pin: true });
+  openEditorFile(filesCwd.value, relPath, { pin: true });
 }
 
 async function loadTree() {
-  if (!props.cwd) {
+  const targetCwd = filesCwd.value;
+  const metaScope = isSpaceMetaScope.value;
+  if (!targetCwd) {
     tree.value = [];
     return;
   }
   loadingTree.value = true;
   treeError.value = "";
   try {
-    tree.value = await api.workspaceTree(props.cwd);
+    const nodes = await api.workspaceTree(targetCwd);
+    if (filesCwd.value !== targetCwd) return;
+    tree.value = metaScope ? nodes.filter((n) => !SPACE_META_HIDDEN.has(n.title)) : nodes;
   } catch (e) {
+    if (filesCwd.value !== targetCwd) return;
     treeError.value = e instanceof Error ? e.message : String(e);
     tree.value = [];
   } finally {
@@ -283,7 +331,7 @@ async function revealInTree(segments: string[]) {
   const rel = segments.join("/");
   expandAncestors(rel, false);
   selectedKeys.value = [rel];
-  if (props.cwd && !loadingTree.value && !treeHasPath(tree.value, segments)) {
+  if (filesCwd.value && !loadingTree.value && !treeHasPath(tree.value, segments)) {
     await loadTree();
   }
   await nextTick();
@@ -303,7 +351,7 @@ watch(
 );
 
 watch(
-  () => [props.open, props.cwd, store.workspaceTab] as const,
+  () => [props.open, filesCwd.value, store.workspaceTab] as const,
   ([open, cwd, tab], prev) => {
     const cwdChanged = prev && prev[1] !== cwd;
     if (cwdChanged) {
@@ -425,7 +473,7 @@ function normalizeEntryInput(raw: string, allowNested: boolean): string | null {
 
 async function submitEntryModal() {
   const m = entryModal.value;
-  const cwd = props.cwd;
+  const cwd = filesCwd.value;
   if (!m.open || m.submitting || !cwd) return;
   const allowNested = m.mode !== "rename";
   const normInput = normalizeEntryInput(m.value, allowNested);
@@ -443,9 +491,9 @@ async function submitEntryModal() {
       const isDir = m.mode === "newFolder";
       await api.workspaceCreate(cwd, nextRel, isDir);
       m.open = false;
-      if (props.cwd !== cwd) return;
+      if (filesCwd.value !== cwd) return;
       await loadTree();
-      if (props.cwd !== cwd) return;
+      if (filesCwd.value !== cwd) return;
       expandAncestors(nextRel, isDir);
       if (!isDir) {
         selectedKeys.value = [nextRel];
@@ -463,7 +511,7 @@ async function submitEntryModal() {
     }
     await api.workspaceRename(cwd, oldRel, nextRel);
     m.open = false;
-    if (props.cwd !== cwd) return;
+    if (filesCwd.value !== cwd) return;
 
     const oldPrefix = `${oldRel}/`;
     expandedKeys.value = expandedKeys.value.map((p) => {
@@ -488,7 +536,7 @@ async function submitEntryModal() {
 }
 
 function confirmDeleteEntry(relPath: string, isDir: boolean) {
-  const cwd = props.cwd;
+  const cwd = filesCwd.value;
   if (!cwd || !relPath) return;
   modal.confirm({
     centered: true,
@@ -502,7 +550,7 @@ function confirmDeleteEntry(relPath: string, isDir: boolean) {
     onOk: async () => {
       try {
         await api.workspaceDelete(cwd, relPath);
-        if (props.cwd !== cwd) return;
+        if (filesCwd.value !== cwd) return;
         const prefix = `${relPath}/`;
         selectedKeys.value = selectedKeys.value.filter((p) => p !== relPath && !p.startsWith(prefix));
         expandedKeys.value = expandedKeys.value.filter((p) => p !== relPath && !p.startsWith(prefix));
@@ -598,7 +646,7 @@ async function onFileCtxAction(action: FileCtxAction) {
   }
 
   if (action === "reveal") {
-    const base = props.cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+    const base = filesCwd.value.replace(/\\/g, "/").replace(/\/+$/, "");
     const abs = base ? `${base}/${relPath}` : relPath;
     try {
       await api.reveal(abs);
@@ -611,9 +659,9 @@ async function onFileCtxAction(action: FileCtxAction) {
   if (action === "openExternal") {
     try {
       if (inApp) {
-        await api.openLink(relPath, props.cwd);
+        await api.openLink(relPath, filesCwd.value);
       } else {
-        const info = await api.workspaceFileInfo(props.cwd, relPath);
+        const info = await api.workspaceFileInfo(filesCwd.value, relPath);
         if (info.url) window.open(info.url, "_blank", "noopener");
       }
     } catch (e) {
@@ -704,7 +752,7 @@ onMounted(() => {
   window.addEventListener("blur", closeFileCtx);
   window.addEventListener("keydown", onFileCtxKeydown);
   unsubSaved = onEditorFileSaved((savedCwd) => {
-    if (savedCwd === props.cwd && props.open && store.workspaceTab === "files") {
+    if (savedCwd === filesCwd.value && props.open && store.workspaceTab === "files") {
       void loadTree();
     }
   });
@@ -832,7 +880,7 @@ async function refreshFiles() {
             <button
               type="button"
               class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer text-[13px] transition-colors duration-120 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-45 disabled:cursor-not-allowed"
-              :disabled="loadingTree || !props.cwd"
+              :disabled="loadingTree || !filesCwd"
               @click="refreshFiles"
             >
               <ReloadOutlined :spin="loadingTree" />
@@ -868,7 +916,7 @@ async function refreshFiles() {
         <!-- Files Tab (Split layout in docked mode: Explorer/Search sidebar + Code Editor / Empty state side-by-side) -->
         <div v-show="store.workspaceTab === 'files'" class="flex-1 min-h-0 flex flex-col">
           <div
-            v-if="!props.cwd"
+            v-if="!filesCwd"
             class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3 p-6 text-center"
           >
             <FolderOutlined class="text-[20px] opacity-45" />
@@ -922,7 +970,24 @@ async function refreshFiles() {
                     </button>
                   </Tooltip>
                 </div>
-                <Tooltip v-if="props.cwd" :title="props.cwd" :mouse-enter-delay="0.35">
+                <Dropdown
+                  v-if="canSwitchSpaceScope"
+                  :menu="spaceScopeMenu"
+                  :trigger="['click']"
+                  placement="bottomRight"
+                >
+                  <Tooltip :title="filesCwd" :mouse-enter-delay="0.35">
+                    <button
+                      type="button"
+                      class="inline-flex items-center gap-1 min-w-0 max-w-[140px] h-[24px] px-1.5 rounded-[6px] border-0 bg-transparent text-[11px] font-mono text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink"
+                      aria-label="切换文件目录视角"
+                    >
+                      <span class="truncate">{{ shortFolder }}</span>
+                      <DownOutlined class="text-[9px] text-ink-3 flex-none" />
+                    </button>
+                  </Tooltip>
+                </Dropdown>
+                <Tooltip v-else-if="filesCwd" :title="filesCwd" :mouse-enter-delay="0.35">
                   <span class="min-w-0 truncate text-[11px] font-mono text-ink-3 px-1">
                     {{ shortFolder }}
                   </span>
@@ -986,7 +1051,7 @@ async function refreshFiles() {
               <!-- Content Search Sub-view (kept mounted with v-show so query & results persist) -->
               <div v-show="store.workspaceFileMode === 'search'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
                 <WorkspaceSearchPane
-                  :cwd="props.cwd"
+                  :cwd="filesCwd"
                   :active="props.open && store.workspaceTab === 'files' && store.workspaceFileMode === 'search' && (!isDockedSplit || !dockedExplorerCollapsed)"
                 />
               </div>

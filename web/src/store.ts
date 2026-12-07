@@ -129,6 +129,8 @@ export const store = reactive({
     Math.max(360, Number(localStorage.getItem("x-chat.workspaceDockedWidth.v2")) || 520),
   ),
   workspaceFileMode: "tree" as WorkspaceFileMode,
+  /** In space mode, toggles the right Files pane between the working directory and space metadata directory. */
+  spaceFileScope: "workspace" as "workspace" | "meta",
   workspaceSearchFocusSeq: 0,
   /** Pending file to reveal and highlight in the WorkspacePanel file tree. */
   workspaceReveal: null as { path: string[]; seq: number } | null,
@@ -217,6 +219,12 @@ export async function setArchived(id: string, archived: boolean) {
 watch(
   () => store.navMode,
   (v) => localStorage.setItem("x-chat.navMode", v),
+);
+watch(
+  () => [store.navMode, store.activeSpaceId] as const,
+  () => {
+    store.spaceFileScope = "workspace";
+  },
 );
 watch(
   () => store.navMode,

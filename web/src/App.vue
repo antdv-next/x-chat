@@ -19,6 +19,7 @@ import NewChat from "./components/NewChat.vue";
 import { api, inApp } from "./api";
 import { openEditRemoteHost, remoteState } from "./remote/hosts";
 import {
+  activeSpace,
   activeWorkspaceCwd,
   dispose,
   init,
@@ -197,6 +198,14 @@ function onLinkClick(e: MouseEvent) {
   if (!href || href.startsWith("#")) return;
   const cwd = activeWorkspaceCwd.value;
   if (cwd && openWorkspaceFile(href, cwd)) {
+    if (store.navMode === "space") store.spaceFileScope = "workspace";
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
+  const spaceDir = store.navMode === "space" ? activeSpace.value?.dir || "" : "";
+  if (spaceDir && spaceDir !== cwd && openWorkspaceFile(href, spaceDir)) {
+    store.spaceFileScope = "meta";
     e.preventDefault();
     e.stopPropagation();
     return;
