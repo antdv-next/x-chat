@@ -634,6 +634,51 @@ func TestSpaceDispatchEdgeCases(t *testing.T) {
 			wantBlocks:  1,
 			wantCleaned: "之后不要再输出 <dispatch>。",
 		},
+		{
+			name:         "qoder drifted xml closing tags after unclosed block",
+			reply:        "按设计稿落地。\n\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"A\"}]\n</parameter>\n</function>\n</tool_call>",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "按设计稿落地。",
+		},
+		{
+			name:         "partial drifted xml closing tags with fence",
+			reply:        "派发\n<dispatch>\n```json\n[{\"to\": \"前端\", \"task\": \"A\"}]\n```\n</PARAMETER>\n</FUNCTION>\n",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发",
+		},
+		{
+			name:         "inline unclosed block with drifted xml closing tags at eof",
+			reply:        "派发：<dispatch>[{\"to\": \"前端\", \"task\": \"A\"}]</parameter></function></tool_call>",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发：",
+		},
+		{
+			name:        "inline drifted xml example followed by prose stays prose",
+			reply:       "不要输出 <dispatch>{\"to\":\"前端\",\"task\":\"示例\"}</tool_call> 而是直接回复",
+			wantCleaned: "不要输出 <dispatch>{\"to\":\"前端\",\"task\":\"示例\"}</tool_call> 而是直接回复",
+		},
+		{
+			name:         "back-to-back unclosed blocks with drifted xml closing tags",
+			reply:        "<dispatch>[{\"to\": \"前端\", \"task\": \"A\"}]\n</parameter>\n</function>\n<dispatch>[{\"to\": \"前端\", \"task\": \"B\"}]\n</tool_call>",
+			wantTasks:    []string{"A", "B"},
+			wantBlocks:   2,
+			wantUnclosed: 2,
+			wantCleaned:  "",
+		},
+		{
+			name:         "ordinary html closing tag after unclosed block is preserved as prose",
+			reply:        "派发\n<dispatch>\n[{\"to\": \"前端\", \"task\": \"A\"}]\n</div>",
+			wantTasks:    []string{"A"},
+			wantBlocks:   1,
+			wantUnclosed: 1,
+			wantCleaned:  "派发\n</div>",
+		},
 	}
 
 	for _, tc := range cases {

@@ -1202,6 +1202,141 @@ func TestLeadSpaceWakePreservesDispatchDiagnostics(t *testing.T) {
 	}
 }
 
+func TestUnclosedDispatchRecoverySuppressesNoiseAndStripsDriftedTags(t *testing.T) {
+	t.Run("clean unclosed recovery with drifted tags emits no warn", func(t *testing.T) {
+		h, api := newTestSpaceHost(t)
+		sp := newWakeTestSpace(t, h, api, "agent")
+		sessionID := sp.ActiveSessionID
+		runKey := spaceRunKey(sp.ID, sessionID)
+		run := &spaceRun{
+			runID:     "run-lead-drifted",
+			spaceID:   sp.ID,
+			sessionID: sessionID,
+			botID:     spaceLeaderBotID,
+			botName:   "产品经理",
+			isLead:    true,
+			source:    "lead",
+			chainID:   "chain-drifted",
+			startedAt: now(),
+			handoffs:  map[string]*spaceHandoff{},
+		}
+		run.textBuf.WriteString("按设计稿落地。\n\n<dispatch>\n[{\"to\": \"bot-fe\", \"task\": \"实现浅色 splash\"}]\n</parameter>\n</function>\n</tool_call>")
+		h.spaceMu.Lock()
+		rt := h.spaceRuntimeLocked(runKey)
+		rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+			botID: spaceLeaderBotID, status: "running", pending: map[string]bool{}, activeRun: run,
+		}
+		seedReadySession(rt, "bot-fe")
+		h.spaceMu.Unlock()
+
+		prompts := captureSpacePrompts(t, h)
+		h.finishSpaceRun(sp.ID, sessionID, spaceLeaderBotID, Event{"type": "turn_end", "stopReason": "end_turn"})
+
+		prompt := waitSpacePrompt(t, prompts)
+		h.spaceRunWG.Wait()
+		if !strings.Contains(promptTextOf(t, prompt), "实现浅色 splash") {
+			t.Fatalf("worker did not receive recovered dispatch task: %s", promptTextOf(t, prompt))
+		}
+		for _, ev := range h.spaces.transcript(runKey) {
+			if ev["type"] == "notice" && ev["level"] == "warn" {
+				t.Fatalf("unexpected warn notice for cleanly recovered unclosed dispatch: %+v", ev)
+			}
+		}
+		updated, ok := h.spaces.get(sp.ID)
+		if !ok {
+			t.Fatal("space missing")
+		}
+		if strings.Contains(updated.Preview, "</function>") || strings.Contains(updated.Preview, "</tool_call>") || strings.Contains(updated.Preview, "</parameter>") {
+			t.Fatalf("drifted XML tags leaked into space preview: %q", updated.Preview)
+		}
+		if !strings.Contains(updated.Preview, "按设计稿落地。") {
+			t.Fatalf("expected clean prose in preview, got %q", updated.Preview)
+		}
+	})
+
+	t.Run("truncated unclosed block still warns", func(t *testing.T) {
+		h, api := newTestSpaceHost(t)
+		sp := newWakeTestSpace(t, h, api, "agent")
+		sessionID := sp.ActiveSessionID
+		runKey := spaceRunKey(sp.ID, sessionID)
+		run := &spaceRun{
+			runID:     "run-lead-truncated",
+			spaceID:   sp.ID,
+			sessionID: sessionID,
+			botID:     spaceLeaderBotID,
+			botName:   "产品经理",
+			isLead:    true,
+			source:    "lead",
+			chainID:   "chain-truncated",
+			startedAt: now(),
+			handoffs:  map[string]*spaceHandoff{},
+		}
+		run.textBuf.WriteString("准备派发\n<dispatch>\n[{\"to\": \"bot-fe\", \"task\":")
+		h.spaceMu.Lock()
+		rt := h.spaceRuntimeLocked(runKey)
+		rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+			botID: spaceLeaderBotID, status: "running", pending: map[string]bool{}, activeRun: run,
+		}
+		h.spaceMu.Unlock()
+
+		h.finishSpaceRun(sp.ID, sessionID, spaceLeaderBotID, Event{"type": "turn_end", "stopReason": "end_turn"})
+		h.spaceRunWG.Wait()
+
+		foundWarn := false
+		for _, ev := range h.spaces.transcript(runKey) {
+			if ev["type"] == "notice" && ev["level"] == "warn" {
+				if text, _ := ev["text"].(string); strings.Contains(text, "无法解析的 <dispatch>") {
+					foundWarn = true
+				}
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected malformed dispatch warning for truncated unclosed block")
+		}
+	})
+
+	t.Run("unclosed empty dispatch still warns", func(t *testing.T) {
+		h, api := newTestSpaceHost(t)
+		sp := newWakeTestSpace(t, h, api, "agent")
+		sessionID := sp.ActiveSessionID
+		runKey := spaceRunKey(sp.ID, sessionID)
+		run := &spaceRun{
+			runID:     "run-lead-empty",
+			spaceID:   sp.ID,
+			sessionID: sessionID,
+			botID:     spaceLeaderBotID,
+			botName:   "产品经理",
+			isLead:    true,
+			source:    "lead",
+			chainID:   "chain-empty",
+			startedAt: now(),
+			handoffs:  map[string]*spaceHandoff{},
+		}
+		run.textBuf.WriteString("准备派发\n<dispatch>\n[{\"to\": \"\", \"task\": \"\"}]\n</tool_call>")
+		h.spaceMu.Lock()
+		rt := h.spaceRuntimeLocked(runKey)
+		rt.sessions[spaceLeaderBotID] = &spaceMemberSession{
+			botID: spaceLeaderBotID, status: "running", pending: map[string]bool{}, activeRun: run,
+		}
+		h.spaceMu.Unlock()
+
+		h.finishSpaceRun(sp.ID, sessionID, spaceLeaderBotID, Event{"type": "turn_end", "stopReason": "end_turn"})
+		h.spaceRunWG.Wait()
+
+		foundWarn := false
+		for _, ev := range h.spaces.transcript(runKey) {
+			if ev["type"] == "notice" && ev["level"] == "warn" {
+				if text, _ := ev["text"].(string); strings.Contains(text, "未解析出有效任务") {
+					foundWarn = true
+				}
+			}
+		}
+		if !foundWarn {
+			t.Fatalf("expected empty dispatch warning for unclosed empty block")
+		}
+	})
+}
+
 func TestSpaceSessionDoneOnlyPushesWhenIdle(t *testing.T) {
 	h, api := newTestSpaceHost(t)
 	var donePushes []Push

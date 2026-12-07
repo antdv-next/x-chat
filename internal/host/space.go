@@ -2360,6 +2360,22 @@ const (
 	dispatchCloseTag = "</dispatch>"
 )
 
+// dispatchDriftedCloseTags lists model-emitted XML tool-call closing tags
+// (such as Qoder/Qwen's </parameter></function></tool_call>) that some models
+// hallucinate instead of </dispatch> after a long JSON dispatch payload.
+var dispatchDriftedCloseTags = []string{
+	"</parameter>",
+	"</function>",
+	"</tool_call>",
+	"</tool_calls>",
+	"</invoke>",
+	"</function_calls>",
+	"</antml:parameter>",
+	"</antml:function>",
+	"</antml:invoke>",
+	"</antml:function_calls>",
+}
+
 func indexASCIITag(text, lowerTag string) int {
 	n := len(lowerTag)
 	for off := 0; off+n <= len(text); {
@@ -2439,12 +2455,16 @@ func spaceDispatchBlocks(text string) []spaceDispatchBlock {
 				consumed = end
 				continue
 			}
-			// No closing tag. Back-to-back blocks are recovered when only
-			// whitespace separates them from the next opening tag. A trailing
-			// block is always recovered, except that prose after it only counts
-			// when the tag starts its line; an inline JSON example such as
+			// No closing tag. Also swallow any drifted XML tool-call closing
+			// tags (e.g. </parameter></function></tool_call>) that immediately
+			// follow the JSON payload so they never leak into bubbles/previews.
+			// Back-to-back blocks are recovered when only whitespace separates
+			// them from the next opening tag. A trailing block is always
+			// recovered, except that prose after it only counts when the tag
+			// starts its line; an inline JSON example such as
 			// "不要输出 <dispatch>{"to":...} 而是直接回复" stays prose.
-			rest := skipDispatchSpace(text, after)
+			end := skipDispatchDriftedCloseTags(text, after, limit)
+			rest := skipDispatchSpace(text, end)
 			if trailingOpen {
 				if rest != limit {
 					continue
@@ -2456,9 +2476,9 @@ func spaceDispatchBlocks(text string) []spaceDispatchBlock {
 				start:        start,
 				contentStart: contentStart,
 				contentEnd:   jsonEnd,
-				end:          after,
+				end:          end,
 			})
-			consumed = after
+			consumed = end
 			continue
 		}
 		// Payload is not a balanced JSON value: keep closed-block detection for
@@ -2522,6 +2542,33 @@ func skipDispatchSuffix(text string, i int) int {
 		i = skipDispatchSpace(text, i+3)
 	}
 	return i
+}
+
+// skipDispatchDriftedCloseTags consumes a sequence of model-emitted XML
+// tool-call closing tags immediately following an unclosed JSON dispatch
+// payload, stopping at limit. Must stay in lockstep with web/src/transcript.ts.
+func skipDispatchDriftedCloseTags(text string, i, limit int) int {
+	pos := i
+	for {
+		cur := skipDispatchSpace(text, pos)
+		if cur >= limit || text[cur] != '<' {
+			return pos
+		}
+		matched := 0
+		for _, tag := range dispatchDriftedCloseTags {
+			if cur+len(tag) <= limit && hasPrefixFoldASCII(text[cur:], tag) {
+				matched = len(tag)
+				break
+			}
+		}
+		if matched == 0 {
+			return pos
+		}
+		pos = skipDispatchSpace(text, cur+matched)
+		if pos > limit {
+			pos = limit
+		}
+	}
 }
 
 // dispatchAtLineStart reports whether only indentation precedes i on its line.
@@ -3026,7 +3073,7 @@ func buildSpaceMemberPrompt(
 			b.WriteString("【用户在群聊中显式 @ 了你】\n")
 		}
 	case "lead":
-		b.WriteString("【用户向协作空间发来了新消息，你是超管。严禁替用户做决定或脑补默认设定：如果需求有未明确的关键选项/风格/方向，先用 @你 给出简明选项让用户拍板（不要输出 <dispatch>）；只有在需求已明确时，才在群聊里说明分工并在末尾用 <dispatch> 派发给成员】\n")
+		b.WriteString("【用户向协作空间发来了新消息，你是超管。严禁替用户做决定或脑补默认设定：如果需求有未明确的关键选项/风格/方向，先用 @你 给出简明选项让用户拍板（不要派发）；只有在需求已明确时，才在群聊里说明分工并派发给成员（单成员移交可调用 space_wake，需要回传汇总或多任务并行则在末尾用 <dispatch>...</dispatch>）】\n")
 	case "dispatch":
 		b.WriteString("【Lead Agent 向你派发了协作任务】\n")
 	case "handoff":
@@ -4069,14 +4116,6 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 				"t":     now(),
 			})
 		}
-		if diag.unclosedBlocks > 0 {
-			h.emitSpace(runKey, Event{
-				"type":  "notice",
-				"level": "warn",
-				"text":  fmt.Sprintf("检测到 %d 个未闭合的 <dispatch> 派发块，已尝试容错解析；请 Leader 后续补全 </dispatch>", diag.unclosedBlocks),
-				"t":     now(),
-			})
-		}
 		if diag.malformedBlocks > 0 {
 			h.emitSpace(runKey, Event{
 				"type":  "notice",
@@ -4101,7 +4140,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 			}
 		}
 		if len(dispatches) == 0 {
-			if diag.blocks > 0 && diag.unclosedBlocks == 0 && diag.malformedBlocks == 0 && len(diag.invalidTargets) == 0 && len(diag.selfTargets) == 0 {
+			if diag.blocks > 0 && diag.malformedBlocks == 0 && len(diag.invalidTargets) == 0 && len(diag.selfTargets) == 0 {
 				h.emitSpace(runKey, Event{
 					"type":  "notice",
 					"level": "warn",

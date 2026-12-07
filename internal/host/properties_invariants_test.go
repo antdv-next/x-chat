@@ -931,6 +931,11 @@ func TestInvariant_I7_CrossLanguageDispatchParity(t *testing.T) {
 		"<dispatch>",
 		"</dispatch>",
 		"<DISPATCH>",
+		"</parameter>",
+		"</function>",
+		"</tool_call>",
+		"</invoke>",
+		"</div>",
 		"```json\n",
 		"```",
 		`[{"to":"a","task":"hi <dispatch> there"}]`,
@@ -949,6 +954,8 @@ func TestInvariant_I7_CrossLanguageDispatchParity(t *testing.T) {
 		"hello <dispatch>{] world",
 		"<dispatch>\n```json\n[{\"to\":\"a\",\"task\":\"<dispatch>\"}]\n```\n</dispatch>",
 		"lead reply\n\u3000<dispatch>\n{\"to\":\"a\",\"task\":\"unclosed\"}",
+		"lead reply\n<dispatch>\n[{\"to\":\"a\",\"task\":\"qoder\"}]\n</parameter>\n</function>\n</tool_call>",
+		"lead reply\n<dispatch>\n[{\"to\":\"a\",\"task\":\"html\"}]\n</div>",
 	)
 	for i := 0; i < 245; i++ {
 		var sb strings.Builder

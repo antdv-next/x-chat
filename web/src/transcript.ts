@@ -565,6 +565,21 @@ const DISPATCH_OPEN_TAG_RE = /<dispatch>/gi;
 const DISPATCH_CLOSE_TAG_RE = /<\/dispatch>/i;
 const DISPATCH_FENCE = "```";
 
+// Mirrors internal/host/space.go dispatchDriftedCloseTags: model-emitted XML
+// tool-call closing tags hallucinated instead of </dispatch>.
+const DISPATCH_DRIFTED_CLOSE_TAGS = [
+  "</parameter>",
+  "</function>",
+  "</tool_call>",
+  "</tool_calls>",
+  "</invoke>",
+  "</function_calls>",
+  "</antml:parameter>",
+  "</antml:function>",
+  "</antml:invoke>",
+  "</antml:function_calls>",
+];
+
 // Explicit set to mirror Go's isDispatchSpace: full-width and no-break spaces
 // are common in Chinese agent output.
 const DISPATCH_SPACE_RE = /[ \t\r\n\u00a0\u3000]/;
@@ -633,6 +648,35 @@ function skipDispatchSuffix(text: string, i: number): number {
   return i;
 }
 
+function hasPrefixFoldASCII(text: string, pos: number, lowerTag: string): boolean {
+  if (pos + lowerTag.length > text.length) return false;
+  for (let i = 0; i < lowerTag.length; i++) {
+    let c = text.charCodeAt(pos + i);
+    if (c >= 65 && c <= 90) c += 32;
+    if (c !== lowerTag.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+// Mirrors internal/host/space.go skipDispatchDriftedCloseTags.
+function skipDispatchDriftedCloseTags(text: string, i: number, limit: number): number {
+  let pos = i;
+  for (;;) {
+    const cur = skipDispatchSpace(text, pos);
+    if (cur >= limit || text[cur] !== "<") return pos;
+    let matched = 0;
+    for (const tag of DISPATCH_DRIFTED_CLOSE_TAGS) {
+      if (cur + tag.length <= limit && hasPrefixFoldASCII(text, cur, tag)) {
+        matched = tag.length;
+        break;
+      }
+    }
+    if (matched === 0) return pos;
+    pos = skipDispatchSpace(text, cur + matched);
+    if (pos > limit) pos = limit;
+  }
+}
+
 function nextDispatchOpen(
   opens: number[],
   from: number,
@@ -673,14 +717,15 @@ function spaceDispatchBlocks(text: string): SpaceDispatchBlock[] {
         consumed = end;
         continue;
       }
-      const rest = skipDispatchSpace(text, after);
+      const end = skipDispatchDriftedCloseTags(text, after, limit);
+      const rest = skipDispatchSpace(text, end);
       if (trailingOpen) {
         if (rest !== limit) continue;
       } else if (rest !== text.length && !dispatchAtLineStart(text, start)) {
         continue;
       }
-      blocks.push({ start, end: after });
-      consumed = after;
+      blocks.push({ start, end });
+      consumed = end;
       continue;
     }
     // Not balanced JSON: legacy closed-block detection, plus a malformed
