@@ -1715,7 +1715,7 @@ async function confirmDeleteSpaceSession() {
             <div
               role="button"
               tabindex="0"
-              class="group/bothead min-h-[36px] px-[7px] py-[5px] rounded-[9px] flex items-center gap-[6px] text-[12.5px] fw-550 text-ink-2 cursor-pointer select-none transition-colors duration-140 hover:bg-hover hover:text-ink"
+              class="group/bothead relative min-h-[36px] px-[7px] py-[5px] rounded-[9px] flex items-center gap-[6px] text-[12.5px] fw-550 text-ink-2 cursor-pointer select-none transition-colors duration-140 hover:bg-hover hover:text-ink"
               :aria-expanded="isBotExpanded(b.id)"
               @click="toggleBotRow(b.id)"
               @keydown.enter.prevent="toggleBotRow(b.id)"
@@ -1739,41 +1739,42 @@ async function confirmDeleteSpaceSession() {
                   :class="botLiveBadge(b.id) === 'need' ? 'bg-warn' : 'bg-ok'"
                 />
               </div>
-              <div class="flex-1 min-w-0">
+              <div
+                class="flex-1 min-w-0 transition-[padding] duration-140 group-hover/bothead:pr-[48px] group-focus-within/bothead:pr-[48px]"
+                :class="botMetasOf(b.id).length > 0 ? 'pr-[24px]' : ''"
+              >
                 <div class="truncate leading-tight" :class="isBotExpanded(b.id) ? 'text-ink' : ''">{{ b.name }}</div>
                 <div v-if="b.description" class="text-[10.5px] fw-400 text-ink-3 truncate mt-[1px]">
                   {{ b.description }}
                 </div>
               </div>
-              <div class="relative flex-none h-[22px] min-w-[22px] inline-flex items-center justify-end">
-                <span
-                  v-if="botMetasOf(b.id).length > 0"
-                  class="w-[22px] text-center text-[10.5px] font-mono text-ink-3 opacity-75 group-hover/bothead:opacity-0 group-focus-within/bothead:opacity-0 transition-opacity duration-140"
-                >
-                  {{ botMetasOf(b.id).length }}
-                </span>
-                <div class="absolute right-0 inset-y-0 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/bothead:opacity-100 group-hover/bothead:pointer-events-auto group-focus-within/bothead:opacity-100 group-focus-within/bothead:pointer-events-auto transition-opacity duration-140">
-                  <Tooltip :title="`与「${b.name}」新对话`" :mouse-enter-delay="0.3">
-                    <button
-                      type="button"
-                      class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-2 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
-                      :aria-label="`与 ${b.name} 新对话`"
-                      @click.stop="startBotConversation(b.id)"
-                    >
-                      <Icon icon="lucide:plus" :width="12.5" :height="12.5" />
-                    </button>
-                  </Tooltip>
-                  <Tooltip :title="`配置「${b.name}」`" :mouse-enter-delay="0.3">
-                    <button
-                      type="button"
-                      class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
-                      :aria-label="`配置 ${b.name}`"
-                      @click.stop="openBots('list', b.id)"
-                    >
-                      <Icon icon="lucide:sliders-horizontal" :width="12" :height="12" />
-                    </button>
-                  </Tooltip>
-                </div>
+              <span
+                v-if="botMetasOf(b.id).length > 0"
+                class="absolute right-[7px] top-1/2 -translate-y-1/2 w-[22px] text-center text-[10.5px] font-mono text-ink-3 opacity-75 pointer-events-none group-hover/bothead:opacity-0 group-focus-within/bothead:opacity-0 transition-opacity duration-140"
+              >
+                {{ botMetasOf(b.id).length }}
+              </span>
+              <div class="absolute right-[6px] top-1/2 -translate-y-1/2 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/bothead:opacity-100 group-hover/bothead:pointer-events-auto group-focus-within/bothead:opacity-100 group-focus-within/bothead:pointer-events-auto transition-opacity duration-140">
+                <Tooltip :title="`与「${b.name}」新对话`" :mouse-enter-delay="0.3">
+                  <button
+                    type="button"
+                    class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-2 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
+                    :aria-label="`与 ${b.name} 新对话`"
+                    @click.stop="startBotConversation(b.id)"
+                  >
+                    <Icon icon="lucide:plus" :width="12.5" :height="12.5" />
+                  </button>
+                </Tooltip>
+                <Tooltip :title="`配置「${b.name}」`" :mouse-enter-delay="0.3">
+                  <button
+                    type="button"
+                    class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
+                    :aria-label="`配置 ${b.name}`"
+                    @click.stop="openBots('list', b.id)"
+                  >
+                    <Icon icon="lucide:sliders-horizontal" :width="12" :height="12" />
+                  </button>
+                </Tooltip>
               </div>
             </div>
 

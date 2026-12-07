@@ -17,6 +17,8 @@ import {
   flattenModels,
   flattenThoughtOptions,
   isFreeCredit,
+  resolveModelLabel,
+  resolveThoughtLabel,
 } from "../modelOptions";
 import {
   createSpace,
@@ -105,17 +107,35 @@ const detailAgent = computed(() =>
 const memberModelMeta = computed(() =>
   detailBot.value ? flattenModelOptions(detailBot.value.agentId) : { configId: "", options: [] },
 );
-const memberModelOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
-  ...memberModelMeta.value.options,
-]);
+const memberModelOptions = computed(() => {
+  const opts = [
+    { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
+    ...memberModelMeta.value.options,
+  ];
+  const cur = detailBot.value?.modelValue ?? "";
+  if (cur && !opts.some((o) => o.value === cur)) {
+    opts.push({
+      value: cur,
+      label: detailBot.value?.agentId ? resolveModelLabel(store.cachedModels[detailBot.value.agentId], cur) : cur,
+      credit: null,
+    });
+  }
+  return opts;
+});
 const memberThoughtOpt = computed(() =>
   detailBot.value ? store.cachedThoughts[detailBot.value.agentId] ?? null : null,
 );
-const memberThoughtOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认" },
-  ...flattenThoughtOptions(memberThoughtOpt.value),
-]);
+const memberThoughtOptions = computed(() => {
+  const opts = [
+    { value: "", label: "跟随 Agent 默认" },
+    ...flattenThoughtOptions(memberThoughtOpt.value),
+  ];
+  const cur = detailBot.value?.thoughtValue ?? "";
+  if (cur && !opts.some((o) => o.value === cur)) {
+    opts.push({ value: cur, label: resolveThoughtLabel(memberThoughtOpt.value, cur) });
+  }
+  return opts;
+});
 const probingMemberModel = computed(() =>
   Boolean(detailBot.value && store.probingModels[detailBot.value.agentId]),
 );
@@ -233,17 +253,35 @@ function flattenModelOptions(agentId: string): {
 const leaderModelMeta = computed(() =>
   leaderAgentId.value ? flattenModelOptions(leaderAgentId.value) : { configId: "", options: [] },
 );
-const leaderModelOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
-  ...leaderModelMeta.value.options,
-]);
+const leaderModelOptions = computed(() => {
+  const opts = [
+    { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
+    ...leaderModelMeta.value.options,
+  ];
+  const cur = leaderModelValue.value;
+  if (cur && !opts.some((o) => o.value === cur)) {
+    opts.push({
+      value: cur,
+      label: leaderAgentId.value ? resolveModelLabel(store.cachedModels[leaderAgentId.value], cur) : cur,
+      credit: null,
+    });
+  }
+  return opts;
+});
 const leaderThoughtOpt = computed(() =>
   leaderAgentId.value ? store.cachedThoughts[leaderAgentId.value] ?? null : null,
 );
-const leaderThoughtOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认" },
-  ...flattenThoughtOptions(leaderThoughtOpt.value),
-]);
+const leaderThoughtOptions = computed(() => {
+  const opts = [
+    { value: "", label: "跟随 Agent 默认" },
+    ...flattenThoughtOptions(leaderThoughtOpt.value),
+  ];
+  const cur = leaderThoughtValue.value;
+  if (cur && !opts.some((o) => o.value === cur)) {
+    opts.push({ value: cur, label: resolveThoughtLabel(leaderThoughtOpt.value, cur) });
+  }
+  return opts;
+});
 const probingLeaderModel = computed(() => Boolean(leaderAgentId.value && store.probingModels[leaderAgentId.value]));
 
 function botAgentName(agentId: string): string {
@@ -262,16 +300,20 @@ function onSelectLeaderAvatar(nextAvatar: string) {
   previewAvatarRef.value?.bounce(0.75);
 }
 
-watch(leaderAgentId, (agentId, prev) => {
+watch(leaderAgentId, (agentId) => {
   if (!props.open || !agentId) return;
-  if (prev && prev !== agentId) {
-    leaderModelConfigId.value = "";
-    leaderModelValue.value = "";
-    leaderThoughtConfigId.value = "";
-    leaderThoughtValue.value = "";
-  }
   void probeModels(agentId, cwd.value || "");
 });
+
+function onSelectLeaderAgent(agentId: string) {
+  if (leaderAgentId.value === agentId) return;
+  leaderAgentId.value = agentId;
+  leaderModelConfigId.value = "";
+  leaderModelValue.value = "";
+  leaderThoughtConfigId.value = "";
+  leaderThoughtValue.value = "";
+  void probeModels(agentId, cwd.value || "");
+}
 
 watch(
   () => props.open,
@@ -938,7 +980,7 @@ async function submit() {
                             ? 'border-line bg-transparent text-ink-2 hover:bg-hover/60 hover:text-ink'
                             : 'border-dashed border-line bg-transparent text-ink-3 opacity-55 hover:opacity-100'
                       "
-                      @click="leaderAgentId = a.id"
+                      @click="onSelectLeaderAgent(a.id)"
                     >
                       <ProviderIcon :id="a.id" :name="a.name" :size="13.5" />
                       <span>{{ a.name }}</span>
