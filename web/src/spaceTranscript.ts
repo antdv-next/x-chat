@@ -103,9 +103,19 @@ export function compareSpaceItems(a: SpaceIndexItem, b: SpaceIndexItem): number 
 }
 
 /** Reduce exactly one canonical item. No event can leak into a neighbouring run. */
-export function reduceSpaceItem(events: SpaceEvent[]): SpaceItem[] {
+export function reduceSpaceItem(events: SpaceEvent[], itemId?: string): SpaceItem[] {
   const tr = emptySpaceTranscript();
   applySpace(tr, events);
+  if (itemId && tr.items.length === 1) tr.items[0].id = itemId;
+  for (let i = 0; i < tr.items.length; i++) {
+    const it = tr.items[i];
+    if (it.kind !== "bot_run") continue;
+    const prefix = it.id || itemId || `item-${i}`;
+    for (let j = 0; j < it.segments.length; j++) {
+      const seg = it.segments[j];
+      seg.id = `${prefix}:${seg.kind}:${j}`;
+    }
+  }
   return tr.items;
 }
 
@@ -193,11 +203,13 @@ export class SpaceTranscriptSession {
     this.canonical.delete(id);
     this.pushedEvents.delete(id);
     this.shardSnapshotSeq.delete(id);
+    this.reducedCache.delete(id);
   });
   private readonly summaries = new Map<string, SpaceIndexItem>();
   private readonly canonical = new Map<string, Map<string, SpaceEvent>>();
   private readonly pushedEvents = new Map<string, Map<string, SpaceEvent>>();
   private readonly shardSnapshotSeq = new Map<string, number>();
+  private readonly reducedCache = new Map<string, SpaceItem[]>();
   private readonly pendingLoads = new Map<string, Promise<void>>();
   private readonly pendingPermissions = new Map<string, SpacePendingPermission>();
   private readonly openRuns = new Map<string, SpaceOpenRun>();
@@ -224,10 +236,16 @@ export class SpaceTranscriptSession {
     for (const summary of [...this.summaries.values()].sort(compareSpaceItems)) {
       const shard = this.shards.peek(summary.itemId);
       if (!shard) continue;
-      const reduced = reduceSpaceItem([...(this.canonical.get(summary.itemId)?.values() ?? [])].sort(
-        (a, b) => (a.seq ?? 0) - (b.seq ?? 0) || (a.t ?? 0) - (b.t ?? 0),
-      ));
-      if (reduced.length === 1) reduced[0].id = summary.itemId;
+      let reduced = this.reducedCache.get(summary.itemId);
+      if (!reduced) {
+        reduced = reduceSpaceItem(
+          [...(this.canonical.get(summary.itemId)?.values() ?? [])].sort(
+            (a, b) => (a.seq ?? 0) - (b.seq ?? 0) || (a.t ?? 0) - (b.t ?? 0),
+          ),
+          summary.itemId,
+        );
+        this.reducedCache.set(summary.itemId, reduced);
+      }
       items.push(...reduced);
     }
     this.state.items = items;
@@ -320,6 +338,7 @@ export class SpaceTranscriptSession {
       if (pushed.size === 0) this.pushedEvents.delete(shard.item.itemId);
     }
     this.shardSnapshotSeq.set(shard.item.itemId, snapshotSeq);
+    this.reducedCache.delete(shard.item.itemId);
     this.shards.set(shard.item.itemId, shard);
     this.rebuild();
   }
@@ -337,6 +356,7 @@ export class SpaceTranscriptSession {
       this.canonical.delete(item.itemId);
       this.pushedEvents.delete(item.itemId);
       this.shardSnapshotSeq.delete(item.itemId);
+      this.reducedCache.delete(item.itemId);
     }
   }
 
@@ -425,8 +445,10 @@ export class SpaceTranscriptSession {
       }
       if (this.shards.has(itemId)) this.state.latestSeq = Math.max(this.state.latestSeq, event.seq ?? 0);
     }
-    if (changed.size) this.rebuild();
-    else this.syncLiveState();
+    if (changed.size) {
+      for (const itemId of changed) this.reducedCache.delete(itemId);
+      this.rebuild();
+    } else this.syncLiveState();
     if (needsResume && !this.resumeScheduled) {
       this.resumeScheduled = true;
       const gen = this.generation;
@@ -569,6 +591,7 @@ export class SpaceTranscriptSession {
     this.canonical.clear();
     this.pushedEvents.clear();
     this.shardSnapshotSeq.clear();
+    this.reducedCache.clear();
     this.pendingLoads.clear();
     this.pendingPermissions.clear();
     this.openRuns.clear();

@@ -303,6 +303,75 @@ describe("space transcript sharding", () => {
     await session.ensurePage("page-1");
     expect(session.state.index.map((i) => i.itemId)).toEqual(["user-old", "run-1"]);
   });
+
+  it("keeps segment IDs stable across streaming rebuilds and caches unchanged items", async () => {
+    const userSummary = item("user-old", 1);
+    const runSummary = item("run-1", 10);
+    const initial = detail(runSummary, [], 10);
+    initial.indexPage = page("head", [userSummary, runSummary], 1, 10);
+    const { session } = harness(initial, {
+      "user-old": {
+        item: userSummary,
+        events: [{ type: "user_message", id: "user-old", itemId: "user-old", eventId: "u1", seq: 1, blocks: [{ type: "text", text: "hi" }] }],
+      },
+      "run-1": {
+        item: runSummary,
+        events: [
+          start(10),
+          { type: "thought_delta", runId: "run-1", itemId: "run-1", botId: "worker", eventId: "th-1", seq: 11, text: "thinking " },
+        ],
+      },
+    });
+    await session.open(initial);
+    await session.ensureItem("user-old");
+    await session.ensureItem("run-1");
+
+    const userBefore = session.state.items[0];
+    const runBefore = session.state.items[1];
+    expect(runBefore.kind).toBe("bot_run");
+    const thoughtSegIdBefore = runBefore.kind === "bot_run" ? runBefore.segments[0].id : "";
+
+    session.push([
+      { type: "thought_delta", runId: "run-1", itemId: "run-1", botId: "worker", eventId: "th-1", seq: 12, text: "more..." },
+      {
+        type: "tool_call",
+        runId: "run-1",
+        itemId: "run-1",
+        botId: "worker",
+        eventId: "tc-1",
+        seq: 13,
+        toolCall: { toolCallId: "call-1", title: "read", status: "in_progress" },
+      },
+    ]);
+    session.flush();
+
+    const userAfter = session.state.items[0];
+    const runAfter = session.state.items[1];
+    expect(userAfter).toBe(userBefore);
+    expect(runAfter.kind).toBe("bot_run");
+    if (runAfter.kind === "bot_run") {
+      expect(runAfter.segments[0].id).toBe(thoughtSegIdBefore);
+      expect(runAfter.segments[1].kind).toBe("tools");
+      const toolsSegIdBefore = runAfter.segments[1].id;
+
+      session.push([
+        {
+          type: "tool_call_update",
+          runId: "run-1",
+          itemId: "run-1",
+          botId: "worker",
+          eventId: "tc-1",
+          seq: 14,
+          toolCall: { toolCallId: "call-1", status: "completed" },
+        },
+      ]);
+      session.flush();
+
+      const runFinal = session.state.items[1];
+      expect(runFinal.kind === "bot_run" && runFinal.segments[0].id).toBe(thoughtSegIdBefore);
+      expect(runFinal.kind === "bot_run" && runFinal.segments[1].id).toBe(toolsSegIdBefore);
+    }
+  });
 });
 
 describe("space transcript permission folding", () => {

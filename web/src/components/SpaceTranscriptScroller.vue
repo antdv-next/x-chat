@@ -7,7 +7,8 @@ const props = withDefaults(defineProps<{
   estimates: number[];
   follow?: boolean;
   overscan?: number;
-}>(), { follow: false, overscan: 700 });
+  railVisible?: boolean;
+}>(), { follow: false, overscan: 700, railVisible: false });
 const emit = defineEmits<{
   (e: "update:follow", value: boolean): void;
   (e: "scroll", viewport: HTMLDivElement): void;
@@ -186,6 +187,7 @@ defineExpose({ viewportElement: viewport, contentElement: content, scrollToEnd, 
   <div
     ref="viewport"
     class="xc-space-viewport flex-1 min-h-0 overflow-y-auto overflow-x-hidden relative"
+    :class="{ 'is-rail-visible': props.railVisible }"
     data-space-viewport
     @scroll.passive="onScroll"
   >
@@ -206,3 +208,16 @@ defineExpose({ viewportElement: viewport, contentElement: content, scrollToEnd, 
     </div>
   </div>
 </template>
+
+<style scoped>
+@media (min-width: 768px) {
+  .xc-space-viewport.is-rail-visible {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+    padding-inline-end: 40px;
+  }
+  .xc-space-viewport.is-rail-visible::-webkit-scrollbar {
+    display: none;
+  }
+}
+</style>

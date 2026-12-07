@@ -102,6 +102,9 @@ watch(
   () => {
     artifactImageUrls.value = {};
     artifactImagePending.clear();
+    railHoveredId.value = null;
+    railFocusedId.value = null;
+    railActiveId.value = "";
   },
 );
 
@@ -788,22 +791,130 @@ function scrollToItemStart(itemId: string | number, smooth = true, highlight = f
 }
 
 function onRailItemSelect(id: string | number) {
-  void nextTick(() => scrollToItemStart(id, true));
+  const sid = String(id);
+  railActiveId.value = sid;
+  railLockUntil = performance.now() + 400;
+  void nextTick(() => scrollToItemStart(sid, true));
 }
 
 const scrollerItems = computed(() => {
-  const out: { id: string; title: string; description?: string }[] = [];
-  for (const it of items.value) {
-    if (it.kind !== "user") continue;
-    const raw = userText(it.blocks).replace(/\s+/g, " ").trim();
-    const snippet = raw ? (raw.length > 34 ? `${raw.slice(0, 34)}…` : raw) : "[图片消息]";
-    const mentionHint = it.mentions?.length
-      ? it.mentions.map((m) => `@${m.botName}`).join(" ")
-      : timeOnlyText(it.t);
-    out.push({ id: it.id, title: `你：${snippet}`, description: mentionHint || undefined });
+  const out: { id: string; title: string; description?: string; rowIndex: number }[] = [];
+  for (const entry of renderEntries.value) {
+    if (entry.summary.kind !== "user") continue;
+    const it = entry.item;
+    if (it && it.kind === "user") {
+      const raw = userText(it.blocks).replace(/\s+/g, " ").trim();
+      const snippet = raw ? (raw.length > 34 ? `${raw.slice(0, 34)}…` : raw) : "[图片消息]";
+      const mentionHint = it.mentions?.length
+        ? it.mentions.map((m) => `@${m.botName}`).join(" ")
+        : timeOnlyText(it.t);
+      out.push({ id: it.id, title: `你：${snippet}`, description: mentionHint || undefined, rowIndex: entry.index });
+    } else {
+      const raw = (entry.summary.preview || "").replace(/\s+/g, " ").trim();
+      const snippet = raw ? (raw.length > 34 ? `${raw.slice(0, 34)}…` : raw) : "[消息]";
+      out.push({
+        id: entry.summary.itemId,
+        title: `你：${snippet}`,
+        description: timeOnlyText(entry.summary.t) || undefined,
+        rowIndex: entry.index,
+      });
+    }
   }
   return out;
 });
+
+const railActiveId = ref("");
+const railHoveredId = ref<string | null>(null);
+const railFocusedId = ref<string | null>(null);
+const railViewportHeight = ref(0);
+let railLockUntil = 0;
+
+const railVisible = computed(() => canScroll.value && scrollerItems.value.length > 1);
+const railCardId = computed(() => railHoveredId.value ?? railFocusedId.value ?? "");
+const railHighlightedId = computed(() => railCardId.value || railActiveId.value);
+const railCardIndex = computed(() => scrollerItems.value.findIndex((e) => e.id === railCardId.value));
+const railHighlightedIndex = computed(() => scrollerItems.value.findIndex((e) => e.id === railHighlightedId.value));
+const railPreviewEntry = computed(() => (railCardIndex.value >= 0 ? scrollerItems.value[railCardIndex.value] : null));
+const railItemHeight = computed(() => {
+  const count = scrollerItems.value.length;
+  const available = railViewportHeight.value - 24;
+  if (!count || available <= 0) return 14;
+  return Math.min(14, Math.max(6, Math.floor(available / count)));
+});
+const railPreviewTransform = computed(() => {
+  const index = railCardIndex.value;
+  const count = scrollerItems.value.length;
+  const height = railItemHeight.value;
+  if (index < 0 || !count) return "translateY(0)";
+  return `translateY(${(index + 0.5) * height - (count * height) / 2}px)`;
+});
+const RAIL_SCALE_STEPS = [1, 0.68, 0.44];
+function railTickScale(index: number): number {
+  const hi = railHighlightedIndex.value;
+  if (hi < 0) return 0.25;
+  return RAIL_SCALE_STEPS[Math.abs(index - hi)] ?? 0.25;
+}
+
+function updateRailActive() {
+  const vp = scroller.value?.viewportElement;
+  const content = scroller.value?.contentElement;
+  const list = scrollerItems.value;
+  if (!vp || !content || list.length === 0) {
+    railActiveId.value = "";
+    return;
+  }
+  railViewportHeight.value = vp.clientHeight;
+  if (performance.now() < railLockUntil) return;
+  if (vp.scrollTop <= 56) {
+    railActiveId.value = list[0].id;
+    return;
+  }
+  if (vp.scrollHeight - vp.scrollTop - vp.clientHeight <= 56) {
+    railActiveId.value = list[list.length - 1].id;
+    return;
+  }
+  const vpRect = vp.getBoundingClientRect();
+  const center = vpRect.top + vpRect.height / 2;
+  const nodes = Array.from(content.querySelectorAll<HTMLElement>("[data-rail-item]"));
+  if (nodes.length > 0) {
+    let nearestId = list[0].id;
+    let nearestDist = Number.POSITIVE_INFINITY;
+    for (const node of nodes) {
+      const id = node.getAttribute("data-message-id");
+      if (!id) continue;
+      const rect = node.getBoundingClientRect();
+      const dist = Math.abs(rect.top + rect.height / 2 - center);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearestId = id;
+      }
+    }
+    railActiveId.value = nearestId;
+    return;
+  }
+  const virtualNodes = Array.from(content.querySelectorAll<HTMLElement>("[data-virtual-id]"));
+  let centerRowId = "";
+  let nearestDist = Number.POSITIVE_INFINITY;
+  for (const node of virtualNodes) {
+    const id = node.getAttribute("data-virtual-id");
+    if (!id) continue;
+    const rect = node.getBoundingClientRect();
+    const dist = Math.abs(rect.top + rect.height / 2 - center);
+    if (dist < nearestDist) {
+      nearestDist = dist;
+      centerRowId = id;
+    }
+  }
+  const centerRowIdx = centerRowId ? scrollerItemIds.value.indexOf(centerRowId) : -1;
+  if (centerRowIdx >= 0) {
+    let match = list[0];
+    for (const entry of list) {
+      if (entry.rowIndex <= centerRowIdx) match = entry;
+      else break;
+    }
+    railActiveId.value = match.id;
+  }
+}
 
 function updateScrollable() {
   const vp = scroller.value?.viewportElement;
@@ -811,7 +922,9 @@ function updateScrollable() {
     canScroll.value = false;
     return;
   }
+  railViewportHeight.value = vp.clientHeight;
   canScroll.value = vp.scrollHeight - vp.clientHeight > 40;
+  updateRailActive();
 }
 
 watch(
@@ -1447,6 +1560,7 @@ async function confirmDelete() {
           :item-ids="scrollerItemIds"
           :estimates="scrollerEstimates"
           :follow="following"
+          :rail-visible="railVisible"
           class="flex-1 min-h-0"
           @update:follow="onFollowUpdate"
           @scroll="updateScrollable"
@@ -1861,43 +1975,76 @@ async function confirmDelete() {
             </template>
           </template>
           <template #after>
-            <button
-              v-if="canScroll"
-              type="button"
-              class="sticky bottom-3 left-1/2 -translate-x-1/2 h-8 px-3 rounded-full border border-solid border-line-strong bg-surface-strong glass shadow-card text-[11.5px] text-ink-2 cursor-pointer"
-              @click="following = true; scroller?.scrollToEnd()"
-            >回到最新消息</button>
             <div class="h-3 flex-none" />
           </template>
         </SpaceTranscriptScroller>
-        <nav
-          v-if="scrollerItems.length > 1"
-          class="hidden md:flex group absolute right-2 top-1/2 -translate-y-1/2 max-h-[68%] z-10 flex-col items-end"
-          aria-label="我的消息"
+        <button
+          v-if="canScroll && !following"
+          type="button"
+          class="absolute bottom-3 left-1/2 -translate-x-1/2 z-10 inline-flex items-center gap-1 h-8 px-3 rounded-full border border-solid border-line-strong bg-surface-strong glass shadow-pop text-[12px] text-ink cursor-pointer transition-colors duration-140 hover:bg-hover whitespace-nowrap"
+          @click="following = true; scroller?.scrollToEnd()"
         >
-          <div
-            class="flex flex-col gap-[5px] py-2 px-1.5 rounded-full bg-surface/70 glass-sm border border-solid border-line/70 shadow-card transition-opacity duration-150 group-hover:opacity-0 group-hover:pointer-events-none"
+          <Icon icon="lucide:arrow-down" :width="13" :height="13" />
+          <span>回到最新消息</span>
+        </button>
+        <nav
+          v-if="railVisible"
+          class="hidden md:flex absolute inset-y-3 right-2 w-[28px] z-10 flex-col justify-center items-end"
+          aria-label="消息导航"
+          @pointerleave="railHoveredId = null"
+          @focusout="railFocusedId = null"
+        >
+          <button
+            v-for="(entry, idx) in scrollerItems"
+            :key="entry.id"
+            type="button"
+            class="relative flex items-center justify-end w-full min-h-[6px] p-0 border-0 bg-transparent cursor-pointer transition-colors duration-200"
+            :class="
+              entry.id === railActiveId
+                ? 'text-ink'
+                : entry.id === railHighlightedId
+                  ? 'text-ink-2'
+                  : 'text-ink-3/45 hover:text-ink-2'
+            "
+            :style="{ height: `${railItemHeight}px` }"
+            :aria-current="entry.id === railActiveId ? 'location' : undefined"
+            :aria-label="`第 ${idx + 1} / ${scrollerItems.length} 条消息`"
+            @pointerenter="railHoveredId = entry.id"
+            @focus="railFocusedId = entry.id"
+            @click="onRailItemSelect(entry.id)"
           >
             <span
-              v-for="entry in scrollerItems.slice(-16)"
-              :key="`tick-${entry.id}`"
-              class="block w-[10px] h-[2px] rounded-full bg-ink-3/60"
+              class="block w-[16px] h-[2px] rounded-full bg-current origin-right transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+              :style="{ transform: `scaleX(${railTickScale(idx)})` }"
+              aria-hidden="true"
             />
-          </div>
-          <div
-            class="pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 absolute right-0 top-1/2 -translate-y-1/2 w-[196px] max-h-[360px] overflow-y-auto rounded-[11px] border border-solid border-line-strong bg-surface-strong/95 glass p-1.5 shadow-pop flex flex-col gap-0.5 transition-opacity duration-150"
-          >
-            <div class="px-2 py-1 text-[10.5px] fw-560 text-ink-3 select-none">我的消息 ({{ scrollerItems.length }})</div>
-            <button
-              v-for="entry in scrollerItems"
-              :key="entry.id"
-              type="button"
-              class="text-left px-2 py-1.5 rounded-[7px] border-0 bg-transparent text-ink-2 text-[11.5px] truncate cursor-pointer hover:bg-hover hover:text-ink"
-              :title="`${entry.title} ${entry.description ?? ''}`"
-              @click="onRailItemSelect(entry.id)"
-            >{{ entry.title }}</button>
-          </div>
+          </button>
         </nav>
+        <div
+          v-if="railVisible"
+          class="hidden md:flex absolute inset-y-3 right-[36px] z-11 items-center justify-end w-[256px] pointer-events-none"
+          aria-hidden="true"
+        >
+          <div
+            class="grid w-full transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform"
+            :style="{ transform: railPreviewTransform }"
+          >
+            <div
+              v-if="railPreviewEntry"
+              class="w-full px-3 py-2 rounded-[10px] border border-solid border-line-strong bg-surface-strong glass shadow-pop"
+            >
+              <div class="text-[13px] font-semibold leading-[1.4] text-ink truncate">
+                {{ railPreviewEntry.title }}
+              </div>
+              <div
+                v-if="railPreviewEntry.description"
+                class="mt-0.5 text-[12px] leading-[1.4] text-ink-2 line-clamp-2"
+              >
+                {{ railPreviewEntry.description }}
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Slack-style Bottom Composer Area -->
