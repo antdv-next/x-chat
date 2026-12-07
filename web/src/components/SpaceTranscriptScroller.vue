@@ -84,7 +84,7 @@ function onResize(entries: ResizeObserverEntry[]) {
     if ((oldOffsets.get(id) ?? Infinity) < scrollTop.value) deltaAbove += height - previous;
   }
   if (!changed.size) return;
-  if (props.follow || atBottom()) vp.scrollTop = vp.scrollHeight;
+  if (props.follow) vp.scrollTop = vp.scrollHeight;
   else if (deltaAbove) {
     adjusting = true;
     vp.scrollTop += deltaAbove;
@@ -151,13 +151,24 @@ function scrollToItemStart(id: string, smooth = true, attempt = 0) {
   if (!vp) return;
   const index = props.itemIds.indexOf(id);
   if (index < 0) return;
+  const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
+  const existingNode = nodes.get(id);
+  if (existingNode) {
+    const targetTop = Math.min(
+      maxTop,
+      Math.max(0, vp.scrollTop + existingNode.getBoundingClientRect().top - vp.getBoundingClientRect().top - 16),
+    );
+    const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    vp.scrollTo({ top: targetTop, behavior: smooth && !reduced ? "smooth" : "auto" });
+    if (maxTop - targetTop > 56) emit("update:follow", false);
+    return;
+  }
   const offsets = virtualRows(props.itemIds, heightsForIds.value, scrollTop.value, viewportHeight.value, props.overscan);
   let top = 0;
   for (let i = 0; i < index; i++) {
     top += rowHeight(props.itemIds[i], i);
   }
   const targetTop = Math.max(0, top - 16);
-  const maxTop = Math.max(0, vp.scrollHeight - vp.clientHeight);
   const clampedTarget = Math.min(maxTop, targetTop);
   const farAway = clampedTarget < scrollTop.value - viewportHeight.value || clampedTarget > scrollTop.value + viewportHeight.value;
   if (farAway && attempt < 2) {

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Popover } from "antdv-next";
-import { computed, inject, useAttrs, useSlots, type VNode } from "vue";
+import { computed, inject, ref, useAttrs, useSlots, type VNode } from "vue";
 import {
   markdownRunIdKey,
   spaceMarkdownKey,
@@ -43,8 +43,11 @@ const STATE_LABEL: Record<SpaceDispatchRunState, string> = {
   failed: "执行失败",
 };
 
+const open = ref(false);
+
 function onClick() {
   if (!spaceCtx || !info.value) return;
+  open.value = false;
   spaceCtx.onSelectMention(info.value);
 }
 </script>
@@ -54,6 +57,7 @@ function onClick() {
   <span v-else-if="info.kind === 'you'" class="xc-md-mention-you">@{{ info.name }}</span>
   <Popover
     v-else
+    v-model:open="open"
     trigger="hover"
     placement="topLeft"
     :mouse-enter-delay="0.22"
@@ -110,9 +114,13 @@ function onClick() {
           {{ info.description }}
         </div>
 
-        <div class="text-[11px] fw-530 text-mention">
+        <button
+          type="button"
+          class="self-start inline-flex items-center px-1.5 py-0.5 -ml-1.5 rounded-[6px] border-0 bg-transparent text-[11px] fw-530 text-mention cursor-pointer transition-colors hover:bg-mention-bg"
+          @click.stop="onClick"
+        >
           {{ info.replyRunId ? "点击直达 TA 的回复 ↓" : "点击查看成员执行过程" }}
-        </div>
+        </button>
       </div>
     </template>
     <button type="button" class="xc-md-mention" @click.stop="onClick">

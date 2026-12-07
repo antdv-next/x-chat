@@ -756,17 +756,20 @@ function scrollToItemStart(itemId: string | number, smooth = true, highlight = f
   const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
   if (!el) {
     // Item may be virtualized out of the current window or not yet hydrated.
-    if (paged.value && sessionId.value) {
-      void ensureSpaceItem(space.value.id, sessionId.value, id);
-    }
+    const hydrate = paged.value && sessionId.value
+      ? ensureSpaceItem(space.value.id, sessionId.value, id)
+      : Promise.resolve();
     jumpLockUntil = performance.now() + (smooth && !reducedMotion ? 450 : 120);
     following.value = false;
     scroller.value?.scrollToItemStart(id, smooth);
-    if (highlight) {
+    void hydrate.then(() => {
       void nextTick(() => {
-        window.setTimeout(() => flashLocatedMessage(id), smooth && !reducedMotion ? 220 : 40);
+        scroller.value?.scrollToItemStart(id, false);
+        if (highlight) {
+          window.setTimeout(() => flashLocatedMessage(id), 40);
+        }
       });
-    }
+    });
     return;
   }
   const vpRect = vp.getBoundingClientRect();
@@ -1055,7 +1058,7 @@ function hasRunVisibleOutput(run: Extract<SpaceItem, { kind: "bot_run" }>): bool
 const anyRunWaiting = computed(() =>
   items.value.some((it) => it.kind === "bot_run" && !it.end && !hasRunVisibleOutput(it)),
 );
-const waitingPhrase = useThinkingPhrase(computed(() => anyRunWaiting.value || runningMembers.value.length > 0));
+const waitingPhrase = useThinkingPhrase(anyRunWaiting);
 
 function runDurationText(run: Extract<SpaceItem, { kind: "bot_run" }>): string {
   const d = run.end?.durationMs;
@@ -1145,7 +1148,7 @@ provide(spaceMarkdownKey, {
           if (entry) {
             task = entry.task;
             state = dispatchRunState(entry.runId);
-            replyRunId = entry.runId && dispatchWorkerRun(entry.runId) ? entry.runId : undefined;
+            replyRunId = entry.runId && (dispatchWorkerRun(entry.runId) || entryById.value.has(entry.runId)) ? entry.runId : undefined;
             break;
           }
         }
@@ -1896,7 +1899,7 @@ async function confirmDelete() {
                           :resolve-state="dispatchRunState"
                           :resolve-avatar="botAvatarOf"
                           :resolve-duration="dispatchRunDuration"
-                          :has-reply="(id) => Boolean(dispatchWorkerRun(id))"
+                          :has-reply="(id) => Boolean(dispatchWorkerRun(id) || (id && entryById.has(id)))"
                           @jump="(id) => scrollToItemStart(id, true, true)"
                           @inspect="openSpaceBotInspect"
                         />
@@ -2042,23 +2045,23 @@ async function confirmDelete() {
         </nav>
         <div
           v-if="railVisible"
-          class="hidden md:flex absolute inset-y-3 right-[36px] z-11 items-center justify-end w-[256px] pointer-events-none"
+          class="hidden md:flex absolute inset-y-3 right-[40px] z-11 items-center justify-end w-[256px] pointer-events-none"
           aria-hidden="true"
         >
           <div
-            class="grid w-full transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform"
+            class="w-full min-w-0 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform"
             :style="{ transform: railPreviewTransform }"
           >
             <div
               v-if="railPreviewEntry"
-              class="w-full px-3 py-2 rounded-[10px] border border-solid border-line-strong bg-surface-strong glass shadow-pop"
+              class="w-full max-w-full min-w-0 box-border overflow-hidden px-3 py-2 rounded-[10px] border border-solid border-line-strong bg-surface-strong glass shadow-pop"
             >
               <div class="text-[13px] font-semibold leading-[1.4] text-ink truncate">
                 {{ railPreviewEntry.title }}
               </div>
               <div
                 v-if="railPreviewEntry.description"
-                class="mt-0.5 text-[12px] leading-[1.4] text-ink-2 line-clamp-2"
+                class="mt-0.5 text-[12px] leading-[1.4] text-ink-2 line-clamp-2 break-words"
               >
                 {{ railPreviewEntry.description }}
               </div>
@@ -2118,39 +2121,6 @@ async function confirmDelete() {
                 </button>
               </div>
             </div>
-          </div>
-
-          <!-- Live Running Bots Stacked Avatar Strip -->
-          <div
-            v-if="runningMembers.length > 0"
-            class="mb-1.5 px-2 py-0.5 flex items-center gap-2 text-[11.5px] text-ink-3 select-none"
-          >
-            <div class="flex items-center -space-x-[6px] flex-none">
-              <Tooltip
-                v-for="m in runningMembers.slice(0, 5)"
-                :key="m.botId"
-                :title="m.botName"
-                :mouse-enter-delay="0.2"
-              >
-                <span class="w-[22px] h-[22px] rounded-full bg-modal border border-solid border-line-strong shadow-card grid place-items-center overflow-hidden">
-                  <BotAvatar
-                    :avatar="botAvatarOf(m.botId)"
-                    :name="m.botName"
-                    :size="18"
-                    state="working"
-                    animated
-                    :halo="false"
-                  />
-                </span>
-              </Tooltip>
-              <span
-                v-if="runningMembers.length > 5"
-                class="w-[22px] h-[22px] rounded-full bg-modal border border-solid border-line-strong text-[9.5px] font-mono text-ink-2 grid place-items-center shadow-card"
-              >
-                +{{ runningMembers.length - 5 }}
-              </span>
-            </div>
-            <span class="shimmer-text">{{ waitingPhrase }}</span>
           </div>
 
           <!-- @ Mention Autocomplete Popup (solid opaque surface) -->

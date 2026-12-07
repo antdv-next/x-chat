@@ -528,14 +528,20 @@ kbd,
 @keyframes xc-locate-flash {
   0% {
     background: var(--warn-soft);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 38%, transparent);
+  }
+  30% {
+    background: var(--warn-soft);
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--warn) 28%, transparent);
   }
   100% {
     background: transparent;
+    box-shadow: 0 0 0 1px transparent;
   }
 }
 .xc-locate-flash {
   border-radius: 10px;
-  animation: xc-locate-flash 1.25s var(--ease);
+  animation: xc-locate-flash 1.35s var(--ease) !important;
 }
 
 /* Mobile / PWA responsive layout & form-factor adaptation */
