@@ -208,6 +208,76 @@ func TestSpaceFilesInitAndRosterAutoSync(t *testing.T) {
 	}
 }
 
+func TestDedicatedLeaderConfigChangeDoesNotEmitMemberUpdateNotice(t *testing.T) {
+	_, api := newTestSpaceHost(t)
+
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:             "产品协作群",
+		LeaderMode:       "agent",
+		LeaderName:       "产品经理",
+		LeaderAgentID:    "claude-code",
+		LeaderModelValue: "claude-sonnet",
+		MemberBotIDs:     []string{"bot-fe"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+	if _, err := api.OpenSpace(sp.ID, ""); err != nil {
+		t.Fatalf("OpenSpace: %v", err)
+	}
+
+	// Changing the dedicated leader's underlying agent / model / thought / name
+	// should NOT emit a "成员更新：Lead 切换为 ..." notice.
+	if _, err := api.UpdateSpace(sp.ID, SpaceInput{
+		Name:                  "产品协作群",
+		LeaderMode:            "agent",
+		LeaderName:            "产品经理",
+		LeaderAgentID:         "codex",
+		LeaderModelConfigID:   "model",
+		LeaderModelValue:      "o3",
+		LeaderThoughtConfigID: "thought",
+		LeaderThoughtValue:    "high",
+		MemberBotIDs:          []string{"bot-fe"},
+	}); err != nil {
+		t.Fatalf("UpdateSpace leader model/agent: %v", err)
+	}
+
+	detail, err := api.OpenSpace(sp.ID, "")
+	if err != nil {
+		t.Fatalf("OpenSpace after update: %v", err)
+	}
+	for _, ev := range spaceTestTranscript(t, api, detail) {
+		if ev["type"] == "notice" {
+			t.Fatalf("did not expect member update notice when changing dedicated leader model/agent, got: %+v", ev)
+		}
+	}
+
+	// Switching leaderMode from dedicated agent to a member bot SHOULD still emit the notice.
+	if _, err := api.UpdateSpace(sp.ID, SpaceInput{
+		Name:         "产品协作群",
+		LeaderMode:   "bot",
+		LeadBotID:    "bot-fe",
+		MemberBotIDs: []string{"bot-fe"},
+	}); err != nil {
+		t.Fatalf("UpdateSpace switch to bot leader: %v", err)
+	}
+	detail2, err := api.OpenSpace(sp.ID, "")
+	if err != nil {
+		t.Fatalf("OpenSpace after mode switch: %v", err)
+	}
+	foundNotice := false
+	for _, ev := range spaceTestTranscript(t, api, detail2) {
+		if ev["type"] == "notice" {
+			if txt, _ := ev["text"].(string); strings.Contains(txt, "Lead 切换为 @前端") {
+				foundNotice = true
+			}
+		}
+	}
+	if !foundNotice {
+		t.Fatalf("expected Lead switch notice when switching leaderMode to bot, got: %+v", detail2.Events)
+	}
+}
+
 func TestParseSpaceMentions(t *testing.T) {
 	bots := []Bot{
 		{ID: "bot-fe", Name: "前端"},

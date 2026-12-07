@@ -1610,10 +1610,10 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 	if len(removedNames) > 0 {
 		parts = append(parts, "移除 "+strings.Join(removedNames, "、"))
 	}
-	leaderChanged := effectiveLeaderMode(prev) != effectiveLeaderMode(updated) ||
-		prev.LeadBotID != updated.LeadBotID ||
-		prev.LeaderAgentID != updated.LeaderAgentID ||
-		prev.LeaderName != updated.LeaderName
+	prevMode := effectiveLeaderMode(prev)
+	nextMode := effectiveLeaderMode(updated)
+	leaderChanged := prevMode != nextMode ||
+		(nextMode == "bot" && prev.LeadBotID != updated.LeadBotID)
 	if leaderChanged {
 		parts = append(parts, "Lead 切换为 @"+h.spaceLeaderDisplayName(updated))
 	}

@@ -262,10 +262,10 @@ function openOriginalFile(path: string) {
               <span>{{ row.text }}</span>
             </template>
             <template v-else>
-              <span class="flex-none w-[38px] pr-2 text-right text-[11px] text-ink-3/65 select-none">
+              <span class="flex-none w-[30px] pr-1.5 text-right text-[11px] text-ink-3/65 select-none">
                 {{ row.oldNo ?? "" }}
               </span>
-              <span class="flex-none w-[38px] pr-2 text-right text-[11px] text-ink-3/65 select-none">
+              <span class="flex-none w-[30px] pr-1.5 text-right text-[11px] text-ink-3/65 select-none">
                 {{ row.newNo ?? "" }}
               </span>
               <span class="flex-none w-[16px] text-center opacity-75 select-none">

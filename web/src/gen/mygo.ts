@@ -330,7 +330,7 @@ export interface PendingPair {
 
 /** Push is what the host tells the pages, as the "push" event. */
 export interface Push {
-  /** events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_session_removed | space_removed | editor_open | editor_sync | remote_status */
+  /** events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_done | space_session_removed | space_removed | editor_open | editor_sync | remote_status */
   kind: string;
   conversationId?: string;
   spaceId?: string;
@@ -340,6 +340,7 @@ export interface Push {
   meta?: Meta;
   space?: Space;
   spaceMembers?: SpaceMemberLive[];
+  spaceDone?: SpaceSessionDone;
   settings?: Settings;
   agentUpdate?: AgentUpdateProgress;
   termOut?: TermOut;
@@ -667,6 +668,15 @@ export interface SpaceSession {
   archived?: boolean;
   createdAt: number;
   updatedAt: number;
+}
+
+/** SpaceSessionDone reports that a space session has settled to idle after a run chain. */
+export interface SpaceSessionDone {
+  /** done | error */
+  outcome: string;
+  botId?: string;
+  botName?: string;
+  error?: string;
 }
 
 /** SpaceSessionManifest is the small, authoritative entry point for a v2 session. */

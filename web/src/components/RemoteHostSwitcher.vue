@@ -3,7 +3,6 @@ import {
   CheckOutlined,
   DeleteOutlined,
   DesktopOutlined,
-  DownOutlined,
   EditOutlined,
   LaptopOutlined,
   PlusOutlined,
@@ -81,7 +80,7 @@ const triggerClass = computed(() => {
   }
   return open.value
     ? "bg-hover border-line text-ink"
-    : "bg-transparent border-transparent text-ink-2 hover:bg-hover hover:border-line hover:text-ink";
+    : "bg-transparent border-transparent text-ink-3 hover:bg-hover hover:border-line hover:text-ink";
 });
 
 const tooltipTitle = computed(() => {
@@ -212,16 +211,19 @@ function removeHost(deviceId: string, name: string) {
     <Tooltip :title="open ? '' : tooltipTitle" :mouse-enter-delay="0.35">
       <button
         type="button"
-        class="inline-flex items-center gap-1.5 h-7 max-w-[144px] px-2 rounded-[8px] border border-solid cursor-pointer transition-all duration-140 ease-xc active:scale-[0.98]"
+        class="relative inline-grid place-items-center w-7 h-7 p-0 rounded-[8px] border border-solid cursor-pointer transition-all duration-140 ease-xc active:scale-[0.94]"
         :class="triggerClass"
         :aria-label="`切换运行机器（当前：${activeMachineName}）`"
         :aria-expanded="open"
       >
-        <span class="w-[6px] h-[6px] rounded-full flex-none" :class="statusDotClass" />
-        <DesktopOutlined v-if="currentHost" class="text-[12.5px] flex-none opacity-85" />
-        <LaptopOutlined v-else class="text-[12.5px] flex-none opacity-85" />
-        <span class="text-[12px] font-medium truncate leading-none">{{ activeMachineName }}</span>
-        <DownOutlined class="text-[9px] text-ink-3 flex-none" />
+        <DesktopOutlined v-if="currentHost" class="text-[14px]" aria-hidden="true" />
+        <LaptopOutlined v-else class="text-[14px]" aria-hidden="true" />
+        <span
+          v-if="currentHost"
+          class="absolute right-[3px] bottom-[3px] w-[6px] h-[6px] rounded-full ring-1 ring-[var(--modal-bg)]"
+          :class="statusDotClass"
+          aria-hidden="true"
+        />
       </button>
     </Tooltip>
 

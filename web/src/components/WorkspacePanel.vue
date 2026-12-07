@@ -12,8 +12,6 @@ import {
   FolderOpenOutlined,
   FolderOutlined,
   LinkOutlined,
-  MenuFoldOutlined,
-  MenuUnfoldOutlined,
   PlusOutlined,
   ReloadOutlined,
   RobotOutlined,
@@ -77,16 +75,20 @@ const activeEditorPath = computed(() =>
 );
 
 const isDockedMode = computed(() => fileViewerMode.value === "docked");
-const isDockedSplit = computed(() => isDockedMode.value && store.workspaceTab === "files");
 const showDockedEditor = computed(
-  () => isDockedSplit.value && workspaceEditor.open && workspaceEditor.tabs.length > 0,
+  () => isDockedMode.value && store.workspaceTab === "files" && workspaceEditor.open && workspaceEditor.tabs.length > 0,
 );
+const isDockedSplit = showDockedEditor;
 
 /** In docked split mode, allows collapsing/resizing the left Explorer/Search pane alongside the code editor. */
 const dockedExplorerCollapsed = ref(false);
 const dockedExplorerWidth = ref(
-  Math.min(340, Math.max(170, Number(localStorage.getItem("x-chat.dockedExplorerWidth")) || 224)),
+  Math.min(320, Math.max(144, Number(localStorage.getItem("x-chat.dockedExplorerWidth.v2")) || 180)),
 );
+const effectiveDockedExplorerWidth = computed(() => {
+  const maxW = Math.min(320, Math.max(144, Math.floor(effectiveWidth.value * 0.44)));
+  return Math.min(dockedExplorerWidth.value, maxW);
+});
 const resizingExplorer = ref(false);
 let explorerStartX = 0;
 let explorerStartW = 0;
@@ -95,15 +97,15 @@ function onExplorerResizeStart(e: PointerEvent) {
   e.preventDefault();
   resizingExplorer.value = true;
   explorerStartX = e.clientX;
-  explorerStartW = dockedExplorerWidth.value;
+  explorerStartW = effectiveDockedExplorerWidth.value;
   window.addEventListener("pointermove", onExplorerResizeMove);
   window.addEventListener("pointerup", onExplorerResizeEnd);
 }
 
 function onExplorerResizeMove(e: PointerEvent) {
   const delta = e.clientX - explorerStartX;
-  const maxW = Math.min(360, Math.max(180, Math.floor(effectiveWidth.value * 0.48)));
-  dockedExplorerWidth.value = Math.min(maxW, Math.max(168, Math.round(explorerStartW + delta)));
+  const maxW = Math.min(320, Math.max(144, Math.floor(effectiveWidth.value * 0.44)));
+  dockedExplorerWidth.value = Math.min(maxW, Math.max(144, Math.round(explorerStartW + delta)));
 }
 
 function onExplorerResizeEnd() {
@@ -111,7 +113,7 @@ function onExplorerResizeEnd() {
   window.removeEventListener("pointermove", onExplorerResizeMove);
   window.removeEventListener("pointerup", onExplorerResizeEnd);
   try {
-    localStorage.setItem("x-chat.dockedExplorerWidth", String(dockedExplorerWidth.value));
+    localStorage.setItem("x-chat.dockedExplorerWidth.v2", String(dockedExplorerWidth.value));
   } catch {
     /* ignore quota errors */
   }
@@ -136,7 +138,7 @@ const maxWorkspaceWidth = computed(() => {
   return Math.max(220, avail - minChat);
 });
 const effectiveWidth = computed(() => {
-  const desired = isDockedMode.value ? store.workspaceDockedWidth : store.workspaceWidth;
+  const desired = isDockedSplit.value ? store.workspaceDockedWidth : store.workspaceWidth;
   return Math.min(desired, maxWorkspaceWidth.value);
 });
 
@@ -622,22 +624,32 @@ async function onNewTerminal() {
   await termPaneRef.value?.createTerminal();
 }
 
-// Only animate width/opacity during explicit open/close toggles — never while dragging or resizing window.
+// Only animate width/opacity during explicit open/close or compact<->split toggles — never while dragging or resizing window.
 const animating = ref(false);
+const openCloseAnimating = ref(false);
 let animTimer: ReturnType<typeof setTimeout> | null = null;
+
+function triggerWidthAnimation(isOpenClose: boolean) {
+  if (resizing.value) return;
+  animating.value = true;
+  if (isOpenClose) openCloseAnimating.value = true;
+  if (animTimer) clearTimeout(animTimer);
+  animTimer = setTimeout(() => {
+    animating.value = false;
+    openCloseAnimating.value = false;
+    animTimer = null;
+  }, 260);
+}
 
 watch(
   () => props.open,
-  () => {
-    if (resizing.value) return;
-    animating.value = true;
-    if (animTimer) clearTimeout(animTimer);
-    animTimer = setTimeout(() => {
-      animating.value = false;
-      animTimer = null;
-    }, 260);
-  },
+  () => triggerWidthAnimation(true),
 );
+
+watch(isDockedSplit, () => {
+  if (!props.open) return;
+  triggerWidthAnimation(false);
+});
 
 // Drag-to-resize left edge
 const resizing = ref(false);
@@ -651,6 +663,7 @@ function onResizeStart(e: PointerEvent) {
     animTimer = null;
   }
   animating.value = false;
+  openCloseAnimating.value = false;
   resizing.value = true;
   startX = e.clientX;
   startW = effectiveWidth.value;
@@ -661,9 +674,9 @@ function onResizeStart(e: PointerEvent) {
 function onResizeMove(e: PointerEvent) {
   const delta = startX - e.clientX;
   const maxW = Math.min(1100, maxWorkspaceWidth.value);
-  const minW = Math.min(isDockedMode.value ? 420 : 220, maxW);
+  const minW = Math.min(isDockedSplit.value ? 360 : 220, maxW);
   const next = Math.min(maxW, Math.max(minW, startW + delta));
-  if (isDockedMode.value) {
+  if (isDockedSplit.value) {
     store.workspaceDockedWidth = next;
   } else {
     store.workspaceWidth = next;
@@ -730,7 +743,10 @@ async function refreshFiles() {
     ]"
     :style="{ width: props.open ? `${effectiveWidth}px` : '0px' }"
   >
-    <div class="xc-workspace-inner h-full min-h-0 flex flex-col relative" :style="{ width: `${effectiveWidth}px` }">
+    <div
+      class="xc-workspace-inner w-full h-full min-h-0 flex flex-col relative"
+      :style="openCloseAnimating || !props.open ? { width: `${effectiveWidth}px` } : undefined"
+    >
       <div
         v-if="props.open"
         class="hidden md:block group/resizer absolute top-0 bottom-0 -left-[3px] w-[6px] cursor-col-resize z-20"
@@ -743,13 +759,13 @@ async function refreshFiles() {
         />
       </div>
 
-      <header class="flex-none h-titlebar flex items-center gap-2 pl-[14px] pr-[10px] border-0 border-b border-solid border-line">
-        <div class="inline-flex items-stretch gap-4 h-full flex-none" role="tablist" aria-label="工作区视图">
+      <header class="flex-none h-titlebar flex items-center justify-between gap-1.5 pl-3 pr-2 border-0 border-b border-solid border-line">
+        <div class="inline-flex items-stretch gap-2.5 h-full flex-none" role="tablist" aria-label="工作区视图">
           <button
             v-if="store.navMode === 'space'"
             type="button"
             role="tab"
-            class="relative inline-flex items-center gap-[6px] h-full px-[2px] border-0 bg-transparent text-[12.5px] cursor-pointer transition-colors duration-160 ease-xc"
+            class="relative inline-flex items-center gap-1 h-full px-[2px] border-0 bg-transparent text-[12px] whitespace-nowrap cursor-pointer transition-colors duration-160 ease-xc"
             :class="store.workspaceTab === 'bots' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
             :aria-selected="store.workspaceTab === 'bots'"
             @click="store.workspaceTab = 'bots'"
@@ -764,7 +780,7 @@ async function refreshFiles() {
           <button
             type="button"
             role="tab"
-            class="relative inline-flex items-center gap-[6px] h-full px-[2px] border-0 bg-transparent text-[12.5px] cursor-pointer transition-colors duration-160 ease-xc"
+            class="relative inline-flex items-center gap-1 h-full px-[2px] border-0 bg-transparent text-[12px] whitespace-nowrap cursor-pointer transition-colors duration-160 ease-xc"
             :class="store.workspaceTab === 'files' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
             :aria-selected="store.workspaceTab === 'files'"
             @click="store.workspaceTab = 'files'"
@@ -779,7 +795,7 @@ async function refreshFiles() {
           <button
             type="button"
             role="tab"
-            class="relative inline-flex items-center gap-[6px] h-full px-[2px] border-0 bg-transparent text-[12.5px] cursor-pointer transition-colors duration-160 ease-xc"
+            class="relative inline-flex items-center gap-1 h-full px-[2px] border-0 bg-transparent text-[12px] whitespace-nowrap cursor-pointer transition-colors duration-160 ease-xc"
             :class="store.workspaceTab === 'changes' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
             :aria-selected="store.workspaceTab === 'changes'"
             @click="store.workspaceTab = 'changes'"
@@ -794,7 +810,7 @@ async function refreshFiles() {
           <button
             type="button"
             role="tab"
-            class="relative inline-flex items-center gap-[6px] h-full px-[2px] border-0 bg-transparent text-[12.5px] cursor-pointer transition-colors duration-160 ease-xc"
+            class="relative inline-flex items-center gap-1 h-full px-[2px] border-0 bg-transparent text-[12px] whitespace-nowrap cursor-pointer transition-colors duration-160 ease-xc"
             :class="store.workspaceTab === 'terminal' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
             :aria-selected="store.workspaceTab === 'terminal'"
             @click="store.workspaceTab = 'terminal'"
@@ -807,8 +823,6 @@ async function refreshFiles() {
             />
           </button>
         </div>
-
-        <span class="flex-1 min-w-0 text-[11px] text-ink-3 truncate text-right font-mono" :title="props.cwd">{{ shortFolder }}</span>
 
         <div class="inline-flex items-center gap-[2px] flex-none">
           <Tooltip v-if="store.workspaceTab === 'files'" title="刷新目录" :mouse-enter-delay="0.35">
@@ -867,7 +881,7 @@ async function refreshFiles() {
                   ? 'flex-none border-0 border-r border-solid border-line bg-surface-2/35'
                   : 'flex-1 min-w-0'
               "
-              :style="isDockedSplit ? { width: `${dockedExplorerWidth}px` } : undefined"
+              :style="isDockedSplit ? { width: `${effectiveDockedExplorerWidth}px` } : undefined"
             >
               <!-- Exact 38px Header aligned with Editor Tab Bar: Left-aligned Icon-only Mode Switcher -->
               <div class="flex-none h-[38px] flex items-center justify-between gap-2 px-2 border-0 border-b border-solid border-line bg-surface-2">
@@ -983,37 +997,17 @@ async function refreshFiles() {
               </div>
             </div>
 
-            <!-- Right Docked Code Editor / Empty State Column (always present in docked mode) -->
+            <!-- Right Docked Code Editor Column (only mounted when a file is open in docked mode) -->
             <div
-              v-if="isDockedSplit"
+              v-if="showDockedEditor"
               class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-modal"
               :class="{ 'pointer-events-none select-none': resizingExplorer }"
             >
               <FloatingCodeWindow
-                v-if="showDockedEditor"
                 docked
                 :explorer-collapsed="dockedExplorerCollapsed"
                 @toggle-explorer="dockedExplorerCollapsed = !dockedExplorerCollapsed"
               />
-              <div v-else class="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <header class="flex-none h-[38px] flex items-center px-[6px] border-0 border-b border-solid border-line bg-surface-2">
-                  <Tooltip :title="dockedExplorerCollapsed ? '展开文件树' : '收起文件树'" :mouse-enter-delay="0.35">
-                    <button
-                      type="button"
-                      class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12px] transition-colors duration-120 hover:bg-hover hover:text-ink"
-                      @click="dockedExplorerCollapsed = !dockedExplorerCollapsed"
-                    >
-                      <MenuUnfoldOutlined v-if="dockedExplorerCollapsed" />
-                      <MenuFoldOutlined v-else />
-                    </button>
-                  </Tooltip>
-                </header>
-                <div class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3 p-6 text-center select-none">
-                  <FileTextOutlined class="text-[22px] opacity-35" />
-                  <span>未打开文件</span>
-                  <span class="text-[11.5px] opacity-70">从左侧文件树或内容查找中选择文件查看或编辑</span>
-                </div>
-              </div>
             </div>
           </div>
         </div>

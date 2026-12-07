@@ -126,11 +126,7 @@ export const store = reactive({
   workspaceWidth: Math.min(1100, Math.max(220, Number(localStorage.getItem("x-chat.workspaceWidth.v2")) || 300)),
   workspaceDockedWidth: Math.min(
     1100,
-    Math.max(
-      420,
-      Number(localStorage.getItem("x-chat.workspaceDockedWidth")) ||
-        Math.max(Number(localStorage.getItem("x-chat.workspaceWidth.v2")) || 0, 720),
-    ),
+    Math.max(360, Number(localStorage.getItem("x-chat.workspaceDockedWidth.v2")) || 520),
   ),
   workspaceFileMode: "tree" as WorkspaceFileMode,
   workspaceSearchFocusSeq: 0,
@@ -279,7 +275,7 @@ watch(
 );
 watch(
   () => store.workspaceDockedWidth,
-  (v) => localStorage.setItem("x-chat.workspaceDockedWidth", String(Math.round(v))),
+  (v) => localStorage.setItem("x-chat.workspaceDockedWidth.v2", String(Math.round(v))),
 );
 watch(
   () => store.currentCwd,
