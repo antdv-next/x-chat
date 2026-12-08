@@ -498,10 +498,6 @@ func (rm *RemoteManager) Push(p Push) {
 		return
 	}
 	rm.mu.Lock()
-	if len(rm.sessions) == 0 {
-		rm.mu.Unlock()
-		return
-	}
 	sessions := make([]*remoteSession, 0, len(rm.sessions))
 	for _, s := range rm.sessions {
 		sessions = append(sessions, s)
