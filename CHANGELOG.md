@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.0.12
+
+### English
+
+- Windows absolute cwd handling: repaired drive-relative paths such as `D:dev\work\my-project` into absolute ones in the Go host and sidecar, canonicalized every stored or forwarded cwd, and healed bad persisted values when opening a conversation or resuming a Space, so agents no longer fail with `cwd must be an absolute path`; the folder picker now only returns absolute paths.
+- Space working-directory consistency: stopped guessing drive roots or silently switching a bound Space to a different workspace, and kept migrated session directories aligned with their initial prompts and rosters.
+- Chat and Space lifecycle races: kept history and session state consistent across concurrent sends, cancellation, deletion, and reconnects, and preserved per-agent defaults for new chats without mutating existing conversation, bot, or Space models.
+- Space final-session replacement: deleting or archiving the last active Space session now provisions a fresh empty session instead of rejecting the action or falling back to archived history.
+- Sidebar active-chat reveal: a selected chat beyond the six-item preview is revealed after search, reload, and grouping changes while intentional collapse is preserved.
+- Remote pairing polish: repositioned the pairing approval toast and deduplicated the remote settings view.
+
+### 简体中文
+
+- Windows 绝对工作目录修复：在 Go 宿主与 sidecar 中把 `D:dev\work\my-project` 这类盘符相对路径修复为绝对路径，对所有存储或转发的 cwd 做规范化，并在打开会话或恢复协作空间时自动修复已落盘的错误值，agent 不再因 `cwd must be an absolute path` 失败；目录选择器也只回显绝对路径。
+- 协作空间工作目录一致性：不再猜测盘符根目录，也不会静默把已绑定的协作空间切换到其他工作区，并保证迁移后的会话目录与初始提示词和成员名单保持一致。
+- Chat 与协作空间生命周期竞态：在并发发送、取消、删除和重连过程中保持历史与会话状态一致，同时为新会话保留按 Agent 区分的默认设置，不再改写已有会话、Bot 或协作空间的模型。
+- 协作空间最后会话替换：删除或归档最后一个活跃会话时自动创建新的空白会话，不再拒绝操作或回退到已归档历史。
+- 侧栏活跃会话显示：搜索、重载和分组切换后，超出六条预览的当前会话会自动显示，同时保留用户手动收起的状态。
+- 远程配对体验优化：调整配对审批提示位置并去掉远程设置页的重复视图。
+
 ## 0.0.11
 
 ### English
