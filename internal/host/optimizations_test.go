@@ -232,4 +232,22 @@ func TestRemotePairThrottlesFailuresWithoutInvalidatingCode(t *testing.T) {
 			t.Fatalf("recv server_hello: %v", err)
 		}
 	})
+
+	// Once the code is consumed, a late reconnect with the old code is not a
+	// guess at a usable code, so it must not count towards the throttle.
+	stale, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial(stale, pairSess.Code, func(_ *websocket.Conn, raw string) {
+		if !strings.Contains(raw, `"unauthorized"`) {
+			t.Fatalf("expected unauthorized after the code was consumed, got %s", raw)
+		}
+	})
+	rm.mu.Lock()
+	_, tracked := rm.pairFailures[remoteFingerprint(stale)]
+	rm.mu.Unlock()
+	if tracked {
+		t.Fatal("connect after code consumption was counted as a failed pairing attempt")
+	}
 }

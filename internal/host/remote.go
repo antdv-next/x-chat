@@ -1144,7 +1144,9 @@ func (rm *RemoteManager) checkOrAwaitAuthorization(
 		pairCode != "" &&
 		subtle.ConstantTimeCompare([]byte(normalizePairCode(pairCode)), []byte(ap.normCode)) == 1
 	if !validCode {
-		if pairCode != "" {
+		// Only count guesses while a usable code exists: a reconnect during the
+		// approval wait (code already consumed) must not burn the throttle.
+		if pairCode != "" && ap != nil && now.Before(ap.expiresAt) {
 			rm.recordPairFailureLocked(clientFP, now)
 		}
 		rm.mu.Unlock()
