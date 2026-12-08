@@ -1705,3 +1705,206 @@ func assertMemberBotIDsNotNull(t *testing.T, label string, sp Space) {
 		t.Fatalf("%s: space %s serialized memberBotIds as null: %s", label, sp.ID, b)
 	}
 }
+
+func TestSpaceMemberOverridesIndependence(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+
+	// Give the three bots explicit default models and thought levels.
+	s := h.getSettings()
+	s.Bots = []Bot{
+		{
+			ID:              "bot-lead",
+			Name:            "架构师",
+			AgentID:         "claude-code",
+			ModelConfigID:   "model",
+			ModelValue:      "claude-sonnet",
+			ThoughtConfigID: "thought_level",
+			ThoughtValue:    "medium",
+			Enabled:         true,
+		},
+		{
+			ID:              "bot-fe",
+			Name:            "前端",
+			AgentID:         "claude-code",
+			ModelConfigID:   "model",
+			ModelValue:      "claude-sonnet",
+			ThoughtConfigID: "thought_level",
+			ThoughtValue:    "low",
+			Enabled:         true,
+		},
+		{
+			ID:              "bot-qa",
+			Name:            "测试",
+			AgentID:         "claude-code",
+			ModelConfigID:   "model",
+			ModelValue:      "claude-haiku",
+			ThoughtConfigID: "thought_level",
+			ThoughtValue:    "low",
+			Enabled:         true,
+		},
+	}
+	if _, err := api.SaveSettings(s); err != nil {
+		t.Fatalf("SaveSettings initial: %v", err)
+	}
+
+	// Create a space where:
+	// - bot-lead overrides BOTH model and thought
+	// - bot-fe overrides ONLY model (thought follows Bot)
+	// - bot-qa follows Bot for both
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:         "独立模型测试空间",
+		LeaderMode:   "bot",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe", "bot-qa"},
+		MemberOverrides: map[string]SpaceMemberOverride{
+			"bot-lead": {
+				ModelConfigID:   "model",
+				ModelValue:      "claude-opus",
+				ThoughtConfigID: "thought_level",
+				ThoughtValue:    "max",
+			},
+			"bot-fe": {
+				ModelConfigID: "model",
+				ModelValue:    "claude-opus",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+
+	// 1. Verify resolveSpaceActor & spaceMembersLive apply space overrides over Bot defaults.
+	leadActor, isLead, _, ok := h.resolveSpaceActor(sp, "bot-lead")
+	if !ok || !isLead || leadActor.ModelValue != "claude-opus" || leadActor.ThoughtValue != "max" {
+		t.Fatalf("unexpected bot-lead actor: %+v (isLead=%v ok=%v)", leadActor, isLead, ok)
+	}
+	feActor, _, _, ok := h.resolveSpaceActor(sp, "bot-fe")
+	if !ok || feActor.ModelValue != "claude-opus" || feActor.ThoughtValue != "low" {
+		t.Fatalf("unexpected bot-fe actor: %+v", feActor)
+	}
+	qaActor, _, _, ok := h.resolveSpaceActor(sp, "bot-qa")
+	if !ok || qaActor.ModelValue != "claude-haiku" || qaActor.ThoughtValue != "low" {
+		t.Fatalf("unexpected bot-qa actor: %+v", qaActor)
+	}
+
+	// Verify Bot settings themselves were NOT mutated by creating the space override.
+	if b, _ := h.botByID("bot-lead"); b.ModelValue != "claude-sonnet" || b.ThoughtValue != "medium" {
+		t.Fatalf("Bot settings mutated unexpectedly: %+v", b)
+	}
+
+	// Seed synthetic live sessions in the space runtime to verify selective session recycling.
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	h.spaceMu.Lock()
+	h.spaceRuntimes[runKey] = &spaceRuntime{
+		sessions: map[string]*spaceMemberSession{
+			"bot-lead": {botID: "bot-lead", status: "ready", pending: map[string]bool{}},
+			"bot-fe":   {botID: "bot-fe", status: "ready", pending: map[string]bool{}},
+			"bot-qa":   {botID: "bot-qa", status: "ready", pending: map[string]bool{}},
+		},
+	}
+	h.spaceMu.Unlock()
+
+	// 2. Mutate ALL three bots' model & thought in global Settings.
+	s2 := h.getSettings()
+	s2.Bots = append([]Bot(nil), s2.Bots...)
+	for i := range s2.Bots {
+		s2.Bots[i].ModelValue = "claude-sonnet-next"
+		s2.Bots[i].ThoughtValue = "high"
+	}
+	if _, err := api.SaveSettings(s2); err != nil {
+		t.Fatalf("SaveSettings update bots: %v", err)
+	}
+
+	// Reload space and verify custom overrides were NOT overwritten!
+	spAfterBotEdit, ok := h.spaces.get(sp.ID)
+	if !ok {
+		t.Fatal("space missing after SaveSettings")
+	}
+	if ov := spAfterBotEdit.MemberOverrides["bot-lead"]; ov.ModelValue != "claude-opus" || ov.ThoughtValue != "max" {
+		t.Fatalf("bot-lead space override was overwritten by bot edit: %+v", ov)
+	}
+	if ov := spAfterBotEdit.MemberOverrides["bot-fe"]; ov.ModelValue != "claude-opus" || ov.ThoughtValue != "" {
+		t.Fatalf("bot-fe space override was corrupted by bot edit: %+v", ov)
+	}
+
+	// Verify effective resolved configs:
+	// - bot-lead keeps both overrides
+	// - bot-fe keeps custom model, inherits updated thought "high"
+	// - bot-qa inherits both updated model and thought
+	if a, _, _, _ := h.resolveSpaceActor(spAfterBotEdit, "bot-lead"); a.ModelValue != "claude-opus" || a.ThoughtValue != "max" {
+		t.Fatalf("bot-lead effective config changed unexpectedly: %+v", a)
+	}
+	if a, _, _, _ := h.resolveSpaceActor(spAfterBotEdit, "bot-fe"); a.ModelValue != "claude-opus" || a.ThoughtValue != "high" {
+		t.Fatalf("bot-fe effective config wrong: %+v", a)
+	}
+	if a, _, _, _ := h.resolveSpaceActor(spAfterBotEdit, "bot-qa"); a.ModelValue != "claude-sonnet-next" || a.ThoughtValue != "high" {
+		t.Fatalf("bot-qa effective config wrong: %+v", a)
+	}
+
+	// Verify live session recycling:
+	// - bot-lead (fully customized) stayed live!
+	// - bot-fe (thought inherited) and bot-qa (both inherited) were closed to pick up new settings.
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimes[runKey]
+	_, leadAlive := rt.sessions["bot-lead"]
+	_, feAlive := rt.sessions["bot-fe"]
+	_, qaAlive := rt.sessions["bot-qa"]
+	h.spaceMu.Unlock()
+	if !leadAlive {
+		t.Fatal("expected fully-overridden bot-lead session to stay untouched when Bot settings changed")
+	}
+	if feAlive || qaAlive {
+		t.Fatalf("expected bot-fe and bot-qa sessions to recycle on inherited setting change (feAlive=%v qaAlive=%v)", feAlive, qaAlive)
+	}
+
+	// 3. Updating space override closes only the member whose override changed and does NOT alter Bot settings.
+	updated, err := api.UpdateSpace(sp.ID, SpaceInput{
+		Name:         sp.Name,
+		LeaderMode:   "bot",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+		MemberOverrides: map[string]SpaceMemberOverride{
+			"bot-lead": {
+				ModelConfigID:   "model",
+				ModelValue:      "claude-opus-2",
+				ThoughtConfigID: "thought_level",
+				ThoughtValue:    "max",
+			},
+			"bot-qa": { // removed member -> must be pruned
+				ModelConfigID: "model",
+				ModelValue:    "stale-model",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpdateSpace: %v", err)
+	}
+	if _, hasRemoved := updated.MemberOverrides["bot-qa"]; hasRemoved {
+		t.Fatal("expected removed member override to be pruned")
+	}
+	if b, _ := h.botByID("bot-lead"); b.ModelValue != "claude-sonnet-next" {
+		t.Fatalf("UpdateSpace must not touch Bot settings, got %+v", b)
+	}
+	h.spaceMu.Lock()
+	_, leadAliveAfterOverrideEdit := h.spaceRuntimes[runKey].sessions["bot-lead"]
+	h.spaceMu.Unlock()
+	if leadAliveAfterOverrideEdit {
+		t.Fatal("expected bot-lead session to be recycled after its space override changed")
+	}
+
+	// 4. Switching a Bot's underlying AgentID drops stale space overrides from the previous agent.
+	s3 := h.getSettings()
+	s3.Bots = append([]Bot(nil), s3.Bots...)
+	for i := range s3.Bots {
+		if s3.Bots[i].ID == "bot-lead" {
+			s3.Bots[i].AgentID = "codex"
+		}
+	}
+	if _, err := api.SaveSettings(s3); err != nil {
+		t.Fatalf("SaveSettings change agentId: %v", err)
+	}
+	spAfterAgentSwitch, _ := h.spaces.get(sp.ID)
+	if _, stillHas := spAfterAgentSwitch.MemberOverrides["bot-lead"]; stillHas {
+		t.Fatalf("expected stale override to be cleared when Bot switched AgentID, got %+v", spAfterAgentSwitch.MemberOverrides)
+	}
+}

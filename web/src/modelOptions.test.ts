@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
   effortTierOf,
+  findModelOption,
   findThoughtOption,
   flattenModels,
   flattenThoughtOptions,
+  mergeCachedConfigOption,
   resolveModelLabel,
   resolveThoughtLabel,
 } from "./modelOptions";
@@ -63,5 +65,50 @@ describe("model and thought option alignment helpers", () => {
     expect(resolveThoughtLabel(thoughtOpt, "xhigh")).toBe("Extra High");
     expect(effortTierOf("xhigh")).toBe("xhigh");
     expect(effortTierOf("max")).toBe("max");
+  });
+
+  it("preserves cached agent default currentValue when merging live session updates", () => {
+    const probed: ConfigOption = {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: "claude-sonnet",
+      options: [
+        { value: "claude-sonnet", name: "Claude Sonnet" },
+        { value: "claude-opus", name: "Claude Opus" },
+      ],
+    };
+    const fromSingleChatSwitch: ConfigOption = {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: "claude-opus",
+      options: [
+        { value: "claude-sonnet", name: "Claude Sonnet" },
+        { value: "claude-opus", name: "Claude Opus" },
+        { value: "claude-haiku", name: "Claude Haiku" },
+      ],
+    };
+
+    expect(findModelOption([probed])?.id).toBe("model");
+
+    // Live session push (updateDefault = false) refreshes options list without overwriting Agent default.
+    const mergedFromSession = mergeCachedConfigOption(probed, fromSingleChatSwitch, false);
+    expect(mergedFromSession.currentValue).toBe("claude-sonnet");
+    expect(flattenModels(mergedFromSession).map((m) => m.value)).toEqual([
+      "claude-sonnet",
+      "claude-opus",
+      "claude-haiku",
+    ]);
+
+    // Authoritative probe/refresh (updateDefault = true) updates Agent default.
+    const mergedFromProbe = mergeCachedConfigOption(probed, fromSingleChatSwitch, true);
+    expect(mergedFromProbe.currentValue).toBe("claude-opus");
+
+    // First-time capture with no existing cache seeds both options and default.
+    const seeded = mergeCachedConfigOption(undefined, probed, false);
+    expect(seeded.currentValue).toBe("claude-sonnet");
   });
 });

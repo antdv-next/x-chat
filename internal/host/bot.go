@@ -680,7 +680,7 @@ func (h *Host) openBotChat(botID string) (Meta, error) {
 	m, err := h.createOpts(bot.AgentID, files.Dir, false, func(mm *Meta) {
 		mm.BotID = bot.ID
 		mm.BotName = bot.Name
-		if bot.ModelConfigID != "" && bot.ModelValue != "" {
+		if bot.ModelValue != "" {
 			mm.ModelConfigID = bot.ModelConfigID
 			mm.ModelValue = bot.ModelValue
 		}
@@ -724,7 +724,7 @@ func (h *Host) startBot(_ context.Context, botID, promptOverride string) (Meta, 
 	mutate := func(m *Meta) {
 		m.BotID = bot.ID
 		m.BotName = bot.Name
-		if bot.ModelConfigID != "" && bot.ModelValue != "" {
+		if bot.ModelValue != "" {
 			m.ModelConfigID = bot.ModelConfigID
 			m.ModelValue = bot.ModelValue
 		}

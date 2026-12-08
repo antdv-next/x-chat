@@ -133,31 +133,42 @@ type Bot struct {
 	AutoAllow *bool `json:"autoAllow,omitempty"`
 }
 
+// SpaceMemberOverride lets a space customize a member bot's model and/or
+// thinking effort independently from the Bot's own settings. Empty fields
+// follow the Bot's configured value (which falls back to the Agent default).
+type SpaceMemberOverride struct {
+	ModelConfigID   string `json:"modelConfigId,omitempty"`
+	ModelValue      string `json:"modelValue,omitempty"`
+	ThoughtConfigID string `json:"thoughtConfigId,omitempty"`
+	ThoughtValue    string `json:"thoughtValue,omitempty"`
+}
+
 // Space is a multi-bot collaboration room with its own directory
 // (SOUL.md, MEMORY.md, ROSTER.md), explicit @ mentions, and a Leader Agent.
 type Space struct {
-	ID                  string   `json:"id"`
-	Name                string   `json:"name"`
-	Description         string   `json:"description,omitempty"`
-	Cwd                 string   `json:"cwd,omitempty"`          // optional bound external project directory
-	Dir                 string   `json:"dir,omitempty"`          // on-disk space metadata directory (~/.config/x-chat/spaces/<id>)
-	WorkspaceDir        string   `json:"workspaceDir,omitempty"` // derived effective working directory (Cwd when bound, otherwise Dir/workspace)
-	LeaderMode          string   `json:"leaderMode,omitempty"` // "agent" (space super-admin Leader Bot) | "bot" (an existing member Bot)
-	LeaderName          string   `json:"leaderName,omitempty"`
-	LeaderAvatar        string   `json:"leaderAvatar,omitempty"`
-	LeaderAgentID         string   `json:"leaderAgentId,omitempty"`
-	LeaderModelConfigID   string   `json:"leaderModelConfigId,omitempty"`
-	LeaderModelValue      string   `json:"leaderModelValue,omitempty"`
-	LeaderThoughtConfigID string   `json:"leaderThoughtConfigId,omitempty"`
-	LeaderThoughtValue    string   `json:"leaderThoughtValue,omitempty"`
-	LeadBotID             string   `json:"leadBotId,omitempty"`
-	MemberBotIDs        []string `json:"memberBotIds"`
-	AutoAllow           *bool    `json:"autoAllow,omitempty"` // nil = inherit per-bot/global, true/false = space override
-	CreatedAt           int64    `json:"createdAt"`
-	UpdatedAt           int64    `json:"updatedAt"`
-	Pinned              bool     `json:"pinned,omitempty"`
-	Archived            bool     `json:"archived,omitempty"`
-	Preview             string   `json:"preview,omitempty"`
+	ID                    string                         `json:"id"`
+	Name                  string                         `json:"name"`
+	Description           string                         `json:"description,omitempty"`
+	Cwd                   string                         `json:"cwd,omitempty"`          // optional bound external project directory
+	Dir                   string                         `json:"dir,omitempty"`          // on-disk space metadata directory (~/.config/x-chat/spaces/<id>)
+	WorkspaceDir          string                         `json:"workspaceDir,omitempty"` // derived effective working directory (Cwd when bound, otherwise Dir/workspace)
+	LeaderMode            string                         `json:"leaderMode,omitempty"`   // "agent" (space super-admin Leader Bot) | "bot" (an existing member Bot)
+	LeaderName            string                         `json:"leaderName,omitempty"`
+	LeaderAvatar          string                         `json:"leaderAvatar,omitempty"`
+	LeaderAgentID         string                         `json:"leaderAgentId,omitempty"`
+	LeaderModelConfigID   string                         `json:"leaderModelConfigId,omitempty"`
+	LeaderModelValue      string                         `json:"leaderModelValue,omitempty"`
+	LeaderThoughtConfigID string                         `json:"leaderThoughtConfigId,omitempty"`
+	LeaderThoughtValue    string                         `json:"leaderThoughtValue,omitempty"`
+	LeadBotID             string                         `json:"leadBotId,omitempty"`
+	MemberBotIDs          []string                       `json:"memberBotIds"`
+	MemberOverrides       map[string]SpaceMemberOverride `json:"memberOverrides,omitempty"`
+	AutoAllow             *bool                          `json:"autoAllow,omitempty"` // nil = inherit per-bot/global, true/false = space override
+	CreatedAt             int64                          `json:"createdAt"`
+	UpdatedAt             int64                          `json:"updatedAt"`
+	Pinned                bool                           `json:"pinned,omitempty"`
+	Archived              bool                           `json:"archived,omitempty"`
+	Preview               string                         `json:"preview,omitempty"`
 	// Last opened session; persisted so reopening the space restores context.
 	ActiveSessionID string `json:"activeSessionId,omitempty"`
 	// Live derived fields (not persisted):
@@ -181,20 +192,21 @@ type SpaceSession struct {
 
 // SpaceInput carries user-editable fields when creating or updating a Space.
 type SpaceInput struct {
-	Name                string   `json:"name"`
-	Description         string   `json:"description,omitempty"`
-	Cwd                 string   `json:"cwd,omitempty"`
-	LeaderMode          string   `json:"leaderMode,omitempty"` // "agent" | "bot"
-	LeaderName          string   `json:"leaderName,omitempty"`
-	LeaderAvatar        string   `json:"leaderAvatar,omitempty"`
-	LeaderAgentID         string   `json:"leaderAgentId,omitempty"`
-	LeaderModelConfigID   string   `json:"leaderModelConfigId,omitempty"`
-	LeaderModelValue      string   `json:"leaderModelValue,omitempty"`
-	LeaderThoughtConfigID string   `json:"leaderThoughtConfigId,omitempty"`
-	LeaderThoughtValue    string   `json:"leaderThoughtValue,omitempty"`
-	LeadBotID             string   `json:"leadBotId,omitempty"`
-	MemberBotIDs        []string `json:"memberBotIds"`
-	AutoAllow           *bool    `json:"autoAllow,omitempty"`
+	Name                  string                         `json:"name"`
+	Description           string                         `json:"description,omitempty"`
+	Cwd                   string                         `json:"cwd,omitempty"`
+	LeaderMode            string                         `json:"leaderMode,omitempty"` // "agent" | "bot"
+	LeaderName            string                         `json:"leaderName,omitempty"`
+	LeaderAvatar          string                         `json:"leaderAvatar,omitempty"`
+	LeaderAgentID         string                         `json:"leaderAgentId,omitempty"`
+	LeaderModelConfigID   string                         `json:"leaderModelConfigId,omitempty"`
+	LeaderModelValue      string                         `json:"leaderModelValue,omitempty"`
+	LeaderThoughtConfigID string                         `json:"leaderThoughtConfigId,omitempty"`
+	LeaderThoughtValue    string                         `json:"leaderThoughtValue,omitempty"`
+	LeadBotID             string                         `json:"leadBotId,omitempty"`
+	MemberBotIDs          []string                       `json:"memberBotIds"`
+	MemberOverrides       map[string]SpaceMemberOverride `json:"memberOverrides,omitempty"`
+	AutoAllow             *bool                          `json:"autoAllow,omitempty"`
 }
 
 // SpaceFiles holds a space's on-disk SOUL.md, MEMORY.md and auto-generated ROSTER.md.

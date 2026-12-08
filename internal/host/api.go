@@ -383,6 +383,44 @@ func isThoughtConfigOption(configID string, options []any) bool {
 	return strings.Contains(lower, "thought") || strings.Contains(lower, "reason") || strings.Contains(lower, "effort")
 }
 
+// resolveModelConfigID returns the concrete ACP configOption id for model
+// selection on the live session, preferring preferredID when present and
+// falling back to the session's model option.
+func resolveModelConfigID(options []any, preferredID string) string {
+	pref := strings.TrimSpace(preferredID)
+	if pref != "" {
+		for _, raw := range options {
+			if opt, ok := raw.(map[string]any); ok {
+				if id, _ := opt["id"].(string); id == pref {
+					return id
+				}
+			}
+		}
+	}
+	for _, raw := range options {
+		opt, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if cat, _ := opt["category"].(string); cat == "model" {
+			if id, _ := opt["id"].(string); id != "" {
+				return id
+			}
+		}
+	}
+	for _, raw := range options {
+		opt, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id, _ := opt["id"].(string)
+		if strings.Contains(strings.ToLower(id), "model") {
+			return id
+		}
+	}
+	return pref
+}
+
 // resolveThoughtConfigID returns the concrete ACP configOption id for thinking
 // effort on the live session, preferring preferredID when present and falling
 // back to the session's thought_level option.
@@ -606,18 +644,37 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	for _, b := range s.Bots {
 		_, _ = h.ensureBotFiles(b.ID)
 		if prev, existed := prevBots[b.ID]; existed {
-			if prev.AgentID != b.AgentID ||
-				prev.ModelConfigID != b.ModelConfigID ||
-				prev.ModelValue != b.ModelValue ||
-				prev.ThoughtConfigID != b.ThoughtConfigID ||
-				prev.ThoughtValue != b.ThoughtValue {
+			agentChanged := prev.AgentID != b.AgentID
+			modelChanged := prev.ModelConfigID != b.ModelConfigID || prev.ModelValue != b.ModelValue
+			thoughtChanged := prev.ThoughtConfigID != b.ThoughtConfigID || prev.ThoughtValue != b.ThoughtValue
+			if agentChanged || modelChanged || thoughtChanged {
 				for _, sp := range h.spaces.list() {
 					for _, mid := range sp.MemberBotIDs {
-						if mid == b.ID {
+						if mid != b.ID {
+							continue
+						}
+						ov := sp.MemberOverrides[b.ID]
+						if agentChanged && (ov.ModelValue != "" || ov.ThoughtValue != "") {
+							// Underlying agent changed; drop space-level overrides that belonged to the previous agent.
+							h.spaces.update(sp.ID, func(cur *Space) {
+								if cur.MemberOverrides != nil {
+									delete(cur.MemberOverrides, b.ID)
+									if len(cur.MemberOverrides) == 0 {
+										cur.MemberOverrides = nil
+									}
+								}
+							})
+						}
+						// Space-customized model/thought takes precedence over the Bot's own setting:
+						// never overwrite MemberOverrides and only recycle sessions whose effective config changed.
+						effectiveChanged := agentChanged ||
+							(modelChanged && ov.ModelValue == "") ||
+							(thoughtChanged && ov.ThoughtValue == "")
+						if effectiveChanged {
 							h.closeSpaceBotAllSessions(sp.ID, b.ID)
 							h.pushSpaceLive(sp.ID, sp.ActiveSessionID)
-							break
 						}
+						break
 					}
 				}
 			}

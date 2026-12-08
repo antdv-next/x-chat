@@ -39,6 +39,7 @@ import {
   select,
   send,
   setArchived,
+  setChatPreferredModel,
   setConfig,
   setMode,
   start,
@@ -47,6 +48,7 @@ import {
   switchAgent,
   worktreeStatus,
 } from "../store";
+import { findModelOption } from "../modelOptions";
 import { userText, type Turn } from "../transcript";
 import { getBotPreset, resolveBotAvatar, stateForLiveStatus } from "../botAvatar";
 import type { Block, PermissionOption, WorktreeStatus } from "../types";
@@ -470,6 +472,12 @@ function newSameDir() {
 async function onPickModel(configId: string, value: string) {
   try {
     await setConfig(meta.value.id, configId, value);
+    if (!meta.value.botId) {
+      const modelOpt = findModelOption(live.value.configOptions);
+      if ((modelOpt && modelOpt.id === configId) || configId.toLowerCase().includes("model")) {
+        setChatPreferredModel(meta.value.agentId, configId, value);
+      }
+    }
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   }
@@ -478,6 +486,9 @@ async function onPickModel(configId: string, value: string) {
 async function onSwitchAgent(agentId: string, configId: string, modelValue: string) {
   try {
     await switchAgent(meta.value.id, agentId, configId, modelValue);
+    if (!meta.value.botId && modelValue) {
+      setChatPreferredModel(agentId, configId, modelValue);
+    }
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   }
@@ -975,7 +986,9 @@ async function changeDir(path: string) {
             :live="live"
             :agent-id="meta.agentId"
             :agent-name="meta.agentName"
-            :selected-model-value="live.status === 'connecting' ? meta.modelValue : undefined"
+            :selected-model-value="live.status === 'connecting' || live.status === 'idle' ? meta.modelValue : undefined"
+            :selected-thought-value="meta.thoughtValue || undefined"
+            :persist-chat-effort="!meta.botId"
             :cwd="meta.cwd"
             :cwd-locked="turns.length > 0"
             :hide-cwd="Boolean(meta.botId)"

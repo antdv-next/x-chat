@@ -67,6 +67,22 @@ func (h *Host) spaceLeaderDisplayName(sp Space) string {
 	return h.botDisplayName(sp.LeadBotID)
 }
 
+func effectiveSpaceMemberConfig(sp Space, bot Bot) (modelCfgID, modelVal, thoughtCfgID, thoughtVal string) {
+	modelCfgID, modelVal = bot.ModelConfigID, bot.ModelValue
+	thoughtCfgID, thoughtVal = bot.ThoughtConfigID, bot.ThoughtValue
+	if ov, ok := sp.MemberOverrides[bot.ID]; ok {
+		if ov.ModelValue != "" {
+			modelCfgID = ov.ModelConfigID
+			modelVal = ov.ModelValue
+		}
+		if ov.ThoughtValue != "" {
+			thoughtCfgID = ov.ThoughtConfigID
+			thoughtVal = ov.ThoughtValue
+		}
+	}
+	return modelCfgID, modelVal, thoughtCfgID, thoughtVal
+}
+
 func (h *Host) resolveSpaceActor(sp Space, actorID string) (bot Bot, isLead bool, isDedicatedLeader bool, ok bool) {
 	if actorID == spaceLeaderBotID && effectiveLeaderMode(sp) == "agent" {
 		name := strings.TrimSpace(sp.LeaderName)
@@ -90,6 +106,7 @@ func (h *Host) resolveSpaceActor(sp Space, actorID string) (bot Bot, isLead bool
 	if !found {
 		return Bot{}, false, false, false
 	}
+	b.ModelConfigID, b.ModelValue, b.ThoughtConfigID, b.ThoughtValue = effectiveSpaceMemberConfig(sp, b)
 	return b, effectiveLeaderMode(sp) == "bot" && actorID == sp.LeadBotID, false, true
 }
 
@@ -925,6 +942,14 @@ func cloneSpace(sp Space) Space {
 	// Never nil: memberBotIds has no omitempty, so a nil slice would serialize
 	// as null and break frontend iteration on member-less spaces.
 	cp.MemberBotIDs = append([]string{}, sp.MemberBotIDs...)
+	if len(sp.MemberOverrides) > 0 {
+		cp.MemberOverrides = make(map[string]SpaceMemberOverride, len(sp.MemberOverrides))
+		for k, v := range sp.MemberOverrides {
+			cp.MemberOverrides[k] = v
+		}
+	} else {
+		cp.MemberOverrides = nil
+	}
 	if sp.RunningBotIDs != nil {
 		cp.RunningBotIDs = append([]string(nil), sp.RunningBotIDs...)
 	}
@@ -1534,6 +1559,37 @@ func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
 		members = append(members, id)
 	}
 	in.MemberBotIDs = members
+	if len(in.MemberOverrides) > 0 {
+		cleaned := make(map[string]SpaceMemberOverride, len(in.MemberOverrides))
+		for rawID, ov := range in.MemberOverrides {
+			id := strings.TrimSpace(rawID)
+			if !seen[id] {
+				continue
+			}
+			ov.ModelValue = strings.TrimSpace(ov.ModelValue)
+			if ov.ModelValue == "" {
+				ov.ModelConfigID = ""
+			} else {
+				ov.ModelConfigID = strings.TrimSpace(ov.ModelConfigID)
+			}
+			ov.ThoughtValue = strings.TrimSpace(ov.ThoughtValue)
+			if ov.ThoughtValue == "" {
+				ov.ThoughtConfigID = ""
+			} else {
+				ov.ThoughtConfigID = strings.TrimSpace(ov.ThoughtConfigID)
+			}
+			if ov.ModelValue != "" || ov.ThoughtValue != "" {
+				cleaned[id] = ov
+			}
+		}
+		if len(cleaned) > 0 {
+			in.MemberOverrides = cleaned
+		} else {
+			in.MemberOverrides = nil
+		}
+	} else {
+		in.MemberOverrides = nil
+	}
 
 	mode := strings.TrimSpace(in.LeaderMode)
 	if mode != "agent" && mode != "bot" {
@@ -1607,6 +1663,7 @@ func (h *Host) createSpace(in SpaceInput) (Space, error) {
 		LeaderThoughtValue:    norm.LeaderThoughtValue,
 		LeadBotID:             norm.LeadBotID,
 		MemberBotIDs:          norm.MemberBotIDs,
+		MemberOverrides:       norm.MemberOverrides,
 		AutoAllow:             norm.AutoAllow,
 		CreatedAt:             t,
 		UpdatedAt:             t,
@@ -1700,6 +1757,7 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 		sp.LeaderThoughtValue = norm.LeaderThoughtValue
 		sp.LeadBotID = norm.LeadBotID
 		sp.MemberBotIDs = norm.MemberBotIDs
+		sp.MemberOverrides = norm.MemberOverrides
 		sp.AutoAllow = norm.AutoAllow
 		sp.UpdatedAt = now()
 	})
@@ -1707,7 +1765,8 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 		return Space{}, errors.New("协作空间不存在")
 	}
 
-	// Close live sessions for removed members, replaced dedicated Leader Agent,
+	// Close live sessions for removed members, members whose effective
+	// space-level model/thought override changed, replaced dedicated Leader Agent,
 	// or every member when the space working directory changed (so no member
 	// keeps running inside the previous directory).
 	if cwdChanged {
@@ -1728,6 +1787,20 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 	} else {
 		for _, botID := range removedIDs {
 			h.closeSpaceBotAllSessions(id, botID)
+		}
+		for _, botID := range updated.MemberBotIDs {
+			if !prevSet[botID] {
+				continue
+			}
+			bot, found := h.botByID(botID)
+			if !found {
+				continue
+			}
+			pmCfg, pmVal, ptCfg, ptVal := effectiveSpaceMemberConfig(prev, bot)
+			nmCfg, nmVal, ntCfg, ntVal := effectiveSpaceMemberConfig(updated, bot)
+			if pmCfg != nmCfg || pmVal != nmVal || ptCfg != ntCfg || ptVal != ntVal {
+				h.closeSpaceBotAllSessions(id, botID)
+			}
 		}
 		if leaderSessionChanged {
 			h.closeSpaceBotAllSessions(id, spaceLeaderBotID)
@@ -2161,8 +2234,7 @@ func (h *Host) spaceMembersLive(sp Space, sessionID string) []SpaceMemberLive {
 		if hasBot {
 			botName = bot.Name
 			agentID = bot.AgentID
-			modelValue = bot.ModelValue
-			thoughtValue = bot.ThoughtValue
+			_, modelValue, _, thoughtValue = effectiveSpaceMemberConfig(sp, bot)
 			if a, ok := h.agent(bot.AgentID); ok {
 				agentName = a.Name
 			} else {
@@ -3387,12 +3459,14 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 		if err := sc.call(openCtx, "open", params, &openRes); err != nil {
 			scErr = friendlyError(a, err)
 		} else {
-			if bot.ModelConfigID != "" && bot.ModelValue != "" {
-				_ = sc.call(openCtx, "setConfig", map[string]any{
-					"key":      spaceSessionKey(sp.ID, sessionID, bot.ID),
-					"configId": bot.ModelConfigID,
-					"value":    bot.ModelValue,
-				}, nil)
+			if bot.ModelValue != "" {
+				if modelCfgID := resolveModelConfigID(openRes.ConfigOptions, bot.ModelConfigID); modelCfgID != "" {
+					_ = sc.call(openCtx, "setConfig", map[string]any{
+						"key":      spaceSessionKey(sp.ID, sessionID, bot.ID),
+						"configId": modelCfgID,
+						"value":    bot.ModelValue,
+					}, nil)
+				}
 			}
 			if bot.ThoughtValue != "" {
 				if thoughtCfgID := resolveThoughtConfigID(openRes.ConfigOptions, bot.ThoughtConfigID); thoughtCfgID != "" {

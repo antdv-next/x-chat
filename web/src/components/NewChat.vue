@@ -2,7 +2,18 @@
 import { CopyOutlined, DeleteOutlined, MenuUnfoldOutlined, WarningOutlined } from "@antdv-next/icons";
 import { Checkbox, Input, Modal, Popover, Select, Switch, Tooltip, message } from "antdv-next";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { hasTrafficLights, isMac, listWorktrees, refreshAgents, removeWorktreeByPath, start, store } from "../store";
+import { flattenModels } from "../modelOptions";
+import {
+  getChatPreferredModel,
+  hasTrafficLights,
+  isMac,
+  listWorktrees,
+  refreshAgents,
+  removeWorktreeByPath,
+  setChatPreferredModel,
+  start,
+  store,
+} from "../store";
 import type { Block, WorktreeInfo } from "../types";
 import Composer from "./Composer.vue";
 import FolderPicker from "./FolderPicker.vue";
@@ -10,6 +21,7 @@ import WindowControls from "./WindowControls.vue";
 
 const selected = ref<string>("");
 const chosenModel = ref<{ configId: string; value: string } | null>(null);
+const chosenThought = ref<{ configId: string; value: string } | null>(null);
 const cwd = ref<string>("");
 const draft = ref("");
 const folderOpen = ref(false);
@@ -45,10 +57,37 @@ const existingWorktrees = ref<WorktreeInfo[]>([]);
 const wtPopoverOpen = ref(false);
 const wtBranchInputRef = ref<{ focus?: () => void; input?: HTMLInputElement } | null>(null);
 
-watch(selected, (id) => {
+function syncChosenModel(id: string) {
+  if (!id) {
+    chosenModel.value = null;
+    return;
+  }
   const cached = store.cachedModels[id];
+  const pref = getChatPreferredModel(id);
+  if (pref) {
+    const models = flattenModels(cached);
+    if (!models.length || models.some((m) => m.value === pref.value)) {
+      chosenModel.value = { configId: cached?.id || pref.configId, value: pref.value };
+      return;
+    }
+  }
   chosenModel.value = cached?.currentValue != null ? { configId: cached.id, value: String(cached.currentValue) } : null;
+}
+
+watch(selected, (id) => {
+  syncChosenModel(id);
 });
+
+function onPickModel(cid: string, val: string) {
+  chosenModel.value = { configId: cid, value: val };
+  if (selected.value) {
+    setChatPreferredModel(selected.value, cid, val);
+  }
+}
+
+function onPickThought(cid: string, val: string) {
+  chosenThought.value = { configId: cid, value: val };
+}
 
 watch(cwd, (p) => {
   if (p !== store.currentCwd) store.currentCwd = p;
@@ -257,6 +296,7 @@ async function send(blocks: Block[]) {
             existingPath: worktreeExistingPath.value || undefined,
           }
         : null,
+      chosenThought.value,
     );
     draft.value = "";
     worktreeBranchMode.value = "detach";
@@ -344,6 +384,7 @@ const noAgent = computed(() => agents.value.length === 0);
         :live="emptyLive"
         :agent-name="current?.name ?? '选择供应商'"
         :selected-model-value="chosenModel?.value"
+        :selected-thought-value="chosenThought?.value"
         :recent-dirs="store.settings?.recentDirs ?? []"
         :sending="busy"
         :disabled="!current?.available"
@@ -359,7 +400,8 @@ const noAgent = computed(() => agents.value.length === 0);
         @is-git-repo="(v) => (isGitRepo = v)"
         @send="send"
         @manage="store.settingsOpen = true"
-        @pick-model="(cid, val) => (chosenModel = { configId: cid, value: val })"
+        @pick-model="onPickModel"
+        @pick-thought="onPickThought"
         @pick-mode=""
         @cwd="folderOpen = true"
         @stop=""

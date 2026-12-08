@@ -23,7 +23,12 @@ import {
   type FileViewerMode,
 } from "./workspaceEditor";
 import { initNotifications, notifyNeedYou, notifySpaceNeedYou, notifySpaceRunDone, notifyTurnDone } from "./notify";
-import { findThoughtOption, flattenThoughtOptions } from "./modelOptions";
+import {
+  findModelOption,
+  findThoughtOption,
+  flattenThoughtOptions,
+  mergeCachedConfigOption,
+} from "./modelOptions";
 import { SpaceTranscriptSession } from "./spaceTranscript";
 import {
   apply,
@@ -175,13 +180,64 @@ export const store = reactive({
   remoteStandby: false,
 });
 
-function captureModels(agentId: string | undefined, configOptions: ConfigOption[] | undefined) {
+export interface ChatModelPref {
+  configId: string;
+  value: string;
+}
+
+const CHAT_MODELS_STORAGE_KEY = "x-chat.chatModels";
+const CHAT_EFFORT_STORAGE_KEY = "x-chat.effort";
+
+function readChatModelPrefs(): Record<string, ChatModelPref> {
+  try {
+    return JSON.parse(localStorage.getItem(CHAT_MODELS_STORAGE_KEY) || "{}") as Record<string, ChatModelPref>;
+  } catch {
+    return {};
+  }
+}
+
+export function getChatPreferredModel(agentId: string): ChatModelPref | null {
+  if (!agentId) return null;
+  const hit = readChatModelPrefs()[agentId];
+  return hit?.value ? hit : null;
+}
+
+export function setChatPreferredModel(agentId: string, configId: string, value: string) {
+  if (!agentId || !value) return;
+  const prefs = readChatModelPrefs();
+  prefs[agentId] = { configId: configId || "model", value };
+  try {
+    localStorage.setItem(CHAT_MODELS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+export function getChatPreferredEffort(): string {
+  try {
+    return localStorage.getItem(CHAT_EFFORT_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setChatPreferredEffort(value: string) {
+  try {
+    if (value) {
+      localStorage.setItem(CHAT_EFFORT_STORAGE_KEY, value);
+    } else {
+      localStorage.removeItem(CHAT_EFFORT_STORAGE_KEY);
+    }
+  } catch {
+    /* ignore quota errors */
+  }
+}
+
+function captureModels(agentId: string | undefined, configOptions: ConfigOption[] | undefined, updateDefault = false) {
   if (!agentId || !configOptions?.length) return;
-  const opt =
-    configOptions.find((o) => o.category === "model") ??
-    configOptions.find((o) => o.type === "select" && o.id.includes("model"));
+  const opt = findModelOption(configOptions);
   if (opt?.options?.length) {
-    store.cachedModels[agentId] = opt;
+    store.cachedModels[agentId] = mergeCachedConfigOption(store.cachedModels[agentId], opt, updateDefault);
     try {
       localStorage.setItem("x-chat.agentModels", JSON.stringify(store.cachedModels));
     } catch {
@@ -190,7 +246,7 @@ function captureModels(agentId: string | undefined, configOptions: ConfigOption[
   }
   const thoughtOpt = findThoughtOption(configOptions);
   if (thoughtOpt?.options?.length) {
-    store.cachedThoughts[agentId] = thoughtOpt;
+    store.cachedThoughts[agentId] = mergeCachedConfigOption(store.cachedThoughts[agentId], thoughtOpt, updateDefault);
     try {
       localStorage.setItem("x-chat.agentThoughts", JSON.stringify(store.cachedThoughts));
     } catch {
@@ -1095,7 +1151,7 @@ export async function probeModels(agentId: string, cwd = "", force = false) {
   delete store.probeErrors[agentId];
   try {
     const opts = await api.probeModels(agentId, cwd);
-    captureModels(agentId, opts);
+    captureModels(agentId, opts, true);
   } catch (e) {
     store.probeErrors[agentId] = e instanceof Error ? e.message : String(e);
   } finally {
@@ -1112,7 +1168,7 @@ export async function refreshModels(agentId: string, cwd = "") {
   delete store.probeErrors[agentId];
   try {
     const opts = await api.refreshModels(agentId, cwd);
-    captureModels(agentId, opts);
+    captureModels(agentId, opts, true);
     // Also update the active conversation's live model option so refreshing inside an existing chat takes effect immediately.
     const freshModel = store.cachedModels[agentId];
     const activeId = store.activeId;
@@ -1289,6 +1345,7 @@ export async function start(
   blocks: Block[],
   initialModel?: { configId: string; value: string } | null,
   worktree?: WorktreeLaunchOptions | null,
+  initialThought?: { configId?: string; value: string } | null,
 ) {
   const meta =
     worktree?.enabled && (worktree.existingPath || cwd)
@@ -1305,7 +1362,7 @@ export async function start(
       store.lives[meta.id] = { ...idleLive(), status: "connecting" };
     }
     await select(meta.id);
-    if (blocks.length || (initialModel?.configId && initialModel.value)) {
+    if (blocks.length || (initialModel?.configId && initialModel.value) || initialThought?.value) {
       try {
         const live = await api.connect(meta.id);
         if (store.lives[meta.id]?.status !== "running") {
@@ -1316,14 +1373,14 @@ export async function start(
           await api.setConfig(meta.id, initialModel.configId, initialModel.value).catch(() => {});
         }
         const liveThought = findThoughtOption(live.configOptions);
-        const savedEffort = localStorage.getItem("x-chat.effort") || "";
+        const desiredEffort = initialThought?.value || getChatPreferredEffort();
         if (
           liveThought &&
-          savedEffort &&
-          String(liveThought.currentValue ?? "") !== savedEffort &&
-          flattenThoughtOptions(liveThought).some((o) => o.value === savedEffort)
+          desiredEffort &&
+          String(liveThought.currentValue ?? "") !== desiredEffort &&
+          flattenThoughtOptions(liveThought).some((o) => o.value === desiredEffort)
         ) {
-          await api.setConfig(meta.id, liveThought.id, savedEffort).catch(() => {});
+          await api.setConfig(meta.id, initialThought?.configId || liveThought.id, desiredEffort).catch(() => {});
         }
         if (!isPiAgent(agentId)) {
           const target = resolvePermissionTarget(currentPermissionMode(), live);

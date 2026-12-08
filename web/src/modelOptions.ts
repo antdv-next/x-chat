@@ -124,6 +124,36 @@ export const DEFAULT_EFFORTS: { value: EffortKey; label: string }[] = [
   { value: "max", label: "Max" },
 ];
 
+export function findModelOption(configOptions: ConfigOption[] | null | undefined): ConfigOption | null {
+  if (!configOptions?.length) return null;
+  return (
+    configOptions.find((o) => o.category === "model") ??
+    configOptions.find((o) => o.type === "select" && o.id.toLowerCase().includes("model")) ??
+    null
+  );
+}
+
+/**
+ * Merges a newly observed ACP ConfigOption into the per-agent cache.
+ * Only authoritative probes/refreshes (updateDefault = true) overwrite the
+ * cached Agent default `currentValue`; live session updates only refresh the
+ * option catalog so switching a model or thought level inside a single Chat or
+ * Bot conversation never leaks into New Chat, Bots, or Space displays.
+ */
+export function mergeCachedConfigOption(
+  existing: ConfigOption | undefined,
+  incoming: ConfigOption,
+  updateDefault: boolean,
+): ConfigOption {
+  if (!existing || updateDefault) {
+    return { ...incoming };
+  }
+  return {
+    ...incoming,
+    currentValue: existing.currentValue ?? incoming.currentValue,
+  };
+}
+
 export function findThoughtOption(configOptions: ConfigOption[] | null | undefined): ConfigOption | null {
   if (!configOptions?.length) return null;
   const byCat = configOptions.find((o) => o.category === "thought_level");

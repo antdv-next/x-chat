@@ -571,10 +571,11 @@ function providerNameOf(m: SpaceMemberLive): string {
 }
 
 function modelLabelOf(m: SpaceMemberLive): string {
+  const overrideVal = space.value?.memberOverrides?.[m.botId]?.modelValue || "";
   const configured =
     m.botId === LEADER_BOT_ID
       ? space.value?.leaderModelValue || ""
-      : botById(m.botId)?.modelValue || "";
+      : overrideVal || botById(m.botId)?.modelValue || "";
   const primary = m.modelValue || configured || m.model || "";
   if (primary) {
     return m.agentId ? resolveModelLabel(store.cachedModels[m.agentId], primary) : primary;
@@ -587,10 +588,11 @@ function modelLabelOf(m: SpaceMemberLive): string {
 }
 
 function thoughtInfoOf(m: SpaceMemberLive): { value: string; label: string; tier: string } | null {
+  const overrideVal = space.value?.memberOverrides?.[m.botId]?.thoughtValue || "";
   const configured =
     m.botId === LEADER_BOT_ID
       ? space.value?.leaderThoughtValue || ""
-      : botById(m.botId)?.thoughtValue || "";
+      : overrideVal || botById(m.botId)?.thoughtValue || "";
   const raw = m.thoughtValue || configured || m.thought || "";
   if (!raw) return null;
   const label = m.agentId ? resolveThoughtLabel(store.cachedThoughts[m.agentId], raw) : raw;

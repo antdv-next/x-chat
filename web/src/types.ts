@@ -33,6 +33,13 @@ export interface Bot {
   autoAllow?: boolean | null;
 }
 
+export interface SpaceMemberOverride {
+  modelConfigId?: string;
+  modelValue?: string;
+  thoughtConfigId?: string;
+  thoughtValue?: string;
+}
+
 export interface Space {
   id: string;
   name: string;
@@ -50,6 +57,7 @@ export interface Space {
   leaderThoughtValue?: string;
   leadBotId?: string;
   memberBotIds: string[];
+  memberOverrides?: Record<string, SpaceMemberOverride>;
   autoAllow?: boolean | null;
   createdAt: number;
   updatedAt: number;
@@ -86,6 +94,7 @@ export interface SpaceInput {
   leaderThoughtValue?: string;
   leadBotId?: string;
   memberBotIds: string[];
+  memberOverrides?: Record<string, SpaceMemberOverride>;
   autoAllow?: boolean | null;
 }
 

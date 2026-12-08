@@ -485,6 +485,7 @@ export interface Space {
   leaderThoughtValue?: string;
   leadBotId?: string;
   memberBotIds: string[];
+  memberOverrides?: Record<string, SpaceMemberOverride>;
   /** nil = inherit per-bot/global, true/false = space override */
   autoAllow?: boolean;
   createdAt: number;
@@ -605,7 +606,16 @@ export interface SpaceInput {
   leaderThoughtValue?: string;
   leadBotId?: string;
   memberBotIds: string[];
+  memberOverrides?: Record<string, SpaceMemberOverride>;
   autoAllow?: boolean;
+}
+
+/** SpaceMemberOverride lets a space customize a member bot's model and/or thinking effort independently. */
+export interface SpaceMemberOverride {
+  modelConfigId?: string;
+  modelValue?: string;
+  thoughtConfigId?: string;
+  thoughtValue?: string;
 }
 
 /** SpaceMemberLive reports the live session state of one bot inside a space. */

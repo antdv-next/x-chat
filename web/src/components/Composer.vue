@@ -8,7 +8,17 @@ import { Checkbox, Dropdown, Input, Modal, Popover, Tooltip, message } from "ant
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api } from "../api";
 import { effortTierOf, findThoughtOption, flattenThoughtOptions, type EffortKey } from "../modelOptions";
-import { isPiAgent, isStarting, resolvePermissionTarget, saveSettings, store, type PermissionMode, type QueuedMessage } from "../store";
+import {
+  getChatPreferredEffort,
+  isPiAgent,
+  isStarting,
+  resolvePermissionTarget,
+  saveSettings,
+  setChatPreferredEffort,
+  store,
+  type PermissionMode,
+  type QueuedMessage,
+} from "../store";
 import { userText } from "../transcript";
 import type { Block, ConfigOption, GitInfo, LiveState, PermissionOption, SkillInfo } from "../types";
 import ProviderPicker from "./ProviderPicker.vue";
@@ -46,6 +56,10 @@ const props = defineProps<{
   placeholder?: string;
   /** Optional pre-selected model value before a conversation starts. */
   selectedModelValue?: string;
+  /** Optional pre-selected thinking/reasoning effort value before live options arrive. */
+  selectedThoughtValue?: string;
+  /** Persist thinking effort changes as Chat's default preference (false for Bot chats). */
+  persistChatEffort?: boolean;
   /** Lock provider switching inside an active conversation (e.g. Bot chats). */
   lockProvider?: boolean;
   /** Commit provider switch only when clicking a model/agent row (used in active chats). */
@@ -73,6 +87,7 @@ const emit = defineEmits<{
   enqueue: [blocks: Block[]];
   stop: [];
   "pick-model": [configId: string, value: string];
+  "pick-thought": [configId: string, value: string];
   "switch-agent": [agentId: string, configId: string, value: string];
   "pick-mode": [modeId: string];
   "respond-permission": [requestId: string, optionId: string];
@@ -240,13 +255,13 @@ const permissionMenu = computed(() => ({
 }));
 
 // Standalone Reasoning / Thinking Effort selector (Codex-style Brain icon outside picker)
-const localEffort = ref<string>(localStorage.getItem("x-chat.effort") || "medium");
+const localEffort = ref<string>(getChatPreferredEffort() || "medium");
 
 const liveEffortOption = computed<ConfigOption | null>(() => findThoughtOption(props.live.configOptions));
 
 const effortOption = computed<ConfigOption | null>(() => {
   if (liveEffortOption.value) return liveEffortOption.value;
-  if (!props.conversationId && props.agentId) {
+  if (props.agentId) {
     return store.cachedThoughts[props.agentId] ?? null;
   }
   return null;
@@ -256,6 +271,12 @@ const effortChoices = computed<{ value: string; label: string }[]>(() => flatten
 
 const currentEffortValue = computed(() => {
   if (liveEffortOption.value) return String(liveEffortOption.value.currentValue ?? "");
+  if (props.conversationId) {
+    if (props.selectedThoughtValue) return props.selectedThoughtValue;
+    if (effortOption.value?.currentValue != null) return String(effortOption.value.currentValue);
+    return "medium";
+  }
+  if (props.selectedThoughtValue) return props.selectedThoughtValue;
   const choices = effortChoices.value;
   if (choices.some((c) => c.value === localEffort.value)) return localEffort.value;
   if (effortOption.value?.currentValue != null) return String(effortOption.value.currentValue);
@@ -277,10 +298,14 @@ const THINK_TIER_CLASSES: Record<EffortKey, string> = {
 };
 
 function pickEffort(val: string) {
-  localEffort.value = val;
-  localStorage.setItem("x-chat.effort", val);
+  if (props.persistChatEffort !== false) {
+    localEffort.value = val;
+    setChatPreferredEffort(val);
+  }
   if (liveEffortOption.value) {
     emit("pick-model", liveEffortOption.value.id, val);
+  } else {
+    emit("pick-thought", effortOption.value?.id || "thought_level", val);
   }
 }
 
