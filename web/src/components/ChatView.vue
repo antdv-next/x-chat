@@ -23,6 +23,7 @@ import {
   cancel,
   connect,
   enqueueMessage,
+  forkConversation,
   hasTrafficLights,
   isArchived,
   isMac,
@@ -56,6 +57,7 @@ import AsyncSkeleton from "./AsyncSkeleton.vue";
 import BotAvatar from "./BotAvatar.vue";
 import Composer from "./Composer.vue";
 import FolderPicker from "./FolderPicker.vue";
+import ForkDivider from "./ForkDivider.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import TurnView from "./TurnView.vue";
 import WindowControls from "./WindowControls.vue";
@@ -448,6 +450,29 @@ async function onSend(blocks: Block[]) {
 
 async function retry(blocks: Block[]) {
   await send(meta.value.id, blocks);
+}
+
+async function onFork(turnId: string) {
+  try {
+    await forkConversation(meta.value.id, turnId);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+// The copied transcript ends at this turn; the "分叉自" pill sits right
+// after it, so the boundary between inherited and new turns stays visible.
+const forkBoundaryTurnId = computed(() => meta.value.forkedFromTurnId ?? "");
+const forkParentTitle = computed(() =>
+  meta.value.forkedFrom ? store.metas[meta.value.forkedFrom]?.title : undefined,
+);
+const hasForkBoundary = computed(
+  () => Boolean(meta.value.forkedFrom) && visibleTurns.value.some((t) => t.id === forkBoundaryTurnId.value),
+);
+
+async function openForkParent() {
+  const parent = meta.value.forkedFrom;
+  if (parent && store.metas[parent]) await select(parent);
 }
 
 async function reveal() {
@@ -957,22 +982,30 @@ async function changeDir(path: string) {
               全部展开
             </button>
           </div>
-          <TurnView
-            v-for="(turn, i) in visibleTurns"
-            :key="turn.id"
-            :data-message-id="turn.id"
-            :turn="turn"
-            :conversation-id="meta.id"
-            :agent-id="turn.agentId || meta.agentId"
-            :agent-name="turn.agentName || meta.agentName"
-            :bot-name="meta.botId ? botDisplayName : undefined"
-            :bot-avatar="meta.botId ? botAvatar : undefined"
-            :live="i === visibleTurns.length - 1 && (running || live.status === 'connecting')"
-            :is-last="i === visibleTurns.length - 1"
-            :pending-perm="i === visibleTurns.length - 1 && pendingPerms.length > 0"
-            :can-retry="!running"
-            @retry="retry"
-          />
+          <template v-for="(turn, i) in visibleTurns" :key="turn.id">
+            <TurnView
+              :data-message-id="turn.id"
+              :turn="turn"
+              :conversation-id="meta.id"
+              :agent-id="turn.agentId || meta.agentId"
+              :agent-name="turn.agentName || meta.agentName"
+              :bot-name="meta.botId ? botDisplayName : undefined"
+              :bot-avatar="meta.botId ? botAvatar : undefined"
+              :live="i === visibleTurns.length - 1 && (running || live.status === 'connecting')"
+              :is-last="i === visibleTurns.length - 1"
+              :pending-perm="i === visibleTurns.length - 1 && pendingPerms.length > 0"
+              :can-retry="!running"
+              :can-fork="!running"
+              @retry="retry"
+              @fork="onFork"
+            />
+            <ForkDivider
+              v-if="hasForkBoundary && turn.id === forkBoundaryTurnId"
+              :parent-title="forkParentTitle"
+              :clickable="Boolean(meta.forkedFrom && store.metas[meta.forkedFrom])"
+              @open="openForkParent"
+            />
+          </template>
           <div class="h-4 flex-none" />
         </div>
       </MessageScroller>

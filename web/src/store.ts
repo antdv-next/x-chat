@@ -1110,6 +1110,7 @@ export function dispose() {
   store.loading = {};
   store.probingModels = {};
   startingIds.clear();
+  forkingIds.clear();
   steerPending.clear();
   manualStop.clear();
   draining.clear();
@@ -1558,6 +1559,8 @@ export interface WorktreeLaunchOptions {
 }
 
 const startingIds = new Set<string>();
+/** Forks in flight, keyed by `parentId:turnId`, so a double click makes one chat. */
+const forkingIds = new Set<string>();
 
 export function isStarting(id: string | undefined): boolean {
   return Boolean(id && startingIds.has(id));
@@ -1742,6 +1745,28 @@ export async function switchAgent(id: string, agentId: string, modelConfigId = "
   store.metas[id] = meta;
   delete store.turnOutcome[id];
   return meta;
+}
+
+/**
+ * Forks a conversation at one turn. The child is a fresh conversation that only
+ * contains the turns up to that point; the parent is left exactly as it was.
+ */
+export async function forkConversation(id: string, turnId: string) {
+  const key = `${id}:${turnId}`;
+  if (forkingIds.has(key)) return null;
+  forkingIds.add(key);
+  const generation = hostGeneration;
+  try {
+    const meta = await api.forkConversation(id, turnId);
+    // The host changed while the fork was in flight (remote switch): its meta
+    // belongs to another store, so do not insert or select it here.
+    if (generation !== hostGeneration) return null;
+    store.metas[meta.id] = meta;
+    await select(meta.id);
+    return meta;
+  } finally {
+    forkingIds.delete(key);
+  }
 }
 export const connect = (id: string) => api.connect(id);
 export const listWorktrees = (repoDir: string) => api.listWorktrees(repoDir);

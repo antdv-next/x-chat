@@ -109,6 +109,7 @@ export const api = {
   setConfig: (id: string, configId: string, value: string | boolean) => call<void>("SetConfig", id, configId, value),
   switchAgent: (id: string, agentId: string, modelConfigId = "", modelValue = "") =>
     call<Meta>("SwitchAgent", id, agentId, modelConfigId, modelValue),
+  forkConversation: (id: string, turnId: string) => call<Meta>("ForkConversation", id, turnId),
   rename: (id: string, title: string) => call<Meta>("Rename", id, title),
   pin: (id: string, pinned: boolean) => call<Meta>("Pin", id, pinned),
   archive: (id: string, archived: boolean) => call<Meta>("Archive", id, archived),

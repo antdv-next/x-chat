@@ -596,9 +596,13 @@ func (h *Host) injectBotContextIfNeeded(m Meta, blocks []Block) []Block {
 	if m.BotID == "" || len(blocks) == 0 {
 		return blocks
 	}
-	for _, ev := range h.store.transcript(m.ID) {
-		if t, _ := ev["type"].(string); t == "user_message" {
-			return blocks
+	// A forked conversation already has a copied transcript but a brand-new
+	// agent session, so its first prompt still needs the Bot's identity.
+	if !m.PendingFork {
+		for _, ev := range h.store.transcript(m.ID) {
+			if t, _ := ev["type"].(string); t == "user_message" {
+				return blocks
+			}
 		}
 	}
 	for _, b := range blocks {

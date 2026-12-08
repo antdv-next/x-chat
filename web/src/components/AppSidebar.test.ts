@@ -82,6 +82,7 @@ type Sidebar = {
   activeSpaceSessions: (sp: Space) => SpaceSession[];
   visibleActiveSpaceSessions: (sp: Space) => SpaceSession[];
   toggleSpaceShowAll: (id: string) => void;
+  renderConvLabel: (item: ConversationItemType, inBotGroup?: boolean) => any;
 };
 const renderer = createRenderer<object, object>({
   patchProp() {}, insert() {}, remove() {}, createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
@@ -160,6 +161,34 @@ beforeEach(() => {
 afterEach(() => {
   for (const unmount of unmounts.splice(0)) unmount();
   vi.unstubAllGlobals();
+});
+
+describe("fork marker", () => {
+  const item = (m: Meta): ConversationItemType =>
+    ({ key: m.id, label: m.title, "data-meta": m }) as unknown as ConversationItemType;
+  const titleNode = (vnode: any) => {
+    const row = vnode.children.find((c: any) => c?.props?.class === "conv-row");
+    return row.children.find((c: any) => c?.props?.class === "conv-title");
+  };
+  const forkMark = (vnode: any) =>
+    titleNode(vnode).children.find((c: any) => c?.props?.class === "conv-fork-mark");
+
+  it("prefixes forked chats without rewriting the stored title", () => {
+    const child = meta("child", { title: "Chat 1", forkedFrom: "parent", forkedFromTurnId: "u1" });
+    store.metas[child.id] = child;
+    const vm = mountSidebar();
+    const vnode = vm.renderConvLabel(item(child));
+    expect(forkMark(vnode)?.children).toBe("分叉 · ");
+    expect(titleNode(vnode).children).toContain("Chat 1");
+    expect(store.metas[child.id].title).toBe("Chat 1");
+  });
+
+  it("leaves ordinary chats unmarked", () => {
+    const plain = meta("plain", { title: "Chat 2" });
+    store.metas[plain.id] = plain;
+    const vm = mountSidebar();
+    expect(forkMark(vm.renderConvLabel(item(plain)))).toBeUndefined();
+  });
 });
 
 describe.each<Panel>(["project", "bot"])("%s preview visibility", (panel) => {

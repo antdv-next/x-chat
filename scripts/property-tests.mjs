@@ -16,6 +16,7 @@ import {
   stripStreamingSpaceDispatch,
 } from "../web/src/transcript.ts";
 import { creditOf, disambiguateLabels, flattenModels, isFreeCredit } from "../web/src/modelOptions.ts";
+import { parseInjectedPrompt } from "../web/src/promptContext.ts";
 
 process.env.XCHAT_SIDECAR_TEST_IMPORT = "1";
 const sidecar = await import("../sidecar/src/main.ts");
@@ -300,6 +301,58 @@ await property("pi turn errors are recovered from pi's own session file", () => 
     assert.equal(sidecar.lastPiTurnError(cwd, now, { PI_CODING_AGENT_DIR: join(root, "missing") }), null);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3d. Injected prompt wrappers: every layer must be peeled off for display
+// ---------------------------------------------------------------------------
+await property("Injected prompt context unwraps every nested layer", () => {
+  const prompt = "帮我继续改这个页面";
+  const wrap = (tag, body) => `<${tag}-context>\n${body}\n</${tag}-context>`;
+  const botBody = "Bot: 助手 (bot-1)\n## 身份与守则 (SOUL.md)\n…";
+  const forkBody = "以下是分叉前的历史…";
+  const handoffBody = "以下是与其他 Agent 的历史记录…";
+
+  // Plain text is never touched.
+  assert.deepEqual(parseInjectedPrompt(prompt), { kind: null, context: "", task: prompt });
+
+  for (const [tag, body] of [["bot", botBody], ["handoff", handoffBody], ["fork", forkBody]]) {
+    const parsed = parseInjectedPrompt(`${wrap(tag, body)}\n\n${prompt}`);
+    assert.equal(parsed.kind, tag);
+    assert.equal(parsed.task, prompt);
+    assert.ok(parsed.context.includes(body.trim()), parsed.context);
+  }
+
+  // Regression: a forked Bot chat nests <bot-context> inside <fork-context>.
+  // The bubble must show only the user's text, never the SOUL/MEMORY block.
+  const forkedBot = parseInjectedPrompt(`${wrap("fork", forkBody)}\n\n${wrap("bot", botBody)}\n\n${prompt}`);
+  assert.equal(forkedBot.kind, "fork");
+  assert.equal(forkedBot.task, prompt);
+  assert.ok(!forkedBot.task.includes("SOUL.md"), forkedBot.task);
+  assert.ok(forkedBot.context.includes(forkBody) && forkedBot.context.includes("SOUL.md"), forkedBot.context);
+
+  // Deepest reachable stack: fork > handoff > bot.
+  const deep = parseInjectedPrompt(`${wrap("fork", forkBody)}\n\n${wrap("handoff", handoffBody)}\n\n${wrap("bot", botBody)}\n\n${prompt}`);
+  assert.equal(deep.kind, "fork");
+  assert.equal(deep.task, prompt);
+  assert.ok(!deep.task.includes("-context>"), deep.task);
+
+  // Unterminated wrapper is left alone instead of eating the user's message.
+  const broken = `<fork-context>\n没写完\n\n${prompt}`;
+  assert.deepEqual(parseInjectedPrompt(broken), { kind: null, context: "", task: broken });
+
+  // Property: for every nesting order, the task is exactly the user's prompt
+  // and no wrapper markup survives into it.
+  const tags = ["fork", "handoff", "bot"];
+  const rng = makeRng(0x1a3c7);
+  for (let i = 0; i < 200; i++) {
+    const depth = 1 + Math.floor(rng() * 3);
+    let text = prompt;
+    for (let d = 0; d < depth; d++) text = `${wrap(tags[Math.floor(rng() * tags.length)], "ctx")}\n\n${text}`;
+    const parsed = parseInjectedPrompt(text);
+    assert.equal(parsed.task, prompt, JSON.stringify(text));
+    assert.equal(parsed.context.split("---").length, depth, JSON.stringify(text));
   }
 });
 

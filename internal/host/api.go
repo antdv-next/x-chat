@@ -223,6 +223,14 @@ func (a *API) AttachWorktree(ctx context.Context, agentID, path string) (Meta, e
 	return meta, err
 }
 
+// ForkConversation copies a conversation up to the given turn into a new
+// conversation and leaves the original untouched. turnID is the user_message
+// id of the turn to fork at; empty forks the latest finished turn. The child is
+// not connected here: the first prompt carries the copied transcript.
+func (a *API) ForkConversation(id, turnID string) (Meta, error) {
+	return a.h.forkConversation(id, turnID)
+}
+
 func (a *API) ListWorktrees(ctx context.Context, repoDir string) ([]WorktreeInfo, error) {
 	return a.h.listWorktrees(context.WithoutCancel(ctx), repoDir)
 }

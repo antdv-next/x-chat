@@ -11,10 +11,16 @@ import (
 const (
 	handoffContextOpenTag  = "<handoff-context>"
 	handoffContextCloseTag = "</handoff-context>"
+	forkContextOpenTag     = "<fork-context>"
+	forkContextCloseTag    = "</fork-context>"
 	maxHandoffChars        = 24000
 	maxHandoffTurns        = 20
 	maxHandoffEntryChars   = 3200
 )
+
+const handoffContextHeader = "以下是本对话此前与其他 Agent 的历史记录。用户刚刚将对话切换给你继续处理，请结合这些上下文和当前工作目录中的最新文件状态无缝衔接，无需重复已完成的工作。"
+
+const forkContextHeader = "以下是本对话在分叉前已经完成的历史记录（分叉点之前的对话）。用户从那里分叉出了这个新会话，请把它当作已经发生的上下文，直接继续处理，无需重复已完成的工作。"
 
 // switchAgent changes a conversation's active ACP agent (and optional model)
 // without losing its transcript. When prior messages exist, PendingHandoff is
@@ -72,6 +78,9 @@ func (h *Host) switchAgent(ctx context.Context, id, agentID, modelConfigID, mode
 		mm.ModelConfigID = modelConfigID
 		mm.ModelValue = modelValue
 		mm.PendingHandoff = hasHistory
+		// The handoff summary already carries the same transcript a fork would
+		// inject; keeping both would send two context blocks on the next prompt.
+		mm.PendingFork = false
 		mm.UpdatedAt = now()
 	})
 	if !ok {
@@ -93,41 +102,61 @@ func (h *Host) switchAgent(ctx context.Context, id, agentID, modelConfigID, mode
 // wrapper from text so titles, previews, retries, and future handoffs only see
 // the user's actual prompt.
 func stripHandoffContext(text string) string {
+	return stripContextTag(text, handoffContextOpenTag, handoffContextCloseTag)
+}
+
+// stripForkContext removes a prepended <fork-context> wrapper (see fork.go).
+func stripForkContext(text string) string {
+	return stripContextTag(text, forkContextOpenTag, forkContextCloseTag)
+}
+
+func stripContextTag(text, openTag, closeTag string) string {
 	trimmed := strings.TrimSpace(text)
-	if !strings.HasPrefix(trimmed, handoffContextOpenTag) {
+	if !strings.HasPrefix(trimmed, openTag) {
 		return text
 	}
-	end := strings.Index(trimmed, handoffContextCloseTag)
+	end := strings.Index(trimmed, closeTag)
 	if end == -1 {
 		return text
 	}
-	rest := strings.TrimSpace(trimmed[end+len(handoffContextCloseTag):])
-	return rest
+	return strings.TrimSpace(trimmed[end+len(closeTag):])
 }
 
-// stripDisplayContext removes both <bot-context> and <handoff-context> wrappers.
+// stripDisplayContext removes the <bot-context> wrapper plus every injected
+// context block (handoff, fork) from either end of it.
 func stripDisplayContext(text string) string {
-	return stripBotContext(stripHandoffContext(text))
+	for i := 0; i < 3; i++ {
+		before := text
+		text = stripBotContext(text)
+		text = stripForkContext(stripHandoffContext(text))
+		if text == before {
+			break
+		}
+	}
+	return text
 }
 
-// stripHandoffBlocks removes any stale <handoff-context> prefix from outgoing
-// blocks (e.g. when retrying a turn that previously carried handoff context).
-func stripHandoffBlocks(blocks []Block) []Block {
+// stripInjectedBlocks removes any stale <handoff-context> / <fork-context>
+// prefix from outgoing blocks (e.g. when retrying a turn that carried one).
+func stripInjectedBlocks(blocks []Block) []Block {
 	out := make([]Block, 0, len(blocks))
 	for _, b := range blocks {
 		if b["type"] == "text" {
-			if s, ok := b["text"].(string); ok && strings.HasPrefix(strings.TrimSpace(s), handoffContextOpenTag) {
-				cleaned := stripHandoffContext(s)
-				if cleaned == "" {
+			if s, ok := b["text"].(string); ok {
+				trimmed := strings.TrimSpace(s)
+				if strings.HasPrefix(trimmed, handoffContextOpenTag) || strings.HasPrefix(trimmed, forkContextOpenTag) {
+					cleaned := stripForkContext(stripHandoffContext(s))
+					if cleaned == "" {
+						continue
+					}
+					cp := make(Block, len(b))
+					for k, v := range b {
+						cp[k] = v
+					}
+					cp["text"] = cleaned
+					out = append(out, cp)
 					continue
 				}
-				cp := make(Block, len(b))
-				for k, v := range b {
-					cp[k] = v
-				}
-				cp["text"] = cleaned
-				out = append(out, cp)
-				continue
 			}
 		}
 		out = append(out, b)
@@ -177,6 +206,14 @@ type handoffTurn struct {
 }
 
 func buildHandoffContext(events []Event) string {
+	return buildContextSummary(events, handoffContextHeader)
+}
+
+func buildForkContext(events []Event) string {
+	return buildContextSummary(events, forkContextHeader)
+}
+
+func buildContextSummary(events []Event, header string) string {
 	var turns []*handoffTurn
 	var cur *handoffTurn
 
@@ -247,7 +284,9 @@ func buildHandoffContext(events []Event) string {
 		rendered[i] = formatHandoffTurn(omitted+i+1, tr)
 	}
 
-	header := "以下是本对话此前与其他 Agent 的历史记录。用户刚刚将对话切换给你继续处理，请结合这些上下文和当前工作目录中的最新文件状态无缝衔接，无需重复已完成的工作。"
+	if header == "" {
+		header = handoffContextHeader
+	}
 	var picked []string
 	used := len([]rune(header)) + 120
 	for i := len(rendered) - 1; i >= 0; i-- {

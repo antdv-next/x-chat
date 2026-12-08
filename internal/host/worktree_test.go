@@ -111,6 +111,39 @@ func TestWorktreeRejectsMainRepoAndSharedCleanup(t *testing.T) {
 	}
 }
 
+func TestForkSharesWorktreeAndCleanupStaysSafe(t *testing.T) {
+	h, repoDir := setupTestGitRepo(t)
+	ctx := context.Background()
+	meta, err := h.createWithWorktree(ctx, "codebuddy", repoDir, "main", "wt/fork", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.store.append(meta.ID,
+		Event{"type": "user_message", "id": "u1", "blocks": []Block{{"type": "text", "text": "第一轮"}}, "t": 1},
+		Event{"type": "turn_end", "stopReason": "end_turn", "t": 2},
+	)
+	child, err := h.forkConversation(meta.ID, "u1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !child.Worktree || child.Cwd != meta.Cwd || child.WorktreeBranch != meta.WorktreeBranch {
+		t.Fatalf("fork should reuse the parent worktree: %+v", child)
+	}
+	// Both conversations point at the same directory: removing it from one of
+	// them must be refused so the other keeps working.
+	if err := h.removeWorktree(ctx, meta.ID, true, true); err == nil || !isDir(meta.Cwd) {
+		t.Fatalf("shared worktree was removed, err=%v", err)
+	}
+	if err := h.removeWorktree(ctx, child.ID, true, true); err == nil || !isDir(meta.Cwd) {
+		t.Fatalf("shared worktree was removed from the fork, err=%v", err)
+	}
+	// Once the fork is gone the parent can clean up as usual.
+	h.store.remove(child.ID)
+	if err := h.removeWorktree(ctx, meta.ID, true, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestWorktreeLifecycleAndInclude(t *testing.T) {
 	h, repoDir := setupTestGitRepo(t)
 	ctx := context.Background()

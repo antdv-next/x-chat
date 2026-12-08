@@ -195,6 +195,28 @@ func (s *store) create(m Meta) {
 	s.schedule(flushDelay)
 }
 
+// createWithEvents seeds a conversation with an existing transcript, as a fork
+// copies one. The events are copied so the caller's (and the parent's) slices
+// are never mutated by later appends; the write still goes through the normal
+// atomic flush path.
+func (s *store) createWithEvents(m Meta, events []Event) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := m
+	s.metas[m.ID] = &cp
+	seed := make([]Event, 0, len(events))
+	for _, e := range events {
+		seed = append(seed, cloneEvent(e))
+	}
+	s.events[m.ID] = seed
+	delete(s.streams, m.ID)
+	s.touchEventLocked(m.ID)
+	s.dirty[indexKey] = true
+	s.dirty[m.ID] = true
+	s.evictEventsLocked()
+	s.schedule(flushDelay)
+}
+
 func (s *store) remove(id string) {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
