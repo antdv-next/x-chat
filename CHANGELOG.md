@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.0.11
+
+### English
+
+- Space interrupt & steer, dispatch approval gate, and queue controls: kept the Stop button persistent while typing with double-click force-kill and a 2.5s watchdog fallback, fixed members wedging in `connecting` on cancel, added one-click **Interrupt & Send** to abort wrong decisions/queues and steer immediately, added an optional **Require approval before dispatch** gate (per-task checkboxes to approve selected workers, reject, or reject with revision feedback), and surfaced a live queued-tasks deck with per-item **Steer** and **Cancel**.
+- Space session-switch blank-screen fix: clamped virtual scroll offsets in `SpaceTranscriptScroller` and deferred follow-scroll to post-patch `nextTick` so shrinking row heights never collapse the rendered window to empty, guarded transient lookup misses in `SpaceView`, and preserved active sessions in the session LRU cache.
+- Isolated Model & Thinking settings across Chat, Bots, and Spaces: separated Chat's preferred model/effort from Bots and Spaces, stopped single-conversation switches from overwriting cached Agent defaults, and added per-member Space overrides (`memberOverrides`) that follow the Bot by default or customize model/thinking independently without mutating the Bot or getting overwritten when the Bot is later edited.
+- Space workspace isolation & project binding: separated each Space's effective working directory (`workspaceDir`) from its metadata directory (`SOUL.md`, `MEMORY.md`, `ROSTER.md`, `sessions`), with quick project directory binding (`SetSpaceCwd`) and safe session reset on directory switches.
+- Performance, stability & dependencies: subsetted Iconify packs at build time, optimized streaming/push hot paths, hardened sidecar and remote lifecycle handling, stripped drifted XML close tags in `<dispatch>` parsing, and upgraded core dependencies (`mygo` 0.11.1, Vite, Vitest 5, Shiki, antdv-next, xterm, esbuild).
+
+### 简体中文
+
+- 协作空间打断纠偏、派发审批闸门与排队可视化：运行或排队期间常驻停止按钮并支持二次点击强制终止与 2.5 秒超时兜底，修复成员在 `connecting` 阶段取消卡死的问题；新增一键**「打断并发送」**立刻中止错误决策与队列并转向新指示；新增可选的**「派发前需我确认」**审批开关（支持逐条勾选批准执行、直接驳回或附带意见驳回重做）；在输入框上方可视化展示排队任务，支持单条**「插队」**与**「取消」**。
+- 修复多协作空间/会话切换白屏：在虚拟滚动器 `SpaceTranscriptScroller` 中对 `scrollTop` 做上界钳制并将跟随滚底延后至 DOM 更新后，彻底解决行高收缩导致渲染窗口坍缩为空白的问题；补齐 `SpaceView` 切换过渡帧判空并修复活跃会话缓存淘汰。
+- Chat、Bot 与协作空间模型及思考强度彻底独立：普通 Chat 的模型与思考偏好不再影响 Bot 与协作空间，单会话切换不再污染全局 Agent 默认缓存；协作空间成员支持**「跟随 Bot 设置」**或**「本空间自定义」**（模型与思考强度独立生效），空间内调整不回写 Bot 本体，后续修改 Bot 也不会覆盖空间自定义。
+- 协作空间独立工作区与项目目录绑定：将协作空间工作目录（`workspaceDir`）与元数据目录（`SOUL.md`、`MEMORY.md`、`ROSTER.md`、`sessions`）分离，默认使用独立 `workspace/` 目录，并支持快捷绑定/切换外部项目目录。
+- 性能优化与依赖升级：构建期裁剪 Iconify 图标子集、优化流式渲染与推送热路径、加固 sidecar 与远程控制生命周期、兼容模型输出的异常 XML 派发闭合标签，并升级核心依赖（`mygo` 0.11.1、Vite、Vitest 5、Shiki、antdv-next、xterm、esbuild）。
+
 ## 0.0.10
 
 ### English
