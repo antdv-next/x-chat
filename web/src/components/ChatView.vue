@@ -49,6 +49,7 @@ import {
   switchAgent,
   worktreeStatus,
 } from "../store";
+import { FORK_DIVIDER_TOP, forkDividerAnchor } from "../forkDivider";
 import { findModelOption } from "../modelOptions";
 import { userText, type Turn } from "../transcript";
 import { getBotPreset, resolveBotAvatar, stateForLiveStatus } from "../botAvatar";
@@ -461,13 +462,19 @@ async function onFork(turnId: string) {
 }
 
 // The copied transcript ends at this turn; the "分叉自" pill sits right
-// after it, so the boundary between inherited and new turns stays visible.
-const forkBoundaryTurnId = computed(() => meta.value.forkedFromTurnId ?? "");
+// after it, so the boundary between inherited and new turns stays visible. When
+// that turn is paged out it moves to the top of the visible window instead.
 const forkParentTitle = computed(() =>
   meta.value.forkedFrom ? store.metas[meta.value.forkedFrom]?.title : undefined,
 );
-const hasForkBoundary = computed(
-  () => Boolean(meta.value.forkedFrom) && visibleTurns.value.some((t) => t.id === forkBoundaryTurnId.value),
+const forkAnchor = computed(() =>
+  meta.value.forkedFrom
+    ? forkDividerAnchor(
+      turns.value.map((turn) => turn.id),
+      hiddenTurnCount.value,
+      meta.value.forkedFromTurnId ?? "",
+    )
+    : null,
 );
 
 async function openForkParent() {
@@ -982,6 +989,13 @@ async function changeDir(path: string) {
               全部展开
             </button>
           </div>
+          <ForkDivider
+            v-if="forkAnchor === FORK_DIVIDER_TOP"
+            class="mt-0"
+            :parent-title="forkParentTitle"
+            :clickable="Boolean(meta.forkedFrom && store.metas[meta.forkedFrom])"
+            @open="openForkParent"
+          />
           <template v-for="(turn, i) in visibleTurns" :key="turn.id">
             <TurnView
               :data-message-id="turn.id"
@@ -1000,7 +1014,7 @@ async function changeDir(path: string) {
               @fork="onFork"
             />
             <ForkDivider
-              v-if="hasForkBoundary && turn.id === forkBoundaryTurnId"
+              v-if="forkAnchor === turn.id"
               :parent-title="forkParentTitle"
               :clickable="Boolean(meta.forkedFrom && store.metas[meta.forkedFrom])"
               @open="openForkParent"

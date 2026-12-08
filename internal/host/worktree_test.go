@@ -120,7 +120,8 @@ func TestForkSharesWorktreeAndCleanupStaysSafe(t *testing.T) {
 	}
 	h.store.append(meta.ID,
 		Event{"type": "user_message", "id": "u1", "blocks": []Block{{"type": "text", "text": "第一轮"}}, "t": 1},
-		Event{"type": "turn_end", "stopReason": "end_turn", "t": 2},
+		Event{"type": "message_delta", "text": "第一轮回答", "t": 2},
+		Event{"type": "turn_end", "stopReason": "end_turn", "t": 3},
 	)
 	child, err := h.forkConversation(meta.ID, "u1")
 	if err != nil {

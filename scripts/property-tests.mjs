@@ -17,6 +17,7 @@ import {
 } from "../web/src/transcript.ts";
 import { creditOf, disambiguateLabels, flattenModels, isFreeCredit } from "../web/src/modelOptions.ts";
 import { parseInjectedPrompt } from "../web/src/promptContext.ts";
+import { FORK_DIVIDER_TOP, forkDividerAnchor } from "../web/src/forkDivider.ts";
 
 process.env.XCHAT_SIDECAR_TEST_IMPORT = "1";
 const sidecar = await import("../sidecar/src/main.ts");
@@ -353,6 +354,33 @@ await property("Injected prompt context unwraps every nested layer", () => {
     const parsed = parseInjectedPrompt(text);
     assert.equal(parsed.task, prompt, JSON.stringify(text));
     assert.equal(parsed.context.split("---").length, depth, JSON.stringify(text));
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3e. Fork divider must survive the render window paging its turn out of view
+// ---------------------------------------------------------------------------
+await property("Fork divider stays visible when its turn is paged out", () => {
+  const ids = ["u1", "u2", "u3", "u4"];
+  assert.equal(forkDividerAnchor([], 0, ""), null);
+  assert.equal(forkDividerAnchor([], 0, "u1"), null);
+  assert.equal(forkDividerAnchor(ids, 0, "missing"), null);
+  assert.equal(forkDividerAnchor(ids, 0, "u2"), "u2");
+  // Boundary paged out -> pinned to the top of the visible window.
+  assert.equal(forkDividerAnchor(ids, 2, "u2"), FORK_DIVIDER_TOP);
+  // Boundary still visible -> stays after that turn.
+  assert.equal(forkDividerAnchor(ids, 2, "u3"), "u3");
+  assert.equal(forkDividerAnchor(ids, 4, "u4"), FORK_DIVIDER_TOP);
+
+  const rng = makeRng(0xd1b1d3);
+  for (let i = 0; i < 200; i++) {
+    const count = 1 + Math.floor(rng() * 8);
+    const list = Array.from({ length: count }, (_, k) => `t${k}`);
+    const hidden = Math.floor(rng() * (count + 1));
+    const boundary = list[Math.floor(rng() * count)];
+    const anchor = forkDividerAnchor(list, hidden, boundary);
+    assert.ok(anchor === boundary || anchor === FORK_DIVIDER_TOP, `anchor=${anchor}`);
+    if (hidden === 0) assert.equal(anchor, boundary);
   }
 });
 

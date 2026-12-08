@@ -151,9 +151,11 @@ func TestForkPreviewNeverInheritsTheParentTail(t *testing.T) {
 	// own; the child must then show none instead of the parent's later prompt.
 	h.store.append(m.ID,
 		Event{"type": "user_message", "id": "u1", "blocks": []Block{{"type": "audio", "data": "x"}}, "t": 1},
-		Event{"type": "turn_end", "stopReason": "end_turn", "t": 2},
-		Event{"type": "user_message", "id": "u2", "blocks": []Block{{"type": "text", "text": "后面的回合"}}, "t": 3},
-		Event{"type": "turn_end", "stopReason": "end_turn", "t": 4},
+		Event{"type": "message_delta", "text": "第一轮回答", "t": 2},
+		Event{"type": "turn_end", "stopReason": "end_turn", "t": 3},
+		Event{"type": "user_message", "id": "u2", "blocks": []Block{{"type": "text", "text": "后面的回合"}}, "t": 4},
+		Event{"type": "message_delta", "text": "第二轮回答", "t": 5},
+		Event{"type": "turn_end", "stopReason": "end_turn", "t": 6},
 	)
 	child, err := h.forkConversation(m.ID, "u1")
 	if err != nil {
@@ -283,5 +285,39 @@ func TestInjectForkContextIfNeeded(t *testing.T) {
 	child.PendingFork = false
 	if _, used := h.injectForkContextIfNeeded(child, []Block{{"type": "text", "text": "下一轮"}}); used {
 		t.Fatal("fork context injected after the first prompt")
+	}
+}
+
+func TestForkConversationRejectsTurnWithoutOutput(t *testing.T) {
+	h, _ := newTestSpaceHost(t)
+	m := Meta{ID: "failed", Title: "失败的回合", AgentID: "pi", AgentName: "Pi", Status: "idle"}
+	h.store.create(m)
+	// The shape of a failed pi run: end_turn, no output, only a warning notice.
+	h.store.append(m.ID,
+		Event{"type": "user_message", "id": "u1", "blocks": []Block{{"type": "text", "text": "跑一下"}}, "t": 1},
+		Event{"type": "turn_end", "stopReason": "end_turn", "error": "Connection error.: bad port", "t": 2},
+		Event{"type": "user_message", "id": "u2", "blocks": []Block{{"type": "text", "text": "再试一次"}}, "t": 3},
+		Event{"type": "notice", "level": "warn", "text": "Pi 本次回合失败了（end_turn）：Connection error.: bad port", "t": 4},
+		Event{"type": "turn_end", "stopReason": "end_turn", "t": 5},
+	)
+	if _, err := h.forkConversation(m.ID, "u2"); err == nil || !strings.Contains(err.Error(), "没有产生任何内容") {
+		t.Fatalf("turn without output should not be forkable, got %v", err)
+	}
+}
+
+func TestForkConversationRejectsTurnWithANewerPendingPrompt(t *testing.T) {
+	h, _ := newTestSpaceHost(t)
+	m := Meta{ID: "interleaved", Title: "并发发送", AgentID: "codebuddy", AgentName: "CodeBuddy", Status: "idle"}
+	h.store.create(m)
+	// A second prompt accepted while the first turn was still running: copying
+	// u1 here would leave u2 in the child without an answer or a turn_end.
+	h.store.append(m.ID,
+		Event{"type": "user_message", "id": "u1", "blocks": []Block{{"type": "text", "text": "第一轮"}}, "t": 1},
+		Event{"type": "message_delta", "text": "第一轮回答", "t": 2},
+		Event{"type": "user_message", "id": "u2", "blocks": []Block{{"type": "text", "text": "插队的一轮"}}, "t": 3},
+		Event{"type": "turn_end", "stopReason": "end_turn", "t": 4},
+	)
+	if _, err := h.forkConversation(m.ID, "u1"); err == nil || !strings.Contains(err.Error(), "还有消息正在处理") {
+		t.Fatalf("interleaved prompt should block the fork, got %v", err)
 	}
 }

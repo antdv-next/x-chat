@@ -284,9 +284,6 @@ func buildContextSummary(events []Event, header string) string {
 		rendered[i] = formatHandoffTurn(omitted+i+1, tr)
 	}
 
-	if header == "" {
-		header = handoffContextHeader
-	}
 	var picked []string
 	used := len([]rune(header)) + 120
 	for i := len(rendered) - 1; i >= 0; i-- {

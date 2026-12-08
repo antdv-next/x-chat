@@ -126,11 +126,38 @@ func forkTurnRange(events []Event, start int) (int, error) {
 		return 0, fmt.Errorf("只有正常结束的回合才能分叉（当前：%s）", reason)
 	}
 	for i := start; i <= end; i++ {
-		if t, _ := events[i]["type"].(string); t == "permission_request" && events[i]["resolved"] == nil {
-			return 0, errors.New("这个回合还有未处理的权限请求，处理后再分叉")
+		switch t, _ := events[i]["type"].(string); t {
+		case "permission_request":
+			if events[i]["resolved"] == nil {
+				return 0, errors.New("这个回合还有未处理的权限请求，处理后再分叉")
+			}
+		case "user_message":
+			// A prompt accepted while this turn was still running starts its own
+			// turn after this one; copying it now would leave the child with a
+			// user message that has no answer and no turn_end.
+			if i > start {
+				return 0, errors.New("这个回合后面还有消息正在处理，请稍后再分叉")
+			}
 		}
 	}
+	// A turn that produced no answer, tool call or plan is the shape of a failed
+	// run (pi reports provider errors as a bare end_turn plus a warning notice);
+	// forking it would only copy an empty bubble.
+	if !forkTurnHasOutput(events[start : end+1]) {
+		return 0, errors.New("这个回合没有产生任何内容，无法分叉")
+	}
 	return end, nil
+}
+
+// forkTurnHasOutput reports whether the turn produced anything worth copying.
+func forkTurnHasOutput(events []Event) bool {
+	for _, e := range events {
+		switch t, _ := e["type"].(string); t {
+		case "message_delta", "tool_call", "plan":
+			return true
+		}
+	}
+	return false
 }
 
 // forkPreview keeps the child's sidebar preview consistent with the transcript
