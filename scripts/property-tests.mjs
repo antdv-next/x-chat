@@ -16,7 +16,7 @@ import {
   stripStreamingSpaceDispatch,
 } from "../web/src/transcript.ts";
 import { creditOf, disambiguateLabels, flattenModels, isFreeCredit } from "../web/src/modelOptions.ts";
-import { parseInjectedPrompt } from "../web/src/promptContext.ts";
+import { parseInjectedPrompt, stripInjectedContext } from "../web/src/promptContext.ts";
 import { FORK_DIVIDER_TOP, forkDividerAnchor } from "../web/src/forkDivider.ts";
 
 process.env.XCHAT_SIDECAR_TEST_IMPORT = "1";
@@ -342,6 +342,12 @@ await property("Injected prompt context unwraps every nested layer", () => {
   // Unterminated wrapper is left alone instead of eating the user's message.
   const broken = `<fork-context>\n没写完\n\n${prompt}`;
   assert.deepEqual(parseInjectedPrompt(broken), { kind: null, context: "", task: broken });
+
+  // Every label site (diff card headers, the message rail) goes through
+  // stripInjectedContext, so a forked first turn must never leak its context.
+  assert.equal(stripInjectedContext(`${wrap("fork", forkBody)}\n\n${wrap("bot", botBody)}\n\n${prompt}`), prompt);
+  assert.equal(stripInjectedContext(prompt), prompt);
+  assert.equal(stripInjectedContext(wrap("fork", forkBody)), "");
 
   // Property: for every nesting order, the task is exactly the user's prompt
   // and no wrapper markup survives into it.

@@ -51,6 +51,7 @@ import {
 } from "../store";
 import { FORK_DIVIDER_TOP, forkDividerAnchor } from "../forkDivider";
 import { findModelOption } from "../modelOptions";
+import { stripInjectedContext } from "../promptContext";
 import { userText, type Turn } from "../transcript";
 import { getBotPreset, resolveBotAvatar, stateForLiveStatus } from "../botAvatar";
 import type { Block, PermissionOption, WorktreeStatus } from "../types";
@@ -233,19 +234,6 @@ function onRailItemSelect(id: string | number) {
   });
 }
 
-function stripInjectedContextText(raw: string): string {
-  let s = raw.trim();
-  for (const tag of ["handoff-context", "bot-context"]) {
-    const open = `<${tag}>`;
-    const close = `</${tag}>`;
-    if (s.startsWith(open)) {
-      const end = s.indexOf(close);
-      if (end !== -1) s = s.slice(end + close.length).trim();
-    }
-  }
-  return s || raw;
-}
-
 function openBotSettings() {
   openBots("list", meta.value.botId);
 }
@@ -293,7 +281,7 @@ const scrollerItems = computed<MessageScrollerItem[]>(() =>
         return cached.item;
       }
     }
-    const prompt = stripInjectedContextText(userText(t.user?.blocks ?? [])).replace(/\s+/g, " ").trim();
+    const prompt = stripInjectedContext(userText(t.user?.blocks ?? [])).replace(/\s+/g, " ").trim();
     const item: MessageScrollerItem = {
       id: t.id,
       title: prompt ? (prompt.length > 36 ? `${prompt.slice(0, 36)}…` : prompt) : `第 ${i + 1} 轮对话`,

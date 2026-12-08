@@ -312,6 +312,8 @@ const waitingPhrase = useThinkingPhrase(
 
 // A turn can be forked once it finished normally: a running, failed or
 // cancelled turn would copy an incomplete answer into the new chat.
+// `end.error` can arrive with stopReason "end_turn" (an agent that reports
+// the failure in _meta); the host refuses those, so do not offer them.
 // Mirrors the host's forkTurnHasOutput: a turn that produced nothing but a
 // notice (a failed agent, e.g. pi returning a bare end_turn) has nothing worth
 // copying, and the host would refuse it anyway.
@@ -326,7 +328,8 @@ const hasForkableOutput = computed(() =>
 const canForkTurn = computed(
   () =>
     Boolean(props.canFork) && Boolean(props.turn.user) &&
-    props.turn.end?.stopReason === "end_turn" && hasForkableOutput.value,
+    props.turn.end?.stopReason === "end_turn" && !props.turn.end.error &&
+    hasForkableOutput.value,
 );
 
 const actionItems = computed<ActionItemType[]>(() => {

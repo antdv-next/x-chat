@@ -51,3 +51,12 @@ export function parseInjectedPrompt(raw: string): ParsedPrompt {
     task: kind ? rest : raw,
   };
 }
+
+/**
+ * The user's own words, with every injected wrapper peeled off. Anywhere that
+ * labels a turn (diff card headers, the message rail) must go through this, or
+ * a forked chat leaks its whole <fork-context> into the label.
+ */
+export function stripInjectedContext(raw: string): string {
+  return parseInjectedPrompt(raw).task;
+}

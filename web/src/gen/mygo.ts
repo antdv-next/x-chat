@@ -307,6 +307,7 @@ export interface Meta {
    * the next prompt should prepend a structured summary of prior turns.
    */
   pendingHandoff?: boolean;
+  preview?: string;
   /**
    * PendingFork marks that the conversation was just forked: its transcript
    * was copied, but the ACP session is new, so the next prompt prepends the
@@ -320,7 +321,6 @@ export interface Meta {
    */
   forkedFrom?: string;
   forkedFromTurnId?: string;
-  preview?: string;
   /** Status is live state, not stored: idle | connecting | ready | running | error. */
   status: string;
   /** Pending is how many permission requests wait on the user. */

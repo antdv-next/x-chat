@@ -1,3 +1,4 @@
+import { stripInjectedContext } from "./promptContext";
 import type { Segment, Turn } from "./transcript";
 import { userText } from "./transcript";
 import type { ToolCall } from "./types";
@@ -335,10 +336,7 @@ export function extractTurnDiffs(segments: Segment[], cwd?: string): FileDiffEnt
 
 function turnSummaryTitle(turn: Turn, turnIndex: number): string {
   const raw = turn.user ? userText(turn.user.blocks).trim() : "";
-  const cleaned = raw
-    .replace(/^<(?:handoff-context|bot-context)>[\s\S]*?<\/(?:handoff-context|bot-context)>\s*/i, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  const cleaned = stripInjectedContext(raw).replace(/\s+/g, " ").trim();
   if (!cleaned) return `第 ${turnIndex + 1} 轮改动`;
   return cleaned.length > 26 ? `${cleaned.slice(0, 26)}…` : cleaned;
 }
