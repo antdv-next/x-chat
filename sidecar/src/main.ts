@@ -15,8 +15,9 @@
  * stdout carries protocol frames only — logs go to stderr.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync, statSync } from "node:fs";
 import { createServer } from "node:http";
+import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import pkg from "../../package.json" with { type: "json" };
@@ -354,6 +355,14 @@ export function catalog(): AgentPreset[] {
 interface Live {
   key: string;
   agentKey: string;
+  /** Agent id from the launch spec, used to name it in turn diagnostics. */
+  agentId: string;
+  /** Working directory of the ACP session, needed to find pi's own session files. */
+  cwd: string;
+  /** True when this session runs pi through the pi-acp bridge (see isPiBridgeLaunch). */
+  piBridge: boolean;
+  /** Extra environment given to the agent, so pi's own paths resolve like pi's do. */
+  agentEnv: Record<string, string>;
   agentEntry: AdapterEntry;
   session: AcpSession;
   autoAllow: boolean;
@@ -369,6 +378,10 @@ interface Live {
   watchdog: { timer: NodeJS.Timeout; stage: 1 | 2 } | null;
   /** True between an accepted prompt and its turn_end, for the silence watchdog. */
   turnActive: boolean;
+  /** Visible events emitted during the current turn (see TURN_OUTPUT_TYPES). */
+  turnOutput: number;
+  /** Wall clock when the running prompt was sent, used to date agent-side errors. */
+  turnStartedAt: number;
   /** Latest config options pushed by the agent, used to confirm an applied-but-rejected setConfig. */
   lastConfigOptions?: unknown[];
   /** pi-acp's session-start banner, collapsed into a notice (see absorbStartupBanner). */
@@ -400,6 +413,147 @@ function invalidateOpen(key: string): void {
 
 /** Sentinel pushed into a session's own queue so it arrives after every event of the turn. */
 const TURN_END = "__x_chat_turn_end__";
+
+/**
+ * Events the user can actually see. A turn that resolves without any of them
+ * is how a failing agent looks from the outside: pi-acp, for one, discards the
+ * prompt error and its pi child's stderr, then answers `end_turn`, so the turn
+ * would otherwise stop with no reply and no reason at all.
+ */
+const TURN_OUTPUT_TYPES = new Set(["message_delta", "thought_delta", "tool_call", "tool_call_update", "plan"]);
+
+/** Display name for an agent id, falling back to the id itself. */
+export function agentLabel(agentId: string): string {
+  return catalog().find((preset) => preset.id === agentId)?.name ?? (agentId || "该 Agent");
+}
+
+/** Explain an end_turn that arrived before the agent said anything. */
+export function emptyTurnNotice(agentId: string, stderrTail: string[] = []): string {
+  const tail = stderrTail
+    .slice(-2)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(" | ");
+  const head =
+    `${agentLabel(agentId)} 本次回合没有返回任何内容就结束了（end_turn）：可能是 agent 进程在提问阶段异常退出、` +
+    "provider / API Key 未配置，或上一回合仍在后台执行";
+  return tail
+    ? `${head}。它最近的输出：${tail.length > 300 ? `${tail.slice(0, 300)}…` : tail}`
+    : `${head}。可在终端直接运行该 agent 查看真实报错`;
+}
+
+/** The agent itself reported why the turn failed; show that instead of guessing. */
+export function failedTurnNotice(agentId: string, agentError: string): string {
+  return `${agentLabel(agentId)} 本次回合失败了（end_turn）：${agentError}`;
+}
+
+/** pi's session directory name for a cwd: leading separator stripped, `:`, `/`, `\` become `-`. */
+export function piSessionDirName(cwd: string): string {
+  return `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+function expandTilde(path: string): string {
+  return path === "~" || path.startsWith("~/") || path.startsWith("~\\")
+    ? join(homedir(), path.slice(1))
+    : path;
+}
+
+/** pi keeps sessions under <agent dir>/sessions unless a custom root is configured. */
+function piSessionsRoot(env: NodeJS.ProcessEnv): string {
+  const custom = env.PI_CODING_AGENT_SESSION_DIR?.trim();
+  if (custom) return expandTilde(custom);
+  const agentDir = env.PI_CODING_AGENT_DIR?.trim();
+  return join(agentDir ? expandTilde(agentDir) : join(homedir(), ".pi", "agent"), "sessions");
+}
+
+/** Last `maxBytes` of a file, so a long session does not have to be read whole. */
+function readTail(path: string, maxBytes = 256 * 1024): string {
+  const fd = openSync(path, "r");
+  try {
+    const size = fstatSync(fd).size;
+    const start = Math.max(0, size - maxBytes);
+    const buf = Buffer.alloc(size - start);
+    readSync(fd, buf, 0, buf.length, start);
+    return buf.toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * pi records a failed turn's provider error in its own session file
+ * (`message.errorMessage`). pi-acp converts that turn to a bare `end_turn` and
+ * drops the event, so the session file is the only place the reason survives.
+ * Best effort: a missing or unexpected file just means no detail.
+ */
+export function lastPiTurnError(
+  cwd: string,
+  sinceMs: number,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  let dir: string;
+  try {
+    const root = piSessionsRoot(env);
+    const dirs = readdirSync(root, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+    // pi names the directory after its own process.cwd(), which resolves
+    // symlinks (e.g. /tmp -> /private/tmp on macOS), so try both spellings.
+    const names = [cwd];
+    try {
+      names.push(realpathSync(cwd));
+    } catch {
+      // A missing cwd just means the plain name is all we have.
+    }
+    const wanted = names.map((name) => piSessionDirName(name).toLowerCase());
+    const match = dirs.find((entry) => wanted.includes(entry.name.toLowerCase()));
+    if (!match) return null;
+    dir = join(root, match.name);
+  } catch {
+    return null;
+  }
+  let newest: { path: string; mtime: number } | null = null;
+  try {
+    // Session files are timestamp-prefixed, so newest-first ordering keeps the
+    // stat calls bounded even when a project has a long session history.
+    const names = readdirSync(dir).filter((name) => name.endsWith(".jsonl")).sort().reverse();
+    for (const name of names.slice(0, 200)) {
+      const path = join(dir, name);
+      const mtime = statSync(path).mtimeMs;
+      // Two chats can share a cwd; only files written during this turn (with
+      // some slack for coarse timestamps) can belong to it.
+      if (mtime < sinceMs - 10_000) continue;
+      if (!newest || mtime > newest.mtime) newest = { path, mtime };
+    }
+  } catch {
+    return null;
+  }
+  if (!newest) return null;
+  let tail: string;
+  try {
+    tail = readTail(newest.path);
+  } catch {
+    return null;
+  }
+  const lines = tail.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    let entry: { type?: unknown; timestamp?: unknown; message?: { role?: unknown; errorMessage?: unknown } };
+    try {
+      entry = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (entry?.type !== "message" || entry.message?.role !== "assistant") continue;
+    const at = Date.parse(String(entry.timestamp ?? ""));
+    // An older turn's error must not be reported against this one.
+    if (Number.isFinite(at) && at < sinceMs - 60_000) return null;
+    const message = entry.message.errorMessage;
+    if (typeof message !== "string" || !message.trim()) return null;
+    const text = message.trim();
+    return text.length > 600 ? `${text.slice(0, 600)}…` : text;
+  }
+  return null;
+}
 
 /**
  * Cache key for a shared agent process. A per-launch generation counter lets
@@ -494,6 +648,13 @@ export function normalizeCwd(raw: string, resolvePath: typeof resolve = resolve)
   return resolvePath(raw.trim());
 }
 
+/** True for launch specs that run pi through the pi-acp bridge (`npx [-y] pi-acp[@ver]`). */
+export function isPiBridgeLaunch(agent: AgentLaunch): boolean {
+  const runner = basename(agent.command).toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, "");
+  if (runner !== "npx") return false;
+  return /(^|[\s/\\])pi-acp(@[^\s]+)?(\s|$)/.test((agent.args ?? []).join(" "));
+}
+
 /**
  * pi-acp 0.0.x launches `pi.cmd` on Windows. npm's global install creates that
  * shim, but native installs (mise, scoop, ...) only ship `pi.exe`, so the
@@ -513,9 +674,7 @@ export function fixPiAcpCommand(
   const platform = opts.platform ?? process.platform;
   if (platform !== "win32") return;
   if (env.PI_ACP_PI_COMMAND) return;
-  const runner = basename(agent.command).toLowerCase().replace(/\.(cmd|exe|bat|ps1)$/, "");
-  if (runner !== "npx") return;
-  if (!/(^|[\s/\\])pi-acp(@[^\s]+)?(\s|$)/.test((agent.args ?? []).join(" "))) return;
+  if (!isPiBridgeLaunch(agent)) return;
   const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path") ??
     Object.keys(process.env).find((k) => k.toLowerCase() === "path") ?? "PATH";
   const sep = opts.pathDelimiter ?? delimiter;
@@ -632,6 +791,9 @@ function flush(live: Live): void {
 function enqueue(live: Live, event: SessionEvent): void {
   // Any agent activity resets the silence watchdog.
   if (live.turnActive) armWatchdog(live, 1);
+  // Count only visible output: an accepted prompt that ends without any of it
+  // must not look like a normal empty answer (see emptyTurnNotice).
+  if (TURN_OUTPUT_TYPES.has(event.type)) live.turnOutput += 1;
   // A permission request blocks the turn on the user, not on a wedged agent.
   if (event.type === "permission_request") disarmWatchdog(live);
   const last = live.buffer[live.buffer.length - 1];
@@ -840,8 +1002,28 @@ function pump(live: Live): void {
           if (end) {
             disarmWatchdog(live);
             live.turnActive = false;
+            const failed = end.stopReason === "end_turn" && !end.error;
+            // Space runs already diagnose empty turns (with a retry) in the
+            // host, so only chats report here.
+            const chat = !live.key.startsWith("space:");
+            const agentError =
+              failed && chat && live.piBridge && live.turnStartedAt > 0
+                ? lastPiTurnError(live.cwd, live.turnStartedAt, { ...process.env, ...live.agentEnv })
+                : null;
+            const empty = failed && chat && !agentError && live.turnOutput === 0;
+            const notice = agentError
+              ? failedTurnNotice(live.agentId, agentError)
+              : empty
+                ? emptyTurnNotice(live.agentId, live.agentEntry.stderrTail)
+                : null;
             flush(live);
-            notify("events", { key: live.key, events: [{ type: "turn_end", ...end }] });
+            notify("events", {
+              key: live.key,
+              events: [
+                ...(notice ? [{ type: "notice", level: "warn", text: notice } as SessionEvent] : []),
+                { type: "turn_end", ...end },
+              ],
+            });
             continue;
           }
         }
@@ -1083,6 +1265,10 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       const live: Live = {
         key,
         agentKey,
+        agentId: agent.id,
+        cwd,
+        piBridge: isPiBridgeLaunch(agent),
+        agentEnv: { ...(agent.env ?? {}) },
         agentEntry: entry,
         session,
         autoAllow: params?.autoAllow === true,
@@ -1093,6 +1279,8 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
         cancelTimer: null,
         watchdog: null,
         turnActive: false,
+        turnOutput: 0,
+        turnStartedAt: 0,
       };
       // Seed from the session's own options so the "applied before the error"
       // check compares against what the agent really reports, not an empty set.
@@ -1138,6 +1326,8 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     // The silence watchdog starts on send too, not while queued on the lock.
     void runAgentTurnLocked(live.agentKey, () => {
       live.turnActive = true;
+      live.turnOutput = 0;
+      live.turnStartedAt = Date.now();
       armWatchdog(live, 1);
       return rawConn ? rawConn.prompt(live.session.id, blocks) : live.session.prompt(blocks);
     })

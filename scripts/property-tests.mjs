@@ -222,6 +222,88 @@ await property("Bugfix 784002b: fixPiAcpCommand PATH resolution & safety propert
 });
 
 // ---------------------------------------------------------------------------
+// 3b. Empty turn diagnostics: a silent end_turn must say why it looks empty
+// ---------------------------------------------------------------------------
+await property("Empty turn notice names the agent, keeps the stderr tail bounded", () => {
+  const named = sidecar.emptyTurnNotice("pi");
+  assert.ok(named.startsWith("Pi 本次回合没有返回任何内容"), named);
+  assert.ok(named.includes("end_turn"), named);
+  assert.ok(named.includes("上一回合仍在后台执行"), named);
+  assert.ok(!named.includes("undefined"), named);
+
+  // Unknown / custom agents fall back to their id and never print "undefined".
+  assert.ok(sidecar.emptyTurnNotice("my-agent").startsWith("my-agent "), sidecar.emptyTurnNotice("my-agent"));
+  assert.ok(!sidecar.emptyTurnNotice("").includes("undefined"));
+
+  // Only the last two stderr lines are kept, and the tail stays bounded.
+  const tailed = sidecar.emptyTurnNotice("codebuddy", ["one", "two", "three"]);
+  assert.ok(tailed.includes("two | three"), tailed);
+  assert.equal(tailed.includes("one |"), false, tailed);
+  const huge = sidecar.emptyTurnNotice("codebuddy", ["x".repeat(2000)]);
+  assert.ok(huge.length < 2000 + 300, `unbounded notice: ${huge.length}`);
+  assert.ok(huge.includes("…"), huge.slice(-20));
+
+  // Without a tail it points at the real repro instead of inventing details.
+  assert.ok(sidecar.emptyTurnNotice("codebuddy", []).includes("可在终端直接运行"));
+
+  // An error the agent itself reported is shown verbatim instead of guessed.
+  assert.equal(
+    sidecar.failedTurnNotice("pi", "Connection error.: bad port"),
+    "Pi 本次回合失败了（end_turn）：Connection error.: bad port",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 3c. pi swallows post-preflight failures: recover them from pi's session file
+// ---------------------------------------------------------------------------
+await property("pi turn errors are recovered from pi's own session file", () => {
+  assert.equal(sidecar.piSessionDirName("/Users/carl/proj"), "--Users-carl-proj--");
+  // Mirrors pi: the drive colon and the following separator each become a dash.
+  assert.equal(sidecar.piSessionDirName(String.raw`C:\Users\carl\proj`), "--C--Users-carl-proj--");
+
+  const root = mkdtempSync(join(tmpdir(), "xchat-pi-err-"));
+  try {
+    const agentDir = join(root, "agent");
+    const cwd = join(root, "proj");
+    const sessionDir = join(agentDir, "sessions", sidecar.piSessionDirName(cwd));
+    mkdirSync(sessionDir, { recursive: true });
+    const env = { PI_CODING_AGENT_DIR: agentDir };
+    const file = join(sessionDir, "s1.jsonl");
+    const now = Date.now();
+    const entry = (at, message) => JSON.stringify({ type: "message", timestamp: new Date(at).toISOString(), message });
+    const header = JSON.stringify({ type: "session", id: "s1", cwd });
+
+    writeFileSync(file, [
+      header,
+      entry(now - 600_000, { role: "assistant", stopReason: "error", errorMessage: "old failure" }),
+      entry(now - 1_000, { role: "assistant", stopReason: "error", errorMessage: "Connection error.: bad port" }),
+    ].join("\n") + "\n");
+    assert.equal(sidecar.lastPiTurnError(cwd, now - 60_000, env), "Connection error.: bad port");
+
+    // A turn whose newest assistant message carries no error reports nothing.
+    writeFileSync(file, [
+      header,
+      entry(now - 1_000, { role: "assistant", stopReason: "error", errorMessage: "old failure" }),
+      entry(now - 200, { role: "assistant", stopReason: "end_turn" }),
+    ].join("\n") + "\n");
+    assert.equal(sidecar.lastPiTurnError(cwd, now - 60_000, env), null);
+
+    // An old error must not be reported against a newer turn.
+    writeFileSync(file, [
+      header,
+      entry(now - 600_000, { role: "assistant", stopReason: "error", errorMessage: "old failure" }),
+    ].join("\n") + "\n");
+    assert.equal(sidecar.lastPiTurnError(cwd, now, env), null);
+
+    // Missing directory / unknown cwd stay silent instead of throwing.
+    assert.equal(sidecar.lastPiTurnError(join(root, "elsewhere"), now, env), null);
+    assert.equal(sidecar.lastPiTurnError(cwd, now, { PI_CODING_AGENT_DIR: join(root, "missing") }), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 4. Bugfix d2baef0 & 20f80b0: Sidecar config confirmation, errorFrame bounds & catalog
 // ---------------------------------------------------------------------------
 await property("Bugfix d2baef0/20f80b0: sidecar config confirmation, error bounds & catalog (200 cases)", async () => {
