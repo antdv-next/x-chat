@@ -530,7 +530,9 @@ function applySpaceOne(tr: SpaceTranscript, e: SpaceEvent): void {
     }
     case "permission_request": {
       const run = findBotRunForStream(tr, e.runId, e.botId);
-      if (run) appendPermission(run, e, t);
+      if (!run) return;
+      appendPermission(run, e, t);
+      if (run.end) closeUnansweredPermission(run);
       return;
     }
     case "permission_resolved": {

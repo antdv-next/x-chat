@@ -491,3 +491,35 @@ describe("space transcript equal-seq frames", () => {
     expect(dispatches[0].kind === "dispatch" && dispatches[0].dispatches).toHaveLength(1);
   });
 });
+
+describe("space transcript permissions", () => {
+  it("closes a permission request that arrives after its run ended", () => {
+    const items = reduceSpaceItem([
+      { type: "bot_run_start", eventId: "s", seq: 1, runId: "r1", botId: "worker", botName: "Worker", t: 1000 },
+      {
+        type: "bot_run_end",
+        eventId: "e",
+        seq: 2,
+        runId: "r1",
+        botId: "worker",
+        botName: "Worker",
+        stopReason: "end_turn",
+        t: 1100,
+      },
+      {
+        type: "permission_request",
+        eventId: "p",
+        seq: 3,
+        runId: "r1",
+        botId: "worker",
+        requestId: "late",
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        t: 1200,
+      },
+    ]);
+    const run = items.find((i) => i.kind === "bot_run");
+    expect(run?.kind).toBe("bot_run");
+    if (!run || run.kind !== "bot_run") return;
+    expect(run.segments.some((s) => s.kind === "permission" && s.resolved?.optionId === null)).toBe(true);
+  });
+});
