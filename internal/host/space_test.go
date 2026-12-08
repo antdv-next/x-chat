@@ -1908,3 +1908,264 @@ func TestSpaceMemberOverridesIndependence(t *testing.T) {
 		t.Fatalf("expected stale override to be cleared when Bot switched AgentID, got %+v", spAfterAgentSwitch.MemberOverrides)
 	}
 }
+
+func TestSpaceCancelForceStopAndConnectingCleanup(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:         "急停测试",
+		LeaderMode:   "bot",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead", "bot-fe"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	connectCancelled := false
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions["bot-lead"] = &spaceMemberSession{
+		botID:   "bot-lead",
+		status:  "running",
+		pending: map[string]bool{},
+		activeRun: &spaceRun{
+			runID:     "run-stuck",
+			spaceID:   sp.ID,
+			sessionID: sp.ActiveSessionID,
+			botID:     "bot-lead",
+			botName:   "架构师",
+			startedAt: now() - 2000,
+			cancelGen: rt.cancelGen,
+		},
+		queue: []*spaceInvoke{{runID: "run-q1", botID: "bot-lead", instruction: "排队任务"}},
+	}
+	rt.sessions["bot-fe"] = &spaceMemberSession{
+		botID:         "bot-fe",
+		status:        "connecting",
+		connecting:    make(chan struct{}),
+		connectCancel: func() { connectCancelled = true },
+		pending:       map[string]bool{},
+	}
+	rt.pendingDispatches["disp-1"] = &spacePendingDispatch{
+		id:        "disp-1",
+		spaceID:   sp.ID,
+		sessionID: sp.ActiveSessionID,
+		entries:   []SpaceDispatchEntry{{RunID: "r1", BotID: "bot-fe", BotName: "前端", Task: "改按钮"}},
+	}
+	h.spaceMu.Unlock()
+
+	// CancelSpaceSession cancels connecting members, clears queues & pending dispatches,
+	// and forcibly terminates stuck runs when sidecar is absent or on double-stop.
+	if err := api.CancelSpaceSession(context.Background(), sp.ID, sp.ActiveSessionID); err != nil {
+		t.Fatalf("CancelSpaceSession: %v", err)
+	}
+	if !connectCancelled {
+		t.Fatal("expected connecting member's connectCancel to be invoked")
+	}
+
+	detail, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil {
+		t.Fatalf("OpenSpace: %v", err)
+	}
+	if len(detail.QueuedTasks) != 0 {
+		t.Fatalf("expected queued tasks cleared, got %+v", detail.QueuedTasks)
+	}
+	if len(detail.PendingDispatches) != 0 {
+		t.Fatalf("expected pending dispatches cleared, got %+v", detail.PendingDispatches)
+	}
+	foundCancelledEnd := false
+	for _, ev := range spaceTestTranscript(t, api, detail) {
+		if ev["type"] == "bot_run_end" && ev["runId"] == "run-stuck" && ev["stopReason"] == "cancelled" {
+			foundCancelledEnd = true
+		}
+	}
+	if !foundCancelledEnd {
+		t.Fatal("expected forced-stop bot_run_end with stopReason=cancelled for run-stuck")
+	}
+}
+
+func TestSpaceDispatchApprovalGate(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:            "审批闸门测试",
+		LeaderMode:      "bot",
+		LeadBotID:       "bot-lead",
+		MemberBotIDs:    []string{"bot-lead", "bot-fe", "bot-qa"},
+		ApproveDispatch: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+	if !sp.ApproveDispatch {
+		t.Fatal("expected ApproveDispatch=true to persist on Space")
+	}
+
+	// Simulate Leader finishing a run with a 2-worker <dispatch> block.
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	leadRun := &spaceRun{
+		runID:     "run-lead-1",
+		spaceID:   sp.ID,
+		sessionID: sp.ActiveSessionID,
+		botID:     "bot-lead",
+		botName:   "架构师",
+		isLead:    true,
+		source:    "lead",
+		startedAt: now() - 500,
+		cancelGen: rt.cancelGen,
+		handoffs:  map[string]*spaceHandoff{},
+	}
+	leadRun.textBuf.WriteString("方案如下：\n<dispatch>\n[{\"to\": \"bot-fe\", \"task\": \"实现前端页面\"}, {\"to\": \"bot-qa\", \"task\": \"编写测试用例\"}]\n</dispatch>")
+	rt.sessions["bot-lead"] = &spaceMemberSession{
+		botID:     "bot-lead",
+		status:    "running",
+		pending:   map[string]bool{},
+		activeRun: leadRun,
+	}
+	h.spaceMu.Unlock()
+
+	h.finishSpaceRun(sp.ID, sp.ActiveSessionID, "bot-lead", Event{"type": "turn_end", "stopReason": "end_turn"})
+
+	// Workers must NOT have started yet; proposal must sit in PendingDispatches.
+	detail, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil {
+		t.Fatalf("OpenSpace: %v", err)
+	}
+	if len(detail.PendingDispatches) != 1 {
+		t.Fatalf("expected 1 pending dispatch, got %+v", detail.PendingDispatches)
+	}
+	pd := detail.PendingDispatches[0]
+	if len(pd.Entries) != 2 {
+		t.Fatalf("expected 2 proposed entries, got %+v", pd.Entries)
+	}
+	h.spaceMu.Lock()
+	batchCountBefore := len(h.spaceRuntimes[runKey].batches)
+	h.spaceMu.Unlock()
+	if batchCountBefore != 0 {
+		t.Fatalf("expected 0 active batches before approval, got %d", batchCountBefore)
+	}
+
+	// Rejecting without reason discards the proposal cleanly without starting workers.
+	if err := api.RejectSpaceDispatch(context.Background(), sp.ID, sp.ActiveSessionID, pd.ID, ""); err != nil {
+		t.Fatalf("RejectSpaceDispatch: %v", err)
+	}
+	detailAfterReject, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil {
+		t.Fatalf("OpenSpace after reject: %v", err)
+	}
+	if len(detailAfterReject.PendingDispatches) != 0 {
+		t.Fatalf("expected pending dispatches cleared after reject, got %+v", detailAfterReject.PendingDispatches)
+	}
+
+	// Seed another proposal and approve ONLY the first entry.
+	h.spaceMu.Lock()
+	rt = h.spaceRuntimeLocked(runKey)
+	rt.pendingDispatches["disp-2"] = &spacePendingDispatch{
+		id:          "disp-2",
+		spaceID:     sp.ID,
+		sessionID:   sp.ActiveSessionID,
+		leaderBotID: "bot-lead",
+		leaderName:  "架构师",
+		hop:         1,
+		chainID:     "chain-2",
+		cancelGen:   rt.cancelGen,
+		createdAt:   now(),
+		entries: []SpaceDispatchEntry{
+			{RunID: "run-w1", BotID: "bot-fe", BotName: "前端", Task: "实现前端"},
+			{RunID: "run-w2", BotID: "bot-qa", BotName: "测试", Task: "跳过此项"},
+		},
+	}
+	h.spaceMu.Unlock()
+
+	if err := api.ApproveSpaceDispatch(context.Background(), sp.ID, sp.ActiveSessionID, "disp-2", []string{"run-w1"}); err != nil {
+		t.Fatalf("ApproveSpaceDispatch: %v", err)
+	}
+	detailAfterApprove, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil {
+		t.Fatalf("OpenSpace after approve: %v", err)
+	}
+	if len(detailAfterApprove.PendingDispatches) != 0 {
+		t.Fatalf("expected pending dispatches cleared after approve")
+	}
+	foundDispatchEvent := false
+	for _, ev := range spaceTestTranscript(t, api, detailAfterApprove) {
+		if ev["type"] == "space_dispatch" {
+			if arr, ok := ev["dispatches"].([]any); ok && len(arr) == 1 {
+				if first, ok := arr[0].(map[string]any); ok && first["runId"] == "run-w1" {
+					foundDispatchEvent = true
+				}
+			}
+		}
+	}
+	if !foundDispatchEvent {
+		t.Fatal("expected space_dispatch event containing only the approved entry run-w1")
+	}
+}
+
+func TestSpaceQueueVisibilityCancelAndSteer(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:         "队列管理测试",
+		LeaderMode:   "bot",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+
+	runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+	h.spaceMu.Lock()
+	rt := h.spaceRuntimeLocked(runKey)
+	rt.sessions["bot-lead"] = &spaceMemberSession{
+		botID:   "bot-lead",
+		status:  "running",
+		pending: map[string]bool{},
+		activeRun: &spaceRun{
+			runID:     "run-active",
+			spaceID:   sp.ID,
+			sessionID: sp.ActiveSessionID,
+			botID:     "bot-lead",
+			botName:   "架构师",
+			startedAt: now(),
+			cancelGen: rt.cancelGen,
+		},
+		queue: []*spaceInvoke{
+			{runID: "q-1", botID: "bot-lead", source: "lead", instruction: "第一条排队任务"},
+			{runID: "q-2", botID: "bot-lead", source: "mention", instruction: "第二条排队任务"},
+			{runID: "q-3", botID: "bot-lead", source: "lead", instruction: "紧急插队任务"},
+		},
+	}
+	h.spaceMu.Unlock()
+
+	detail, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if err != nil {
+		t.Fatalf("OpenSpace: %v", err)
+	}
+	if len(detail.QueuedTasks) != 3 || detail.QueuedTasks[0].RunID != "q-1" || detail.QueuedTasks[2].Position != 3 {
+		t.Fatalf("unexpected initial queued tasks: %+v", detail.QueuedTasks)
+	}
+
+	// Cancel q-1 and verify remaining order.
+	if err := api.CancelSpaceQueuedTask(context.Background(), sp.ID, sp.ActiveSessionID, "bot-lead", "q-1"); err != nil {
+		t.Fatalf("CancelSpaceQueuedTask: %v", err)
+	}
+	detail2, _ := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+	if len(detail2.QueuedTasks) != 2 || detail2.QueuedTasks[0].RunID != "q-2" || detail2.QueuedTasks[0].Position != 1 {
+		t.Fatalf("unexpected queued tasks after cancel: %+v", detail2.QueuedTasks)
+	}
+
+	// Steer q-3 to the front of the queue and mark active run as cancelling.
+	if err := api.SteerSpaceQueuedTask(context.Background(), sp.ID, sp.ActiveSessionID, "bot-lead", "q-3"); err != nil {
+		t.Fatalf("SteerSpaceQueuedTask: %v", err)
+	}
+	h.spaceMu.Lock()
+	sess := h.spaceRuntimes[runKey].sessions["bot-lead"]
+	if sess == nil || len(sess.queue) != 2 || sess.queue[0].runID != "q-3" || sess.cancelRequestedAt == 0 {
+		h.spaceMu.Unlock()
+		t.Fatalf("expected q-3 promoted to queue head and cancelRequestedAt set, got sess=%+v", sess)
+	}
+	h.spaceMu.Unlock()
+}

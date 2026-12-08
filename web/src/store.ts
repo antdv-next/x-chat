@@ -52,6 +52,8 @@ import type {
   Space,
   SpaceInput,
   SpaceMemberLive,
+  SpacePendingDispatch,
+  SpaceQueuedTask,
 } from "./types";
 
 export type NavMode = "chat" | "bot" | "space";
@@ -105,6 +107,8 @@ export const store = reactive({
   /** Session-scoped paged state; marked raw so Vue never proxies host promises/caches. */
   spaceTranscriptSessions: {} as Record<string, SpaceTranscriptSession>,
   spaceMembers: {} as Record<string, SpaceMemberLive[]>,
+  spacePendingDispatches: {} as Record<string, SpacePendingDispatch[]>,
+  spaceQueuedTasks: {} as Record<string, SpaceQueuedTask[]>,
   spaceDrafts: {} as Record<string, string>,
   spaceLoading: {} as Record<string, boolean>,
   spaceOutcome: {} as Record<string, "done" | "unseen" | "error">,
@@ -595,6 +599,12 @@ export const activeSpaceTranscript = computed(() =>
 export const activeSpaceMembers = computed(() =>
   store.activeSpaceSessionId ? store.spaceMembers[store.activeSpaceSessionId] ?? [] : [],
 );
+export const activeSpacePendingDispatches = computed(() =>
+  store.activeSpaceSessionId ? store.spacePendingDispatches[store.activeSpaceSessionId] ?? [] : [],
+);
+export const activeSpaceQueuedTasks = computed(() =>
+  store.activeSpaceSessionId ? store.spaceQueuedTasks[store.activeSpaceSessionId] ?? [] : [],
+);
 export const activeSpaceSession = computed(() => {
   const sp = activeSpace.value;
   if (!sp || !store.activeSpaceSessionId) return null;
@@ -845,7 +855,11 @@ function onPush(p: Push) {
       }
       return;
     case "space_live":
-      if (p.sessionId) store.spaceMembers[p.sessionId] = p.spaceMembers ?? [];
+      if (p.sessionId) {
+        store.spaceMembers[p.sessionId] = p.spaceMembers ?? [];
+        store.spacePendingDispatches[p.sessionId] = p.spacePendingDispatches ?? [];
+        store.spaceQueuedTasks[p.sessionId] = p.spaceQueuedTasks ?? [];
+      }
       return;
     case "space_session_removed": {
       const sid = p.sessionId;
@@ -1007,6 +1021,8 @@ function resetHostStateForSwitch() {
   store.spaceTranscripts = {};
   store.spaceTranscriptSessions = {};
   store.spaceMembers = {};
+  store.spacePendingDispatches = {};
+  store.spaceQueuedTasks = {};
   store.spaceDrafts = {};
   store.spaceLoading = {};
   store.activeId = null;
@@ -1588,13 +1604,20 @@ let spaceSelectionGeneration = 0;
 const spaceSessionOrder: string[] = [];
 
 function trimSpaceSessionCache() {
-  while (spaceSessionOrder.length > 8) {
-    const sid = spaceSessionOrder.shift()!;
-    if (sid === store.activeSpaceSessionId) continue;
-    store.spaceTranscriptSessions[sid]?.dispose();
-    delete store.spaceTranscriptSessions[sid];
-    delete store.spaceTranscripts[sid];
+  if (spaceSessionOrder.length <= 8) return;
+  const kept: string[] = [];
+  let excess = spaceSessionOrder.length - 8;
+  for (const sid of spaceSessionOrder) {
+    if (excess > 0 && sid !== store.activeSpaceSessionId) {
+      store.spaceTranscriptSessions[sid]?.dispose();
+      delete store.spaceTranscriptSessions[sid];
+      delete store.spaceTranscripts[sid];
+      excess--;
+      continue;
+    }
+    kept.push(sid);
   }
+  spaceSessionOrder.splice(0, spaceSessionOrder.length, ...kept);
 }
 
 function evictSpaceSession(sid: string) {
@@ -1604,6 +1627,8 @@ function evictSpaceSession(sid: string) {
   delete store.spaceTranscriptSessions[sid];
   delete store.spaceTranscripts[sid];
   delete store.spaceMembers[sid];
+  delete store.spacePendingDispatches[sid];
+  delete store.spaceQueuedTasks[sid];
   delete store.spaceDrafts[sid];
   delete store.spaceOutcome[sid];
 }
@@ -1635,12 +1660,17 @@ async function loadSpace(id: string, sessionId?: string, selectionGeneration?: n
         if (warmV2) {
           session.flush();
           await session.resume();
+          if (session.state.index.length > 0 && session.state.items.length === 0) {
+            session.state.version++;
+          }
         } else {
           await session.open(detail);
         }
         // A resumed session can still refresh member state, but stale session
         // responses must never become the active transcript.
         store.spaceMembers[sid] = detail.members ?? [];
+        store.spacePendingDispatches[sid] = detail.pendingDispatches ?? [];
+        store.spaceQueuedTasks[sid] = detail.queuedTasks ?? [];
         if (selected) {
           store.spaces[id] = detail.space;
           store.activeSpaceSessionId = sid;
@@ -1795,6 +1825,20 @@ export async function sendSpace(spaceId: string, sessionId: string, blocks: Bloc
   store.spaceDrafts[sessionId] = "";
   await api.sendSpace(spaceId, sessionId, blocks);
 }
+
+export async function interruptSpace(spaceId: string, sessionId: string, blocks: Block[]) {
+  store.spaceDrafts[sessionId] = "";
+  await api.interruptSpace(spaceId, sessionId, blocks);
+}
+
+export const approveSpaceDispatch = (spaceId: string, sessionId: string, dispatchId: string, runIds: string[] = []) =>
+  api.approveSpaceDispatch(spaceId, sessionId, dispatchId, runIds);
+export const rejectSpaceDispatch = (spaceId: string, sessionId: string, dispatchId: string, reason = "") =>
+  api.rejectSpaceDispatch(spaceId, sessionId, dispatchId, reason);
+export const cancelSpaceQueuedTask = (spaceId: string, sessionId: string, botId: string, runId: string) =>
+  api.cancelSpaceQueuedTask(spaceId, sessionId, botId, runId);
+export const steerSpaceQueuedTask = (spaceId: string, sessionId: string, botId: string, runId: string) =>
+  api.steerSpaceQueuedTask(spaceId, sessionId, botId, runId);
 
 export const cancelSpaceSession = (spaceId: string, sessionId: string) =>
   api.cancelSpaceSession(spaceId, sessionId);

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { spaceIndexForItems, virtualRows } from "./spaceVirtual";
+import { clampVirtualScrollTop, spaceIndexForItems, virtualRows } from "./spaceVirtual";
 import type { SpaceIndexItem } from "./types";
 
 const item = (id: string, seqStart: number): SpaceIndexItem => ({
@@ -28,5 +28,16 @@ describe("measured space virtualization", () => {
 
   it("sorts index entries by authoritative sequence before assigning windows", () => {
     expect(spaceIndexForItems([item("new", 30), item("old", 10), item("live", 20)])).toEqual(["old", "live", "new"]);
+  });
+
+  it("clamps stale scrollTop after heights shrink so switching sessions never blanks out", () => {
+    const ids = Array.from({ length: 12 }, (_, i) => `m-${i}`);
+    const shrunkHeights = ids.map(() => 80); // total = 960
+    const staleScrollTop = 2400; // from previous 220px estimates before DOM patch
+    const clamped = clampVirtualScrollTop(960, 600, staleScrollTop);
+    expect(clamped).toBe(360);
+    const result = virtualRows(ids, shrunkHeights, clamped, 600, 300);
+    expect(result.rows.length).toBeGreaterThan(0);
+    expect(result.rows[result.rows.length - 1].item).toBe("m-11");
   });
 });

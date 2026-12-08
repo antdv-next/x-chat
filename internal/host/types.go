@@ -163,7 +163,8 @@ type Space struct {
 	LeadBotID             string                         `json:"leadBotId,omitempty"`
 	MemberBotIDs          []string                       `json:"memberBotIds"`
 	MemberOverrides       map[string]SpaceMemberOverride `json:"memberOverrides,omitempty"`
-	AutoAllow             *bool                          `json:"autoAllow,omitempty"` // nil = inherit per-bot/global, true/false = space override
+	AutoAllow             *bool                          `json:"autoAllow,omitempty"`       // nil = inherit per-bot/global, true/false = space override
+	ApproveDispatch       bool                           `json:"approveDispatch,omitempty"` // require user confirmation before Leader dispatches workers
 	CreatedAt             int64                          `json:"createdAt"`
 	UpdatedAt             int64                          `json:"updatedAt"`
 	Pinned                bool                           `json:"pinned,omitempty"`
@@ -207,6 +208,7 @@ type SpaceInput struct {
 	MemberBotIDs          []string                       `json:"memberBotIds"`
 	MemberOverrides       map[string]SpaceMemberOverride `json:"memberOverrides,omitempty"`
 	AutoAllow             *bool                          `json:"autoAllow,omitempty"`
+	ApproveDispatch       bool                           `json:"approveDispatch,omitempty"`
 }
 
 // SpaceFiles holds a space's on-disk SOUL.md, MEMORY.md and auto-generated ROSTER.md.
@@ -237,6 +239,35 @@ type SpaceMemberLive struct {
 	Pending     int    `json:"pending,omitempty"`
 	Queued      int    `json:"queued,omitempty"` // invokes waiting in the member's queue
 	ActiveRunID string `json:"activeRunId,omitempty"`
+	Cancelling  bool   `json:"cancelling,omitempty"` // stop requested; clicking again force-kills session
+}
+
+// SpaceDispatchEntry describes one proposed or active task assigned to a member.
+type SpaceDispatchEntry struct {
+	RunID   string `json:"runId"`
+	BotID   string `json:"botId"`
+	BotName string `json:"botName"`
+	Task    string `json:"task"`
+}
+
+// SpacePendingDispatch holds a Leader's proposed dispatch batch waiting for user approval.
+type SpacePendingDispatch struct {
+	ID          string               `json:"id"`
+	LeaderBotID string               `json:"leaderBotId"`
+	LeaderName  string               `json:"leaderName"`
+	CreatedAt   int64                `json:"createdAt"`
+	Entries     []SpaceDispatchEntry `json:"entries"`
+}
+
+// SpaceQueuedTask is a read-only summary of one pending invoke waiting in a member's queue.
+type SpaceQueuedTask struct {
+	RunID        string `json:"runId"`
+	BotID        string `json:"botId"`
+	BotName      string `json:"botName"`
+	Source       string `json:"source"`
+	Preview      string `json:"preview"`
+	DispatchedBy string `json:"dispatchedBy,omitempty"`
+	Position     int    `json:"position"`
 }
 
 // SpaceArtifactRef identifies a large payload stored outside the event stream.
@@ -394,8 +425,10 @@ type SpaceDetail struct {
 	Space         Space                 `json:"space"`
 	Session       SpaceSession          `json:"session"`
 	Sessions      []SpaceSession        `json:"sessions"`
-	Members       []SpaceMemberLive     `json:"members"`
-	Manifest      *SpaceSessionManifest `json:"manifest,omitempty"`
+	Members           []SpaceMemberLive      `json:"members"`
+	PendingDispatches []SpacePendingDispatch `json:"pendingDispatches,omitempty"`
+	QueuedTasks       []SpaceQueuedTask      `json:"queuedTasks,omitempty"`
+	Manifest          *SpaceSessionManifest  `json:"manifest,omitempty"`
 	IndexPage     *SpaceIndexPage       `json:"indexPage,omitempty"`
 	Items         []SpaceIndexItem      `json:"items,omitempty"`
 	LatestSeq     int64                 `json:"latestSeq"`
@@ -602,9 +635,11 @@ type Push struct {
 	Events         []Event              `json:"events,omitempty"`
 	Live           *LiveState           `json:"live,omitempty"`
 	Meta           *Meta                `json:"meta,omitempty"`
-	Space          *Space               `json:"space,omitempty"`
-	SpaceMembers   []SpaceMemberLive    `json:"spaceMembers,omitempty"`
-	SpaceDone      *SpaceSessionDone    `json:"spaceDone,omitempty"`
+	Space                  *Space                 `json:"space,omitempty"`
+	SpaceMembers           []SpaceMemberLive      `json:"spaceMembers,omitempty"`
+	SpacePendingDispatches []SpacePendingDispatch `json:"spacePendingDispatches,omitempty"`
+	SpaceQueuedTasks       []SpaceQueuedTask      `json:"spaceQueuedTasks,omitempty"`
+	SpaceDone              *SpaceSessionDone      `json:"spaceDone,omitempty"`
 	Settings       *Settings            `json:"settings,omitempty"`
 	AgentUpdate    *AgentUpdateProgress `json:"agentUpdate,omitempty"`
 	TermOut        *TermOut             `json:"termOut,omitempty"`

@@ -13,7 +13,7 @@ import { Actions, ActionsCopy, Bubble, FileCard, Sender } from "@antdv-next/x";
 import type { ItemType as ActionItemType, SenderRef } from "@antdv-next/x";
 import type { SlotConfigType } from "@antdv-next/x/dist/sender/interface";
 import { Icon } from "@iconify/vue";
-import { Dropdown, Image, Modal, Tooltip, message } from "antdv-next";
+import { Checkbox, Dropdown, Image, Modal, Tooltip, message } from "antdv-next";
 import { computed, h, nextTick, provide, ref, watch } from "vue";
 import { api, inApp, spaceArtifactUrl } from "../api";
 import { createSpaceMarkdownConfig } from "../markdown";
@@ -21,25 +21,32 @@ import {
   LEADER_BOT_ID,
   activeSpace,
   activeSpaceMembersLive,
+  activeSpacePendingDispatches,
+  activeSpaceQueuedTasks,
   activeSpaceSession,
   activeSpaceTranscript,
   activeSpaceTranscriptState,
+  approveSpaceDispatch,
   archiveSpace,
   botById,
   cancelSpaceBot,
+  cancelSpaceQueuedTask,
   cancelSpaceSession,
   deleteSpace,
   ensureSpaceItem,
   hasTrafficLights,
+  interruptSpace,
   isMac,
   loadSpaceOlder,
   openSpaceBotInspect,
   openSpaceDialog,
   pinSpace,
+  rejectSpaceDispatch,
   respondSpace,
   selectSpace,
   sendSpace,
   setSpaceCwd,
+  steerSpaceQueuedTask,
   store,
 } from "../store";
 import { spaceMarkdownKey, type SpaceDispatchRunState, type SpaceMentionInfo } from "../theme-keys";
@@ -70,16 +77,17 @@ const sessionId = computed(() => store.activeSpaceSessionId ?? "");
 const transcript = computed(() => activeSpaceTranscript.value);
 const transcriptState = computed(() => activeSpaceTranscriptState.value);
 const paged = computed(() => transcriptState.value?.mode === "v2");
-const loadingHistory = computed(() => Boolean(store.spaceLoading[space.value.id]) && !transcript.value);
 const items = computed(() => paged.value ? transcriptState.value?.items ?? [] : transcript.value?.items ?? []);
 const renderEntries = computed(() => {
   if (!paged.value) return items.value.map((item, index) => ({ item, summary: summaryOf(item), index }));
+  const indexList = transcriptState.value?.index ?? [];
   const byId = new Map(items.value.map((item) => [item.id, item]));
-  return transcriptState.value!.index.map((summary, index) => {
+  return indexList.map((summary, index) => {
     const item = byId.get(summary.itemId);
     return { item, summary, index };
   });
 });
+const loadingHistory = computed(() => Boolean(store.spaceLoading[space.value.id]) && renderEntries.value.length === 0);
 function summaryOf(item: SpaceItem): SpaceIndexItem {
   const kind = item.kind;
   return { itemId: item.id, kind, seqStart: itemTimestamp(item), seqEnd: itemTimestamp(item), t: itemTimestamp(item), updatedAt: 0, botId: item.kind === "bot_run" ? item.botId : undefined, botName: item.kind === "bot_run" ? item.botName : undefined, shard: { path: "", size: 0, encoding: "", schemaVersion: 0, sealed: false } };
@@ -91,12 +99,71 @@ const isDedicatedLeaderSpace = computed(
   () => space.value.leaderMode === "agent" || (!space.value.leaderMode && Boolean(space.value.leaderAgentId)),
 );
 const membersLive = activeSpaceMembersLive;
+const pendingDispatches = activeSpacePendingDispatches;
+const queuedTasks = activeSpaceQueuedTasks;
 
 const leadMember = computed(() => membersLive.value.find((m) => m.isLead) ?? membersLive.value[0] ?? null);
 const runningMembers = computed(() =>
   membersLive.value.filter((m) => m.status === "running" || m.status === "connecting"),
 );
+const anyCancelling = computed(() => runningMembers.value.some((m) => Boolean(m.cancelling)));
 const anyRunning = computed(() => runningMembers.value.length > 0 || Boolean(transcriptState.value?.openRuns.length));
+const hasActiveWork = computed(
+  () => anyRunning.value || queuedTasks.value.length > 0 || pendingDispatches.value.length > 0,
+);
+const hasDraftContent = computed(() => Boolean(draft.value.trim()) || attachedFiles.value.length > 0);
+const queueExpanded = ref(true);
+const dispatchSelectedMap = ref<Record<string, Record<string, boolean>>>({});
+const dispatchBusyId = ref<string | null>(null);
+const interrupting = ref(false);
+
+watch(
+  pendingDispatches,
+  (list) => {
+    const next: Record<string, Record<string, boolean>> = {};
+    for (const pd of list) {
+      const prev = dispatchSelectedMap.value[pd.id] ?? {};
+      const sel: Record<string, boolean> = {};
+      for (const e of pd.entries) {
+        sel[e.runId] = prev[e.runId] !== undefined ? prev[e.runId] : true;
+      }
+      next[pd.id] = sel;
+    }
+    dispatchSelectedMap.value = next;
+  },
+  { immediate: true },
+);
+
+function selectedDispatchRunIds(dispatchId: string, entries: { runId?: string }[]): string[] {
+  const map = dispatchSelectedMap.value[dispatchId];
+  if (!map) return entries.map((e) => e.runId || "").filter(Boolean);
+  return entries.filter((e) => e.runId && map[e.runId] !== false).map((e) => e.runId!);
+}
+
+function toggleDispatchEntry(dispatchId: string, runId: string, checked: boolean) {
+  const cur = dispatchSelectedMap.value[dispatchId] ?? {};
+  dispatchSelectedMap.value = {
+    ...dispatchSelectedMap.value,
+    [dispatchId]: { ...cur, [runId]: checked },
+  };
+}
+
+function queueSourceLabel(source: string, dispatchedBy?: string): string {
+  switch (source) {
+    case "dispatch":
+      return dispatchedBy ? `${dispatchedBy} 派发` : "超管派发";
+    case "handoff":
+      return "任务移交";
+    case "interrupt":
+      return "紧急纠偏";
+    case "callback":
+      return "汇总回报";
+    case "summarize":
+      return "整理记忆";
+    default:
+      return "你的消息";
+  }
+}
 const artifactImageUrls = ref<Record<string, string>>({});
 const artifactImagePending = new Set<string>();
 
@@ -394,6 +461,7 @@ watch(
 // Reset transient UI state when switching space or session
 watch([() => space.value.id, sessionId], () => {
   following.value = true;
+  lastVisibleItemIds.value = [];
   mentionOpen.value = false;
   mentionRange.value = null;
   attachedFiles.value = [];
@@ -629,16 +697,75 @@ async function onStopBot(botId: string, botName: string) {
 
 async function onStopAll() {
   if (!sessionId.value) return;
+  const wasCancelling = anyCancelling.value;
   try {
     await cancelSpaceSession(space.value.id, sessionId.value);
-    message.success("已停止全部正在运行的成员");
+    message.success(wasCancelling ? "已强制终止卡住的成员会话" : "已发送停止信号（若未响应可再次点击强制终止）");
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   }
 }
 
+async function onApproveDispatch(dispatchId: string, entries: { runId?: string }[]) {
+  if (!sessionId.value || dispatchBusyId.value) return;
+  const runIds = selectedDispatchRunIds(dispatchId, entries);
+  if (runIds.length === 0) {
+    message.warning("请至少勾选 1 项要执行的任务，或点击「驳回」");
+    return;
+  }
+  dispatchBusyId.value = dispatchId;
+  try {
+    await approveSpaceDispatch(space.value.id, sessionId.value, dispatchId, runIds);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    dispatchBusyId.value = null;
+  }
+}
 
-async function doSend(msgFromSender?: string) {
+async function onRejectDispatch(dispatchId: string, withDraftReason = false) {
+  if (!sessionId.value || dispatchBusyId.value) return;
+  const reason = withDraftReason ? (senderRef.value?.getValue?.().value ?? draft.value).trim() : "";
+  if (withDraftReason && !reason) {
+    message.warning("请先在下方输入框填写修改方向或驳回意见");
+    return;
+  }
+  dispatchBusyId.value = dispatchId;
+  try {
+    if (withDraftReason) {
+      draft.value = "";
+      senderRef.value?.clear?.();
+    }
+    await rejectSpaceDispatch(space.value.id, sessionId.value, dispatchId, reason);
+  } catch (e) {
+    if (withDraftReason && reason) draft.value = reason;
+    message.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    dispatchBusyId.value = null;
+  }
+}
+
+async function onCancelQueued(botId: string, runId: string) {
+  if (!sessionId.value) return;
+  try {
+    await cancelSpaceQueuedTask(space.value.id, sessionId.value, botId, runId);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function onSteerQueued(botId: string, runId: string) {
+  if (!sessionId.value) return;
+  try {
+    await steerSpaceQueuedTask(space.value.id, sessionId.value, botId, runId);
+    message.success("已打断当前任务，准备立即执行该排队项");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function doSend(msgFromSender?: string, interrupt = false) {
+  if (interrupt && interrupting.value) return;
   const raw =
     typeof msgFromSender === "string"
       ? msgFromSender
@@ -655,24 +782,36 @@ async function doSend(msgFromSender?: string) {
   draft.value = "";
   senderRef.value?.clear?.();
   following.value = true;
+  if (interrupt) interrupting.value = true;
   try {
-    await sendSpace(space.value.id, store.activeSpaceSessionId ?? "", blocks);
+    if (interrupt) {
+      await interruptSpace(space.value.id, store.activeSpaceSessionId ?? "", blocks);
+    } else {
+      await sendSpace(space.value.id, store.activeSpaceSessionId ?? "", blocks);
+    }
   } catch (e) {
     // Restore draft if sending fails
     if (text) draft.value = text;
     if (files.length) attachedFiles.value = files;
     message.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    if (interrupt) interrupting.value = false;
   }
 }
 
 function onSenderSubmit(msgFromSender?: string) {
   if (mentionOpen.value) return;
-  void doSend(msgFromSender);
+  void doSend(msgFromSender, false);
 }
 
 function onSendClick() {
   mentionOpen.value = false;
-  void doSend();
+  void doSend(undefined, false);
+}
+
+function onInterruptSendClick() {
+  mentionOpen.value = false;
+  void doSend(undefined, true);
 }
 
 async function addFiles(fileList: FileList | File[] | null) {
@@ -1569,6 +1708,22 @@ async function confirmDelete() {
               </button>
             </Tooltip>
 
+            <!-- Dispatch Approval Mode Badge -->
+            <Tooltip
+              v-if="space.approveDispatch"
+              title="已开启「派发前需我确认」：超管派发任务前会暂停等你批准（点击前往设置）"
+              :mouse-enter-delay="0.35"
+            >
+              <button
+                type="button"
+                class="inline-flex items-center gap-[4px] h-[22px] px-[7px] rounded-[6px] border border-solid border-warn/35 bg-warn-soft text-[11px] fw-540 text-warn flex-none cursor-pointer transition-colors hover:opacity-85 no-drag"
+                @click="openSpaceDialog(space.id)"
+              >
+                <Icon icon="lucide:shield-check" :width="11.5" :height="11.5" class="flex-none" />
+                <span>派发审批</span>
+              </button>
+            </Tooltip>
+
             <!-- Topic Description -->
             <span
               v-if="space.description"
@@ -1691,7 +1846,7 @@ async function confirmDelete() {
             <div v-if="transcriptState?.error" class="px-3 py-1 text-center text-[11.5px] text-err">{{ transcriptState.error }}</div>
           </template>
           <template #default="{ item: itemId, index: idx }">
-            <template v-for="entry in [entryById.get(itemId)!]" :key="entry.summary.itemId">
+            <template v-for="entry in (entryById.get(itemId) ? [entryById.get(itemId)!] : [])" :key="entry.summary.itemId">
             <div v-if="!entry.item" class="py-2" aria-busy="true">
               <div v-if="entry.summary.kind === 'notice'" class="flex justify-center my-1.5 px-3">
                 <span class="xc-skel-bar h-[24px] w-[180px] rounded-full" />
@@ -2037,24 +2192,26 @@ async function confirmDelete() {
                       </template>
 
                       <!-- Subtle Streaming <dispatch> Notification Cue -->
-                      <div
-                        v-if="pendingDispatchNamesOf(item) !== null"
-                        class="mt-1.5 mb-1 inline-flex items-center gap-2 text-[12px] text-ink-3"
+                      <template
+                        v-for="pendingNames in (pendingDispatchNamesOf(item) !== null ? [pendingDispatchNamesOf(item)!] : [])"
+                        :key="'pending-dispatch'"
                       >
-                        <span class="inline-flex items-center gap-[3px] text-mention">
-                          <i class="xc-typing-dot" />
-                          <i class="xc-typing-dot" />
-                          <i class="xc-typing-dot" />
-                        </span>
-                        <span v-if="pendingDispatchNamesOf(item)!.length > 0">
-                          正在通知
-                          <span class="text-mention fw-540">
-                            {{ pendingDispatchNamesOf(item)!.map((n) => `@${n}`).join("、") }}
+                        <div class="mt-1.5 mb-1 inline-flex items-center gap-2 text-[12px] text-ink-3">
+                          <span class="inline-flex items-center gap-[3px] text-mention">
+                            <i class="xc-typing-dot" />
+                            <i class="xc-typing-dot" />
+                            <i class="xc-typing-dot" />
                           </span>
-                          接手任务…
-                        </span>
-                        <span v-else>正在通知成员接手任务…</span>
-                      </div>
+                          <span v-if="pendingNames.length > 0">
+                            正在通知
+                            <span class="text-mention fw-540">
+                              {{ pendingNames.map((n) => `@${n}`).join("、") }}
+                            </span>
+                            接手任务…
+                          </span>
+                          <span v-else>正在通知成员接手任务…</span>
+                        </div>
+                      </template>
 
                       <div
                         v-if="isRunStreaming(item) && !hasRunVisibleOutput(item)"
@@ -2190,6 +2347,141 @@ async function confirmDelete() {
       <!-- Slack-style Bottom Composer Area -->
       <div class="flex-none relative px-3 sm:px-4 pb-[max(12px,env(safe-area-inset-bottom))] pt-1 bg-transparent z-10">
         <div class="max-w-[960px] mx-auto relative">
+          <!-- Pending Dispatch Approval Deck -->
+          <div
+            v-if="pendingDispatches.length > 0"
+            class="mb-2 rounded-[11px] border border-solid border-warn/45 bg-surface-strong glass shadow-card p-3 flex flex-col gap-2.5"
+          >
+            <div
+              v-for="pd in pendingDispatches"
+              :key="pd.id"
+              class="flex flex-col gap-2"
+            >
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <div class="flex items-center gap-2 min-w-0">
+                  <span class="w-[22px] h-[22px] rounded-[6px] bg-modal border border-solid border-line grid place-items-center flex-none">
+                    <BotAvatar :avatar="botAvatarOf(pd.leaderBotId)" :name="pd.leaderName" :size="18" state="notifying" :halo="false" />
+                  </span>
+                  <span class="text-[12.5px] fw-600 text-ink truncate">
+                    {{ pd.leaderName }} 提议派发 {{ pd.entries.length }} 项任务
+                  </span>
+                  <span class="text-[11px] px-1.5 py-[1px] rounded-full bg-warn-soft text-warn fw-540 flex-none">
+                    待你确认
+                  </span>
+                </div>
+                <div class="flex items-center gap-1.5 flex-none flex-wrap">
+                  <button
+                    type="button"
+                    class="h-6 px-2.5 rounded-[6px] border border-solid border-ink-solid bg-ink-solid text-ink-inv text-[11.5px] fw-540 cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed"
+                    :disabled="dispatchBusyId === pd.id || selectedDispatchRunIds(pd.id, pd.entries).length === 0"
+                    @click="onApproveDispatch(pd.id, pd.entries)"
+                  >
+                    批准执行 ({{ selectedDispatchRunIds(pd.id, pd.entries).length }}/{{ pd.entries.length }})
+                  </button>
+                  <button
+                    v-if="hasDraftContent"
+                    type="button"
+                    class="h-6 px-2.5 rounded-[6px] border border-solid border-warn/45 bg-warn-soft text-warn text-[11.5px] fw-540 cursor-pointer transition-opacity hover:opacity-90 disabled:opacity-45"
+                    :disabled="dispatchBusyId === pd.id"
+                    @click="onRejectDispatch(pd.id, true)"
+                  >
+                    驳回并按下方意见重做
+                  </button>
+                  <button
+                    type="button"
+                    class="h-6 px-2 rounded-[6px] border border-solid border-line bg-transparent text-[11.5px] text-ink-3 cursor-pointer hover:bg-err-soft hover:text-err disabled:opacity-45"
+                    :disabled="dispatchBusyId === pd.id"
+                    @click="onRejectDispatch(pd.id, false)"
+                  >
+                    驳回
+                  </button>
+                </div>
+              </div>
+
+              <div class="flex flex-col gap-1.5 max-h-[180px] overflow-y-auto pr-0.5">
+                <label
+                  v-for="entry in pd.entries"
+                  :key="entry.runId"
+                  class="flex items-start gap-2 px-2.5 py-1.5 rounded-[8px] border border-solid border-line/80 bg-modal/85 cursor-pointer hover:border-line-strong transition-colors"
+                >
+                  <Checkbox
+                    class="mt-[2px]"
+                    :checked="dispatchSelectedMap[pd.id]?.[entry.runId] !== false"
+                    @change="(e) => toggleDispatchEntry(pd.id, entry.runId, Boolean(e.target.checked))"
+                  />
+                  <span class="w-[20px] h-[20px] rounded-[5px] bg-surface border border-solid border-line grid place-items-center flex-none mt-[1px]">
+                    <BotAvatar :avatar="botAvatarOf(entry.botId)" :name="entry.botName" :size="16" :halo="false" />
+                  </span>
+                  <div class="min-w-0 flex-1 flex flex-col gap-0.5">
+                    <span class="text-[12px] fw-580 text-ink">@{{ entry.botName }}</span>
+                    <span class="text-[11.5px] text-ink-2 leading-[1.45] break-words whitespace-pre-wrap">{{ entry.task }}</span>
+                  </div>
+                </label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Queued Tasks Deck (visible, revocable, steerable) -->
+          <div
+            v-if="queuedTasks.length > 0"
+            class="mb-2 rounded-[10px] border border-solid border-line-strong bg-surface/95 glass shadow-card overflow-hidden"
+          >
+            <button
+              type="button"
+              class="w-full px-3 py-1.5 border-0 bg-transparent flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-hover/60 transition-colors"
+              @click="queueExpanded = !queueExpanded"
+            >
+              <div class="flex items-center gap-1.5 text-[11.5px] fw-560 text-ink-2">
+                <Icon icon="lucide:list-ordered" :width="13" :height="13" class="text-ink-3" />
+                <span>排队中的任务 ({{ queuedTasks.length }})</span>
+              </div>
+              <Icon
+                :icon="queueExpanded ? 'lucide:chevron-down' : 'lucide:chevron-up'"
+                :width="13"
+                :height="13"
+                class="text-ink-3"
+              />
+            </button>
+            <div v-if="queueExpanded" class="px-2.5 pb-2 flex flex-col gap-1 max-h-[150px] overflow-y-auto">
+              <div
+                v-for="qt in queuedTasks"
+                :key="`${qt.botId}:${qt.runId}`"
+                class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-[7px] bg-modal/80 border border-solid border-line/70"
+              >
+                <div class="flex items-center gap-2 min-w-0 flex-1">
+                  <span class="w-[18px] h-[18px] rounded-[5px] bg-surface border border-solid border-line grid place-items-center flex-none">
+                    <BotAvatar :avatar="botAvatarOf(qt.botId)" :name="qt.botName" :size="15" :halo="false" />
+                  </span>
+                  <span class="text-[11.5px] fw-580 text-ink flex-none">@{{ qt.botName }}</span>
+                  <span class="text-[10.5px] px-1.5 py-[0.5px] rounded bg-hover text-ink-3 flex-none">
+                    {{ queueSourceLabel(qt.source, qt.dispatchedBy) }}
+                  </span>
+                  <span class="text-[11.5px] text-ink-2 truncate min-w-0">{{ qt.preview }}</span>
+                </div>
+                <div class="flex items-center gap-1 flex-none">
+                  <Tooltip title="打断该成员当前任务，立即执行此项" :mouse-enter-delay="0.3">
+                    <button
+                      type="button"
+                      class="h-[22px] px-2 rounded-[5px] border border-solid border-line-strong bg-transparent text-[11px] text-ink-2 cursor-pointer hover:bg-hover hover:text-ink transition-colors"
+                      @click="onSteerQueued(qt.botId, qt.runId)"
+                    >
+                      插队
+                    </button>
+                  </Tooltip>
+                  <Tooltip title="取消此排队任务" :mouse-enter-delay="0.3">
+                    <button
+                      type="button"
+                      class="h-[22px] px-1.5 rounded-[5px] border border-solid border-transparent bg-transparent text-[11px] text-ink-3 cursor-pointer hover:bg-err-soft hover:text-err transition-colors"
+                      @click="onCancelQueued(qt.botId, qt.runId)"
+                    >
+                      取消
+                    </button>
+                  </Tooltip>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- Pending Permission Requests Deck -->
           <div
             v-if="pendingPerms.length > 0"
@@ -2406,26 +2698,78 @@ async function confirmDelete() {
 
                   <span class="flex-1" />
 
-                  <div class="inline-flex items-center gap-[5px] flex-none">
-                    <Tooltip v-if="anyRunning && !draft.trim() && attachedFiles.length === 0" title="停止全部正在运行的成员" :mouse-enter-delay="0.3">
+                  <div class="inline-flex items-center gap-[6px] flex-none">
+                    <!-- Persistent Stop / Force-Kill Button whenever anything is running or queued -->
+                    <Tooltip
+                      v-if="anyRunning || queuedTasks.length > 0"
+                      :title="anyCancelling ? '仍在停止中，再次点击将强制终止卡住的会话' : '停止全部正在运行与排队的成员（再次点击可强停）'"
+                      :mouse-enter-delay="0.25"
+                    >
                       <button
                         type="button"
-                        class="w-[30px] h-[30px] rounded-full border-0 p-0 bg-ink-solid text-ink-inv inline-grid place-items-center cursor-pointer flex-none transition-all duration-140 ease-xc hover:scale-[1.04] active:scale-[0.96]"
-                        aria-label="停止全部"
+                        class="h-[30px] rounded-full border border-solid inline-flex items-center justify-center gap-1.5 cursor-pointer flex-none transition-all duration-140 ease-xc hover:scale-[1.03] active:scale-[0.97]"
+                        :class="
+                          anyCancelling
+                            ? 'px-2.5 border-err/45 bg-err-soft text-err text-[11.5px] fw-560'
+                            : hasDraftContent
+                              ? 'px-2.5 border-line-strong bg-hover text-ink text-[11.5px] fw-540 hover:bg-err-soft hover:border-err/35 hover:text-err'
+                              : 'w-[30px] p-0 border-transparent bg-ink-solid text-ink-inv'
+                        "
+                        :aria-label="anyCancelling ? '强制停止' : '停止全部'"
                         @click="onStopAll"
                       >
-                        <span class="w-[9px] h-[9px] rounded-[2px] bg-ink-inv" />
+                        <span
+                          class="w-[8.5px] h-[8.5px] rounded-[2px] flex-none"
+                          :class="anyCancelling ? 'bg-err' : hasDraftContent ? 'bg-current' : 'bg-ink-inv'"
+                        />
+                        <span v-if="anyCancelling">强制停止</span>
+                        <span v-else-if="hasDraftContent">停止</span>
                       </button>
                     </Tooltip>
-                    <Tooltip v-else :title="sendKey === 'enter' ? '发送 (Enter)' : `发送 (${isMac ? '⌘' : 'Ctrl'}↵)`" :mouse-enter-delay="0.3">
+
+                    <!-- Steer / Interrupt-and-Send when active work exists and user typed a correction -->
+                    <Tooltip
+                      v-if="hasActiveWork && hasDraftContent"
+                      title="立即打断当前所有错误执行、派发与排队，马上按你的最新指示处理"
+                      :mouse-enter-delay="0.25"
+                    >
                       <button
                         type="button"
-                        class="w-[30px] h-[30px] rounded-full border-0 p-0 bg-ink-solid text-ink-inv inline-grid place-items-center cursor-pointer flex-none transition-all duration-140 ease-xc hover:not-disabled:scale-[1.04] active:not-disabled:scale-[0.96] disabled:bg-hover disabled:text-ink-3 disabled:cursor-not-allowed disabled:opacity-65"
-                        aria-label="发送"
-                        :disabled="!draft.trim() && attachedFiles.length === 0"
+                        class="h-[30px] px-3 rounded-full border-0 bg-ink-solid text-ink-inv text-[12px] fw-560 inline-flex items-center gap-1.5 cursor-pointer flex-none transition-all duration-140 ease-xc hover:opacity-90 active:scale-[0.97] disabled:opacity-50"
+                        :disabled="interrupting"
+                        @click="onInterruptSendClick"
+                      >
+                        <Icon icon="lucide:zap" :width="13" :height="13" class="flex-none" />
+                        <span>{{ interrupting ? "打断中…" : "打断并发送" }}</span>
+                      </button>
+                    </Tooltip>
+
+                    <!-- Queue Send (when busy) or Normal Send (when idle) -->
+                    <Tooltip
+                      v-if="!anyRunning || hasDraftContent"
+                      :title="
+                        hasActiveWork && hasDraftContent
+                          ? `不打断当前执行，排队发送 (${sendKey === 'enter' ? 'Enter' : `${isMac ? '⌘' : 'Ctrl'}↵`})`
+                          : sendKey === 'enter'
+                            ? '发送 (Enter)'
+                            : `发送 (${isMac ? '⌘' : 'Ctrl'}↵)`
+                      "
+                      :mouse-enter-delay="0.3"
+                    >
+                      <button
+                        type="button"
+                        class="h-[30px] rounded-full border border-solid inline-flex items-center justify-center gap-1 cursor-pointer flex-none transition-all duration-140 ease-xc hover:not-disabled:scale-[1.03] active:not-disabled:scale-[0.97] disabled:bg-hover disabled:text-ink-3 disabled:border-transparent disabled:cursor-not-allowed disabled:opacity-65"
+                        :class="
+                          hasActiveWork && hasDraftContent
+                            ? 'px-2.5 border-line-strong bg-modal text-ink-2 text-[11.5px] fw-540 hover:bg-hover hover:text-ink'
+                            : 'w-[30px] p-0 border-transparent bg-ink-solid text-ink-inv'
+                        "
+                        :aria-label="hasActiveWork && hasDraftContent ? '排队发送' : '发送'"
+                        :disabled="!hasDraftContent"
                         @click="onSendClick"
                       >
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="w-[14px] h-[14px]">
+                        <span v-if="hasActiveWork && hasDraftContent">排队</span>
+                        <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" class="w-[14px] h-[14px]">
                           <line x1="12" y1="19" x2="12" y2="5" />
                           <polyline points="5 12 12 5 19 12" />
                         </svg>

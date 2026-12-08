@@ -608,6 +608,7 @@ function presenceDotClass(m: SpaceMemberLive): string {
 }
 
 function statusText(m: SpaceMemberLive): string {
+  if (m.cancelling) return "停止中…";
   if (m.pending && m.pending > 0) return "待确认权限";
   switch (m.status) {
     case "running":
@@ -624,6 +625,7 @@ function statusText(m: SpaceMemberLive): string {
 }
 
 function statusTone(m: SpaceMemberLive): string {
+  if (m.cancelling) return "text-err";
   if (m.pending && m.pending > 0) return "text-warn";
   if (m.status === "running" || m.status === "connecting") return "text-ok";
   if (m.status === "error") return "text-err";

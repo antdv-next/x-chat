@@ -136,6 +136,15 @@ export const api = {
   getSpaceArtifact: (id: string, sessionId: string, artifactId: string) =>
     call<SpaceArtifact>("GetSpaceArtifact", id, sessionId, artifactId),
   sendSpace: (id: string, sessionId: string, blocks: Block[]) => call<void>("SendSpace", id, sessionId, blocks),
+  interruptSpace: (id: string, sessionId: string, blocks: Block[]) => call<void>("InterruptSpace", id, sessionId, blocks),
+  approveSpaceDispatch: (id: string, sessionId: string, dispatchId: string, runIds: string[] = []) =>
+    call<void>("ApproveSpaceDispatch", id, sessionId, dispatchId, runIds),
+  rejectSpaceDispatch: (id: string, sessionId: string, dispatchId: string, reason = "") =>
+    call<void>("RejectSpaceDispatch", id, sessionId, dispatchId, reason),
+  cancelSpaceQueuedTask: (id: string, sessionId: string, botId: string, runId: string) =>
+    call<void>("CancelSpaceQueuedTask", id, sessionId, botId, runId),
+  steerSpaceQueuedTask: (id: string, sessionId: string, botId: string, runId: string) =>
+    call<void>("SteerSpaceQueuedTask", id, sessionId, botId, runId),
   cancelSpaceSession: (id: string, sessionId: string) => call<void>("CancelSpaceSession", id, sessionId),
   cancelSpaceBot: (id: string, sessionId: string, botId: string) => call<void>("CancelSpaceBot", id, sessionId, botId),
   respondSpace: (id: string, sessionId: string, botId: string, requestId: string, optionId: string) =>

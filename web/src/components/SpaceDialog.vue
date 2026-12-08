@@ -7,7 +7,7 @@ import {
   SyncOutlined,
 } from "@antdv-next/icons";
 import { Icon } from "@iconify/vue";
-import { Button, Input, Modal, Popover, Select, Tooltip, message } from "antdv-next";
+import { Button, Input, Modal, Popover, Select, Switch, Tooltip, message } from "antdv-next";
 import { computed, ref, watch } from "vue";
 import { api, inApp } from "../api";
 import { randomBotAvatar, resolveBotAvatar } from "../botAvatar";
@@ -69,6 +69,7 @@ const memberBotIds = ref<string[]>([]);
 const memberOverrides = ref<Record<string, SpaceMemberOverride>>({});
 const leadBotId = ref("");
 const permPolicy = ref<PermPolicy>("inherit");
+const approveDispatch = ref(false);
 
 const avatarPickerOpen = ref(false);
 const previewAvatarRef = ref<InstanceType<typeof BotAvatar> | null>(null);
@@ -399,6 +400,7 @@ watch(
       memberOverrides.value = cloneMemberOverrides(sp.memberOverrides);
       leadBotId.value = sp.leadBotId || memberBotIds.value[0] || "";
       permPolicy.value = sp.autoAllow == null ? "inherit" : sp.autoAllow ? "allow" : "ask";
+      approveDispatch.value = Boolean(sp.approveDispatch);
       if (leaderMode.value === "agent" && leaderAgentId.value) {
         void probeModels(leaderAgentId.value, sp.cwd || "");
       }
@@ -420,6 +422,7 @@ watch(
       memberOverrides.value = {};
       leadBotId.value = "";
       permPolicy.value = "inherit";
+      approveDispatch.value = false;
       if (leaderAgentId.value) {
         void probeModels(leaderAgentId.value, "");
       }
@@ -572,6 +575,7 @@ async function submit() {
     memberBotIds: [...memberBotIds.value],
     memberOverrides: Object.keys(cleanedOverrides).length ? cleanedOverrides : undefined,
     autoAllow: permPolicy.value === "inherit" ? null : permPolicy.value === "allow",
+    approveDispatch: approveDispatch.value,
   };
   saving.value = true;
   try {
@@ -955,6 +959,20 @@ async function submit() {
                     {{ opt.label }}
                   </button>
                 </div>
+              </div>
+
+              <div class="h-[1px] bg-line/70 flex-none" />
+
+              <div class="flex items-center justify-between gap-3">
+                <div class="flex flex-col gap-0.5 min-w-0">
+                  <span class="text-[12px] fw-560 text-ink-2">派发前需我确认</span>
+                  <span class="text-[11px] text-ink-3">超管制定任务派发方案后先暂停，等你勾选批准或驳回再唤醒成员</span>
+                </div>
+                <Switch
+                  size="small"
+                  :checked="approveDispatch"
+                  @change="(checked) => (approveDispatch = Boolean(checked))"
+                />
               </div>
             </template>
 

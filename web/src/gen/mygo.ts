@@ -488,6 +488,8 @@ export interface Space {
   memberOverrides?: Record<string, SpaceMemberOverride>;
   /** nil = inherit per-bot/global, true/false = space override */
   autoAllow?: boolean;
+  /** require user confirmation before Leader dispatches workers */
+  approveDispatch?: boolean;
   createdAt: number;
   updatedAt: number;
   pinned?: boolean;
@@ -608,6 +610,7 @@ export interface SpaceInput {
   memberBotIds: string[];
   memberOverrides?: Record<string, SpaceMemberOverride>;
   autoAllow?: boolean;
+  approveDispatch?: boolean;
 }
 
 /** SpaceMemberOverride lets a space customize a member bot's model and/or thinking effort independently. */
@@ -863,6 +866,11 @@ export const Host = {
   cancelAgentInstall: bind<[string], void>("Host.CancelAgentInstall", (agentID: string) => [agentID]),
   /** CancelSpaceBot stops a single running bot inside one space session. */
   cancelSpaceBot: bind<[string, string, string], void>("Host.CancelSpaceBot", (id: string, sessionID: string, botID: string) => [id, sessionID, botID]),
+  cancelSpaceQueuedTask: bind<[string, string, string, string], void>("Host.CancelSpaceQueuedTask", (id: string, sessionID: string, botID: string, runID: string) => [id, sessionID, botID, runID]),
+  steerSpaceQueuedTask: bind<[string, string, string, string], void>("Host.SteerSpaceQueuedTask", (id: string, sessionID: string, botID: string, runID: string) => [id, sessionID, botID, runID]),
+  interruptSpace: bind<[string, string, Record<string, unknown>[]], void>("Host.InterruptSpace", (id: string, sessionID: string, blocks: Record<string, unknown>[]) => [id, sessionID, blocks]),
+  approveSpaceDispatch: bind<[string, string, string, string[]], void>("Host.ApproveSpaceDispatch", (id: string, sessionID: string, dispatchID: string, runIDs: string[]) => [id, sessionID, dispatchID, runIDs]),
+  rejectSpaceDispatch: bind<[string, string, string, string], void>("Host.RejectSpaceDispatch", (id: string, sessionID: string, dispatchID: string, reason: string) => [id, sessionID, dispatchID, reason]),
   /**
    * CancelSpaceSession stops all running bots in one space session and cancels
    * its pending Lead callbacks.

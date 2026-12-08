@@ -8,6 +8,13 @@ export interface VirtualRow<T> {
   height: number;
 }
 
+/** Clamps a virtual scroller offset to the valid scroll range for the current total height. */
+export function clampVirtualScrollTop(total: number, viewportHeight: number, scrollTop: number): number {
+  const maxTop = Math.max(0, total - Math.max(1, viewportHeight));
+  if (!Number.isFinite(scrollTop) || scrollTop <= 0) return 0;
+  return Math.min(scrollTop, maxTop);
+}
+
 /** Prefix-sum window over measured/estimated variable heights. */
 export function virtualRows<T>(
   items: T[],

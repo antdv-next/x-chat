@@ -798,6 +798,36 @@ func (a *API) SendSpace(ctx context.Context, id, sessionID string, blocks []Bloc
 	return a.h.sendSpaceMessage(context.WithoutCancel(ctx), id, sessionID, blocks)
 }
 
+// InterruptSpace aborts the current orchestration, running bots, pending
+// dispatches and queued tasks in one space session, then immediately sends the
+// user's steering message as a high-priority override.
+func (a *API) InterruptSpace(ctx context.Context, id, sessionID string, blocks []Block) error {
+	return a.h.interruptSpaceMessage(context.WithoutCancel(ctx), id, sessionID, blocks)
+}
+
+// ApproveSpaceDispatch approves a pending Leader dispatch proposal (all entries
+// when runIDs is empty, or only the selected runIDs) and launches the workers.
+func (a *API) ApproveSpaceDispatch(ctx context.Context, id, sessionID, dispatchID string, runIDs []string) error {
+	return a.h.approveSpaceDispatch(context.WithoutCancel(ctx), id, sessionID, dispatchID, runIDs)
+}
+
+// RejectSpaceDispatch discards a pending Leader dispatch proposal and, when
+// reason is non-empty, sends it back to the Leader as steering feedback.
+func (a *API) RejectSpaceDispatch(ctx context.Context, id, sessionID, dispatchID, reason string) error {
+	return a.h.rejectSpaceDispatch(context.WithoutCancel(ctx), id, sessionID, dispatchID, reason)
+}
+
+// CancelSpaceQueuedTask removes a single pending invoke from a member's queue.
+func (a *API) CancelSpaceQueuedTask(ctx context.Context, id, sessionID, botID, runID string) error {
+	return a.h.cancelSpaceQueuedTask(context.WithoutCancel(ctx), id, sessionID, botID, runID)
+}
+
+// SteerSpaceQueuedTask moves a queued invoke to the front of a member's queue
+// and interrupts its current run so the queued task executes immediately.
+func (a *API) SteerSpaceQueuedTask(ctx context.Context, id, sessionID, botID, runID string) error {
+	return a.h.steerSpaceQueuedTask(context.WithoutCancel(ctx), id, sessionID, botID, runID)
+}
+
 // CancelSpaceSession stops all running bots in one space session and cancels
 // its pending Lead callbacks.
 func (a *API) CancelSpaceSession(ctx context.Context, id, sessionID string) error {

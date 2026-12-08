@@ -59,6 +59,7 @@ export interface Space {
   memberBotIds: string[];
   memberOverrides?: Record<string, SpaceMemberOverride>;
   autoAllow?: boolean | null;
+  approveDispatch?: boolean;
   createdAt: number;
   updatedAt: number;
   pinned?: boolean;
@@ -96,6 +97,7 @@ export interface SpaceInput {
   memberBotIds: string[];
   memberOverrides?: Record<string, SpaceMemberOverride>;
   autoAllow?: boolean | null;
+  approveDispatch?: boolean;
 }
 
 export interface SpaceFiles {
@@ -124,6 +126,25 @@ export interface SpaceMemberLive {
   pending?: number;
   queued?: number;
   activeRunId?: string;
+  cancelling?: boolean;
+}
+
+export interface SpacePendingDispatch {
+  id: string;
+  leaderBotId: string;
+  leaderName: string;
+  createdAt: number;
+  entries: (SpaceDispatchEntry & { runId: string })[];
+}
+
+export interface SpaceQueuedTask {
+  runId: string;
+  botId: string;
+  botName: string;
+  source: string;
+  preview: string;
+  dispatchedBy?: string;
+  position: number;
 }
 
 export interface SpaceMention {
@@ -306,6 +327,8 @@ export interface SpaceDetail {
   sessions: SpaceSession[];
   events?: SpaceEvent[] | null;
   members: SpaceMemberLive[];
+  pendingDispatches?: SpacePendingDispatch[];
+  queuedTasks?: SpaceQueuedTask[];
   manifest?: SpaceSessionManifest | null;
   indexPage?: SpaceIndexPage | null;
   items?: SpaceIndexItem[];
@@ -781,7 +804,14 @@ export type Push =
   | { kind: "term_exit"; termExit: TermExit }
   | { kind: "space_events"; spaceId: string; sessionId?: string; events: SpaceEvent[]; latestSeq?: number }
   | { kind: "space_meta"; spaceId: string; space: Space }
-  | { kind: "space_live"; spaceId: string; sessionId?: string; spaceMembers: SpaceMemberLive[] }
+  | {
+      kind: "space_live";
+      spaceId: string;
+      sessionId?: string;
+      spaceMembers: SpaceMemberLive[];
+      spacePendingDispatches?: SpacePendingDispatch[];
+      spaceQueuedTasks?: SpaceQueuedTask[];
+    }
   | { kind: "space_done"; spaceId: string; sessionId?: string; spaceDone: SpaceSessionDone }
   | { kind: "space_session_removed"; spaceId: string; sessionId: string }
   | { kind: "space_removed"; spaceId: string }
