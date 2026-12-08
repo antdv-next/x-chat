@@ -56,7 +56,9 @@ const selectedId = ref<string | null>(null);
 const draft = ref<Bot | null>(null);
 const draftSoul = ref("");
 const draftMemory = ref("");
-const origSnapshot = ref("");
+const origDraftJson = ref("");
+const origSoul = ref("");
+const origMemory = ref("");
 const avatarPickerOpen = ref(false);
 const previewAvatarRef = ref<InstanceType<typeof BotAvatar> | null>(null);
 const botFiles = ref<BotFiles | null>(null);
@@ -99,17 +101,13 @@ function pickDefaultAgentId(): string {
   );
 }
 
-function makeSnapshot(): string {
-  return JSON.stringify({
-    draft: draft.value,
-    soul: draftSoul.value,
-    memory: draftMemory.value,
-  });
-}
-
 const isDirty = computed(() => {
   if (creating.value || !draft.value) return false;
-  return makeSnapshot() !== origSnapshot.value;
+  return (
+    JSON.stringify(draft.value) !== origDraftJson.value ||
+    draftSoul.value !== origSoul.value ||
+    draftMemory.value !== origMemory.value
+  );
 });
 
 function guardUnsaved(onProceed: () => void) {
@@ -161,17 +159,21 @@ watch(enabledAgents, () => {
 
 watch(
   () => draft.value?.agentId,
-  (agentId, prev) => {
+  (agentId) => {
     if (!props.open || !agentId) return;
-    if (prev && prev !== agentId && draft.value) {
-      draft.value.modelConfigId = "";
-      draft.value.modelValue = "";
-      draft.value.thoughtConfigId = "";
-      draft.value.thoughtValue = "";
-    }
     void probeModels(agentId, "");
   },
 );
+
+function onSelectAgent(agentId: string) {
+  if (!draft.value || draft.value.agentId === agentId) return;
+  draft.value.agentId = agentId;
+  draft.value.modelConfigId = "";
+  draft.value.modelValue = "";
+  draft.value.thoughtConfigId = "";
+  draft.value.thoughtValue = "";
+  void probeModels(agentId, "");
+}
 
 const draftAvatarSummary = computed(() => {
   if (!draft.value) return "";
@@ -256,15 +258,33 @@ function flattenModelOptions(agentId: string): {
 }
 
 const modelMeta = computed(() => (draft.value?.agentId ? flattenModelOptions(draft.value.agentId) : { configId: "", options: [] }));
-const modelSelectOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
-  ...modelMeta.value.options,
-]);
+const modelSelectOptions = computed(() => {
+  const opts = [
+    { value: "", label: "跟随 Agent 默认模型", credit: null as string | null },
+    ...modelMeta.value.options,
+  ];
+  const cur = draft.value?.modelValue ?? "";
+  if (cur && !opts.some((o) => o.value === cur)) {
+    opts.push({
+      value: cur,
+      label: draft.value?.agentId ? resolveModelLabel(store.cachedModels[draft.value.agentId], cur) : cur,
+      credit: null,
+    });
+  }
+  return opts;
+});
 const thoughtConfigOpt = computed(() => (draft.value?.agentId ? store.cachedThoughts[draft.value.agentId] ?? null : null));
-const thoughtSelectOptions = computed(() => [
-  { value: "", label: "跟随 Agent 默认" },
-  ...flattenThoughtOptions(thoughtConfigOpt.value),
-]);
+const thoughtSelectOptions = computed(() => {
+  const opts = [
+    { value: "", label: "跟随 Agent 默认" },
+    ...flattenThoughtOptions(thoughtConfigOpt.value),
+  ];
+  const cur = draft.value?.thoughtValue ?? "";
+  if (cur && !opts.some((o) => o.value === cur)) {
+    opts.push({ value: cur, label: resolveThoughtLabel(thoughtConfigOpt.value, cur) });
+  }
+  return opts;
+});
 const probingCurrentModel = computed(() => Boolean(draft.value?.agentId && store.probingModels[draft.value.agentId]));
 
 async function onRefreshModels() {
@@ -361,7 +381,9 @@ function startCreate(fromList = false) {
   draftSoul.value = "";
   draftMemory.value = DEFAULT_MEMORY;
   botFiles.value = null;
-  origSnapshot.value = "";
+  origDraftJson.value = "";
+  origSoul.value = "";
+  origMemory.value = "";
   if (agentId) void probeModels(agentId, "");
 }
 
@@ -383,7 +405,9 @@ async function selectBot(bot: Bot, initialTab: EditDocTab = "soul") {
   draftSoul.value = "";
   draftMemory.value = "";
   editDocTab.value = initialTab;
-  origSnapshot.value = makeSnapshot();
+  origDraftJson.value = JSON.stringify(draft.value);
+  origSoul.value = "";
+  origMemory.value = "";
   if (bot.agentId) void probeModels(bot.agentId, "");
   await reloadBotFiles(bot.id);
 }
@@ -394,10 +418,13 @@ async function reloadBotFiles(botId: string) {
   try {
     const f = await api.getBotFiles(botId);
     if (selectedId.value !== botId || creating.value) return;
+    const soulClean = draftSoul.value === origSoul.value;
+    const memClean = draftMemory.value === origMemory.value;
     botFiles.value = f;
-    draftSoul.value = f.soul;
-    draftMemory.value = f.memory;
-    origSnapshot.value = makeSnapshot();
+    origSoul.value = f.soul;
+    origMemory.value = f.memory;
+    if (soulClean) draftSoul.value = f.soul;
+    if (memClean) draftMemory.value = f.memory;
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   } finally {
@@ -494,7 +521,9 @@ async function saveDraft(openAfterCreate = false): Promise<boolean> {
       botFiles.value = savedFiles;
       draftSoul.value = savedFiles.soul;
       draftMemory.value = savedFiles.memory;
-      origSnapshot.value = makeSnapshot();
+      origDraftJson.value = JSON.stringify(draft.value);
+      origSoul.value = savedFiles.soul;
+      origMemory.value = savedFiles.memory;
     }
 
     message.success(isNew ? `Bot「${name}」已创建` : "已保存");
@@ -845,7 +874,7 @@ async function revealBotDir() {
                       ? 'border-line bg-modal/60 text-ink-2 hover:border-line-strong hover:text-ink'
                       : 'border-dashed border-line bg-transparent text-ink-3 opacity-60 hover:opacity-100'
                 "
-                @click="draft.agentId = a.id"
+                @click="onSelectAgent(a.id)"
               >
                 <ProviderIcon :id="a.id" :name="a.name" :size="14" />
                 <span>{{ a.name }}</span>

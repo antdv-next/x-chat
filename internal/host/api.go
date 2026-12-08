@@ -713,6 +713,11 @@ func (a *API) UpdateSpace(id string, in SpaceInput) (Space, error) {
 	return a.h.updateSpace(id, in)
 }
 
+// SetSpaceCwd binds, switches, or clears (empty string) a space's external working directory.
+func (a *API) SetSpaceCwd(id, cwd string) (Space, error) {
+	return a.h.setSpaceCwd(id, cwd)
+}
+
 // DeleteSpace deletes a space, closes its member sessions, and removes its directory.
 func (a *API) DeleteSpace(id string) error {
 	return a.h.deleteSpace(id)

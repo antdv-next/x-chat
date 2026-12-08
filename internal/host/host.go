@@ -533,19 +533,37 @@ func (h *Host) rememberDir(dir, agentID string) {
 	h.settingsMu.Lock()
 	s := h.settings
 	if dir != "" {
-		dirs := []string{dir}
-		for _, d := range s.RecentDirs {
-			if d != "" && d != dir && len(dirs) < 8 {
-				dirs = append(dirs, d)
-			}
-		}
-		s.RecentDirs = dirs
+		s.RecentDirs = prependRecentDir(s.RecentDirs, dir)
 	}
 	s.DefaultAgent = agentID
 	h.settings = s
 	h.settingsMu.Unlock()
 	_ = saveSettings(h.opts.DataDir, s)
 	h.opts.Push(Push{Kind: "settings", Settings: &s})
+}
+
+func (h *Host) rememberRecentDir(dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	h.settingsMu.Lock()
+	s := h.settings
+	s.RecentDirs = prependRecentDir(s.RecentDirs, dir)
+	h.settings = s
+	h.settingsMu.Unlock()
+	_ = saveSettings(h.opts.DataDir, s)
+	h.opts.Push(Push{Kind: "settings", Settings: &s})
+}
+
+func prependRecentDir(existing []string, dir string) []string {
+	dirs := []string{dir}
+	for _, d := range existing {
+		if d != "" && d != dir && len(dirs) < 8 {
+			dirs = append(dirs, d)
+		}
+	}
+	return dirs
 }
 
 // connect makes sure the conversation has a live agent session.

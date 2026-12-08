@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {
   DeleteOutlined,
+  FolderOpenOutlined,
   MenuUnfoldOutlined,
   MoreOutlined,
   PushpinFilled,
@@ -38,6 +39,7 @@ import {
   respondSpace,
   selectSpace,
   sendSpace,
+  setSpaceCwd,
   store,
 } from "../store";
 import { spaceMarkdownKey, type SpaceDispatchRunState, type SpaceMentionInfo } from "../theme-keys";
@@ -54,6 +56,7 @@ import {
 import type { Block, PermissionOption, SpaceIndexItem, SpaceMention } from "../types";
 import AsyncSkeleton from "./AsyncSkeleton.vue";
 import BotAvatar from "./BotAvatar.vue";
+import FolderPicker from "./FolderPicker.vue";
 import PlanCard from "./PlanCard.vue";
 import SpaceDispatchBar from "./SpaceDispatchBar.vue";
 import SpaceTranscriptScroller from "./SpaceTranscriptScroller.vue";
@@ -1355,6 +1358,66 @@ function splitMentionParts(text: string, mentions?: SpaceMention[]): MentionPart
   return out;
 }
 
+const folderOpen = ref(false);
+
+const shortSpaceCwd = computed(() => {
+  const p = space.value.cwd?.trim() || "";
+  if (!p) return "";
+  const norm = p.replace(/\\/g, "/").replace(/\/+$/, "");
+  return norm.split("/").filter(Boolean).pop() || p;
+});
+
+async function onPickSpaceCwd(picked: string) {
+  const next = picked.trim();
+  if (next === (space.value.cwd ?? "").trim()) return;
+  try {
+    await setSpaceCwd(space.value.id, next);
+    message.success(next ? "工作目录已更新" : "已恢复使用空间独立工作区");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function revealSpaceCwd() {
+  const p = space.value.cwd?.trim() || space.value.workspaceDir?.trim() || "";
+  if (!p) return;
+  try {
+    await api.reveal(p);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+const cwdMenu = computed(() => ({
+  items: [
+    {
+      key: "change",
+      label: "更换工作目录…",
+      icon: h(FolderOpenOutlined),
+    },
+    ...(inApp
+      ? [
+          {
+            key: "reveal",
+            label: "在文件夹中显示",
+            icon: h(Icon, { icon: "lucide:external-link", width: 13, height: 13 }),
+          },
+        ]
+      : []),
+    { type: "divider" as const },
+    {
+      key: "clear",
+      label: "解除绑定（恢复独立工作区）",
+      icon: h(Icon, { icon: "lucide:unlink", width: 13, height: 13 }),
+    },
+  ],
+  onClick: ({ key }: { key: string }) => {
+    if (key === "change") folderOpen.value = true;
+    if (key === "reveal") void revealSpaceCwd();
+    if (key === "clear") void onPickSpaceCwd("");
+  },
+}));
+
 const moreMenu = computed(() => ({
   items: [
     {
@@ -1406,7 +1469,8 @@ async function copyDiagnostics() {
   lines.push(`# 协作空间诊断 ${new Date().toLocaleString("zh-CN", { hour12: false })}`);
   lines.push(`空间: ${space.value.name} (${space.value.id})`);
   lines.push(`Leader模式: ${space.value.leaderMode || "bot"} · Lead: ${leadMember.value?.botName ?? "-"}`);
-  lines.push(`工作目录: ${space.value.cwd || space.value.dir || "-"}`);
+  lines.push(`工作目录: ${space.value.cwd || space.value.workspaceDir || space.value.dir || "-"}${space.value.cwd ? " (已绑定项目)" : " (空间独立工作区)"}`);
+  lines.push(`空间资料目录: ${space.value.dir || "-"}`);
   lines.push("");
   lines.push("## 成员实时状态");
   for (const m of membersLive.value) {
@@ -1482,7 +1546,28 @@ async function confirmDelete() {
               <span class="truncate">{{ space.name }}</span>
             </button>
 
-
+            <!-- Bound Project Working Directory Chip -->
+            <Dropdown v-if="space.cwd" :menu="cwdMenu" :trigger="['click']" placement="bottomLeft">
+              <Tooltip :title="`绑定工作目录：${space.cwd}`" :mouse-enter-delay="0.4">
+                <button
+                  type="button"
+                  class="xc-cwd-chip inline-flex items-center gap-[5px] h-[22px] px-[7px] rounded-[6px] border-0 bg-transparent text-[11px] text-ink-3 max-w-[200px] min-w-0 flex-[0_1_auto] cursor-pointer font-mono transition-colors duration-140 hover:bg-hover hover:text-ink-2 no-drag"
+                >
+                  <FolderOpenOutlined class="flex-none" />
+                  <span class="xc-cwd-text truncate">{{ shortSpaceCwd }}</span>
+                </button>
+              </Tooltip>
+            </Dropdown>
+            <Tooltip v-else title="当前使用空间独立工作区，点击绑定本地项目目录" :mouse-enter-delay="0.4">
+              <button
+                type="button"
+                class="inline-flex items-center gap-[4px] h-[22px] px-[7px] rounded-[6px] border border-dashed border-line bg-transparent text-[11px] text-ink-3 flex-none cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line-strong hover:text-ink-2 no-drag"
+                @click="folderOpen = true"
+              >
+                <FolderOpenOutlined class="text-[11px] flex-none" />
+                <span>绑定目录</span>
+              </button>
+            </Tooltip>
 
             <!-- Topic Description -->
             <span
@@ -2371,9 +2456,14 @@ async function confirmDelete() {
       @cancel="deleteOpen = false"
     >
       <p class="m-0 text-[13px] text-ink-2">
-        将删除「{{ space.name }}」的全部聊天记录与空间目录（SOUL.md / MEMORY.md / ROSTER.md）。
+        将删除「{{ space.name }}」的全部聊天记录与空间资料目录（SOUL.md / MEMORY.md / ROSTER.md）<template v-if="!space.cwd">，以及空间独立工作区（workspace/）中的全部文件</template>。
+      </p>
+      <p v-if="space.cwd" class="m-0 mt-2 text-[12px] text-ink-3">
+        已绑定的项目目录 <code class="font-mono text-ink-2">{{ space.cwd }}</code> 不会被删除。
       </p>
     </Modal>
+
+    <FolderPicker v-model:open="folderOpen" :path="space.cwd || ''" @pick="onPickSpaceCwd" />
 
   </div>
 </template>

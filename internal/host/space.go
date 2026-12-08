@@ -165,6 +165,7 @@ func openSpaceStore(dir string) (*spaceStore, error) {
 			for _, sp := range list {
 				if sp != nil && sp.ID != "" {
 					sp.Dir = filepath.Join(dir, "spaces", sp.ID)
+					sp.WorkspaceDir = ""
 					sp.Status = "idle"
 					sp.RunningBotIDs = nil
 					sp.Pending = 0
@@ -820,6 +821,7 @@ func (s *spaceStore) flushPending(gen uint64) {
 			list := make([]*Space, 0, len(s.spaces))
 			for _, sp := range s.spaces {
 				cp := cloneSpace(*sp)
+				cp.WorkspaceDir = ""
 				cp.Status = "idle"
 				cp.RunningBotIDs = nil
 				cp.Pending = 0
@@ -920,11 +922,9 @@ func (s *spaceStore) flushPending(gen uint64) {
 
 func cloneSpace(sp Space) Space {
 	cp := sp
-	if sp.MemberBotIDs != nil {
-		cp.MemberBotIDs = append([]string(nil), sp.MemberBotIDs...)
-	} else {
-		cp.MemberBotIDs = []string{}
-	}
+	// Never nil: memberBotIds has no omitempty, so a nil slice would serialize
+	// as null and break frontend iteration on member-less spaces.
+	cp.MemberBotIDs = append([]string{}, sp.MemberBotIDs...)
 	if sp.RunningBotIDs != nil {
 		cp.RunningBotIDs = append([]string(nil), sp.RunningBotIDs...)
 	}
@@ -1238,6 +1238,48 @@ const defaultSpaceMemory = `# 共享长期记忆
 <!-- 由 Lead Agent 或人工持续维护：项目关键决策、接口约定、已排查结论与待跟进事项 -->
 `
 
+// spaceDefaultWorkspaceDir returns the dedicated clean workspace subdirectory
+// inside a space's metadata directory (~/.config/x-chat/spaces/<id>/workspace),
+// isolating user/agent work files from internal SOUL.md / MEMORY.md / sessions/.
+func spaceDefaultWorkspaceDir(sp Space) string {
+	if strings.TrimSpace(sp.Dir) == "" {
+		return ""
+	}
+	return filepath.Join(sp.Dir, "workspace")
+}
+
+// effectiveSpaceWorkDir returns the logical working directory of a space
+// without performing disk I/O: the bound external project Cwd when set, or the
+// space's dedicated workspace subdirectory otherwise.
+func effectiveSpaceWorkDir(sp Space) string {
+	if cwd := strings.TrimSpace(sp.Cwd); cwd != "" {
+		return cwd
+	}
+	return spaceDefaultWorkspaceDir(sp)
+}
+
+// resolveSpaceWorkspaceDir returns the concrete on-disk working directory for a
+// space's ACP sessions and workspace panel. When no external Cwd is bound (or
+// it is missing), it falls back to <sp.Dir>/workspace (created when ensure is
+// true), keeping internal space metadata files out of the working directory.
+func (h *Host) resolveSpaceWorkspaceDir(sp Space, ensure bool) string {
+	if cwd := strings.TrimSpace(sp.Cwd); cwd != "" && isDir(cwd) {
+		return cwd
+	}
+	if ws := spaceDefaultWorkspaceDir(sp); ws != "" {
+		if ensure {
+			_ = os.MkdirAll(ws, 0o755)
+		}
+		if isDir(ws) {
+			return ws
+		}
+	}
+	if sp.Dir != "" && isDir(sp.Dir) {
+		return sp.Dir
+	}
+	return h.scratchDir()
+}
+
 func (h *Host) renderSpaceRoster(sp Space) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("# %s · 成员花名册\n\n", sp.Name))
@@ -1245,9 +1287,12 @@ func (h *Host) renderSpaceRoster(sp Space) string {
 		b.WriteString(fmt.Sprintf("- 空间简介：%s\n", strings.TrimSpace(sp.Description)))
 	}
 	if strings.TrimSpace(sp.Cwd) != "" {
-		b.WriteString(fmt.Sprintf("- 绑定工作目录：`%s`\n", sp.Cwd))
-	} else if sp.Dir != "" {
-		b.WriteString(fmt.Sprintf("- 空间工作目录：`%s`\n", sp.Dir))
+		b.WriteString(fmt.Sprintf("- 绑定工作目录（项目目录）：`%s`\n", sp.Cwd))
+	} else if ws := spaceDefaultWorkspaceDir(sp); ws != "" {
+		b.WriteString(fmt.Sprintf("- 默认工作目录：`%s`\n", ws))
+	}
+	if sp.Dir != "" {
+		b.WriteString(fmt.Sprintf("- 空间元数据目录（章程/记忆）：`%s`\n", sp.Dir))
 	}
 
 	mode := effectiveLeaderMode(sp)
@@ -1328,6 +1373,9 @@ func (h *Host) ensureSpaceFiles(sp Space) (SpaceFiles, error) {
 	dir := filepath.Join(h.opts.DataDir, "spaces", id)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return SpaceFiles{}, fmt.Errorf("创建协作空间目录失败：%w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "workspace"), 0o755); err != nil {
+		return SpaceFiles{}, fmt.Errorf("创建协作空间默认工作区失败：%w", err)
 	}
 	soulPath := filepath.Join(dir, "SOUL.md")
 	memoryPath := filepath.Join(dir, "MEMORY.md")
@@ -1416,6 +1464,45 @@ func hashText(s string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// isPathWithin reports whether target is equal to or nested inside base.
+func isPathWithin(target, base string) bool {
+	target = strings.TrimSpace(target)
+	base = strings.TrimSpace(base)
+	if target == "" || base == "" {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	if realTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
+		absTarget = realTarget
+	}
+	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		absBase = realBase
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// canResumeSpaceSession returns true only when a persisted ACP session was
+// opened in the exact same working directory as targetCwd. Legacy spaces
+// upgraded from <sp.Dir> to <sp.Dir>/workspace have an empty SessionCwd and
+// therefore start a fresh session with updated <space-context>.
+func canResumeSpaceSession(ms SpaceMemberState, targetCwd string) bool {
+	if strings.TrimSpace(ms.AcpSessionID) == "" || strings.TrimSpace(ms.SessionCwd) == "" || strings.TrimSpace(targetCwd) == "" {
+		return false
+	}
+	return filepath.Clean(ms.SessionCwd) == filepath.Clean(targetCwd)
+}
+
 // ------------------------------------------------------------ CRUD
 
 func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
@@ -1425,8 +1512,13 @@ func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
 	}
 	in.Description = strings.TrimSpace(in.Description)
 	in.Cwd = expandHome(strings.TrimSpace(in.Cwd))
-	if in.Cwd != "" && !isDir(in.Cwd) {
-		return SpaceInput{}, fmt.Errorf("绑定的工作目录不存在：%s", in.Cwd)
+	if in.Cwd != "" {
+		if !isDir(in.Cwd) {
+			return SpaceInput{}, fmt.Errorf("绑定的工作目录不存在：%s", in.Cwd)
+		}
+		if h.opts.DataDir != "" && isPathWithin(in.Cwd, filepath.Join(h.opts.DataDir, "spaces")) {
+			return SpaceInput{}, errors.New("不能将工作目录绑定到协作空间内部目录，请留空以使用空间独立工作区")
+		}
 	}
 	seen := map[string]bool{}
 	members := make([]string, 0, len(in.MemberBotIDs))
@@ -1524,8 +1616,34 @@ func (h *Host) createSpace(in SpaceInput) (Space, error) {
 		return Space{}, err
 	}
 	sp = h.spaces.create(sp)
+	if norm.Cwd != "" {
+		h.rememberRecentDir(norm.Cwd)
+	}
 	h.pushSpaceMeta(sp)
 	return h.decorateSpace(sp), nil
+}
+
+func (h *Host) setSpaceCwd(id, cwd string) (Space, error) {
+	prev, ok := h.spaces.get(id)
+	if !ok {
+		return Space{}, errors.New("协作空间不存在")
+	}
+	return h.updateSpace(id, SpaceInput{
+		Name:                  prev.Name,
+		Description:           prev.Description,
+		Cwd:                   cwd,
+		LeaderMode:            effectiveLeaderMode(prev),
+		LeaderName:            prev.LeaderName,
+		LeaderAvatar:          prev.LeaderAvatar,
+		LeaderAgentID:         prev.LeaderAgentID,
+		LeaderModelConfigID:   prev.LeaderModelConfigID,
+		LeaderModelValue:      prev.LeaderModelValue,
+		LeaderThoughtConfigID: prev.LeaderThoughtConfigID,
+		LeaderThoughtValue:    prev.LeaderThoughtValue,
+		LeadBotID:             prev.LeadBotID,
+		MemberBotIDs:          append([]string(nil), prev.MemberBotIDs...),
+		AutoAllow:             prev.AutoAllow,
+	})
 }
 
 func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
@@ -1561,12 +1679,12 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 		}
 	}
 
+	cwdChanged := prev.Cwd != norm.Cwd
 	leaderSessionChanged := effectiveLeaderMode(prev) != norm.LeaderMode ||
 		prev.LeaderAgentID != norm.LeaderAgentID ||
 		prev.LeaderModelValue != norm.LeaderModelValue ||
 		prev.LeaderThoughtValue != norm.LeaderThoughtValue ||
-		prev.LeaderThoughtConfigID != norm.LeaderThoughtConfigID ||
-		prev.Cwd != norm.Cwd
+		prev.LeaderThoughtConfigID != norm.LeaderThoughtConfigID
 
 	updated, ok := h.spaces.update(id, func(sp *Space) {
 		sp.Name = norm.Name
@@ -1589,20 +1707,38 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 		return Space{}, errors.New("协作空间不存在")
 	}
 
-	// Close live sessions for removed members (or replaced dedicated Leader Agent)
-	// across every session of the space.
-	for _, botID := range removedIDs {
-		h.closeSpaceBotAllSessions(id, botID)
-	}
-	if leaderSessionChanged {
-		h.closeSpaceBotAllSessions(id, spaceLeaderBotID)
-		h.resetSpaceBotStateAllSessions(id, spaceLeaderBotID)
+	// Close live sessions for removed members, replaced dedicated Leader Agent,
+	// or every member when the space working directory changed (so no member
+	// keeps running inside the previous directory).
+	if cwdChanged {
+		resetSet := map[string]bool{spaceLeaderBotID: true}
+		for _, botID := range prev.MemberBotIDs {
+			resetSet[botID] = true
+		}
+		for _, botID := range norm.MemberBotIDs {
+			resetSet[botID] = true
+		}
+		for botID := range resetSet {
+			h.closeSpaceBotAllSessions(id, botID)
+			h.resetSpaceBotStateAllSessions(id, botID)
+		}
+		if norm.Cwd != "" {
+			h.rememberRecentDir(norm.Cwd)
+		}
+	} else {
+		for _, botID := range removedIDs {
+			h.closeSpaceBotAllSessions(id, botID)
+		}
+		if leaderSessionChanged {
+			h.closeSpaceBotAllSessions(id, spaceLeaderBotID)
+			h.resetSpaceBotStateAllSessions(id, spaceLeaderBotID)
+		}
 	}
 
 	// Always refresh ROSTER.md on disk without touching SOUL.md / MEMORY.md.
 	_, _ = h.ensureSpaceFiles(updated)
 
-	// Emit a concise notice when membership or Leader changed.
+	// Emit concise notices when membership, Leader, or working directory changed.
 	var parts []string
 	if len(addedNames) > 0 {
 		parts = append(parts, "加入 "+strings.Join(addedNames, "、"))
@@ -1628,6 +1764,22 @@ func (h *Host) updateSpace(id string, in SpaceInput) (Space, error) {
 				"t":     now(),
 			})
 		}
+	}
+	if cwdChanged && updated.ActiveSessionID != "" {
+		noticeText := "已解除项目目录绑定，恢复使用空间默认工作区（成员将在下次发言时切换）"
+		if norm.Cwd != "" {
+			if prev.Cwd == "" {
+				noticeText = fmt.Sprintf("工作目录已绑定为 `%s`（成员将在下次发言时切换）", norm.Cwd)
+			} else {
+				noticeText = fmt.Sprintf("工作目录已切换为 `%s`（成员将在下次发言时切换）", norm.Cwd)
+			}
+		}
+		h.emitSpace(spaceRunKey(id, updated.ActiveSessionID), Event{
+			"type":  "notice",
+			"level": "info",
+			"text":  noticeText,
+			"t":     now(),
+		})
 	}
 
 	// Update live autoAllow for active member sessions if policy changed.
@@ -1713,6 +1865,7 @@ func (h *Host) resetSpaceBotStateAllSessions(spaceID, botID string) {
 	for _, sess := range h.spaces.sessionsOf(spaceID) {
 		h.spaces.setMemberState(spaceID, sess.ID, botID, func(ms *SpaceMemberState) {
 			ms.AcpSessionID = ""
+			ms.SessionCwd = ""
 		})
 	}
 }
@@ -1906,6 +2059,7 @@ func (h *Host) botDisplayName(botID string) string {
 
 func (h *Host) decorateSpace(sp Space) Space {
 	sp.Sessions = h.spaces.sessionsOf(sp.ID)
+	sp.WorkspaceDir = effectiveSpaceWorkDir(sp)
 	// Space-level status aggregates every session of the space.
 	running := []string{}
 	pending := 0
@@ -2918,23 +3072,33 @@ func truncateRunes(s string, max int) string {
 // Leader sessions, not only freshly opened ones).
 func spaceRulesText(sp Space, sf SpaceFiles, bf BotFiles, isLead, isDedicatedLeader bool) string {
 	var b strings.Builder
+	hasBoundProject := strings.TrimSpace(sp.Cwd) != ""
 	if isLead {
 		if len(sp.MemberBotIDs) == 0 {
 			b.WriteString("- 本空间当前没有成员 Bot，所有任务由你直接完成，不需要输出 `<dispatch>`。\n")
 		} else {
 			b.WriteString("- 你是本空间的超管：核心职责是理解目标、拆解任务、在群聊里 `@成员` 派发协作并汇总结论，而不是亲自干活。\n")
 			b.WriteString("- **严禁向自己派发**：你本人就是本空间超管（Leader），绝不能在 `<dispatch>` 或 `space_wake` 里把任务派发给自己；当用户直接 `@` 你提问、要求你阐述逻辑、解释方案或总结结论时，直接以第一人称回复即可，不要输出 `<dispatch>`。\n")
-			b.WriteString("- **严禁替用户做决定（铁律）**：只要需求缺少关键前提（如风格、受众、设定、技术选型、范围或验收标准），**绝对禁止**自行脑补「默认设定」后直接派发执行；必须先在群聊里显式 `@你` 列出 2~4 个简明选项或待确认问题（结尾不要输出 `<dispatch>`），等用户拍板后再派发。\n")
+			b.WriteString("- **严禁替用户做决定（铁律）**：只要需求缺少关键前提（如风格、受众、设定、技术选型、范围或验收标准），**绝对禁止**自行脑补「默认设定」后直接派发执行；必须先在群聊里显式 `@你` 向用户确认（结尾不要输出 `<dispatch>`），等用户拍板后再派发。\n")
+			b.WriteString("- **让用户轻松拍板（信息充分、禁止敷衍简写）**：凡是需要 `@你` 提问、反馈问题、审阅方案或请求抉择时，**绝不能只丢干瘪的选项标题或一句含糊的结论**，必须讲清决策所需的全部关键信息：\n")
+			b.WriteString("  1. **背景与问题**：说明当前卡在什么具体问题、涉及什么范围；若基于成员汇报，提炼出真正影响决策的核心发现、关键分歧或方案实质（有落盘文件可附链接，但不能只甩链接不讲要点）。\n")
+			b.WriteString("  2. **选项说明与利弊**：给出 2~4 个具体选项，每个选项用 1~2 句话讲清**具体做法、实际效果与主要优缺点/代价**，让用户不用翻代码也能直接判断差异。\n")
+			b.WriteString("  3. **推荐方案与理由**：明确标注你（或成员）最推荐哪一项及原因，方便用户直接回复「按推荐来」或微调。\n")
+			b.WriteString("  4. **聚焦关键问题**：若有多项待定，按优先级编号列出，只问真正影响下一步执行的关键问题。\n")
 			b.WriteString("- **阶段确认与依赖顺序**：有前后依赖的多阶段任务（例如先出大纲/剧本，再做视觉/分镜/开发），不要把上下游硬塞进同一批并行派发；每一阶段产出后必须先 `@你` 审阅确认，用户同意后再进入下一阶段派发。\n")
-			b.WriteString("- **群聊 `@` 风格与 `@你` 提醒**：正文像真实群聊一样简洁自然——派活时在正文中自然提及 `@成员` 说明分工；凡是需要用户确认、选择、排版或最终拍板的地方，正文必须显式写 `@你`。\n")
+			b.WriteString("- **群聊 `@` 风格与 `@你` 提醒**：派活分工与进度同步保持自然清晰、避免无意义客套；凡是需要用户确认、选择、审阅或最终拍板的地方，正文必须显式写 `@你` 并按上述决策规范说清细节。\n")
 			b.WriteString("- 执行类工作（写代码、改文件、写长文、查资料、产出交付物）派发给专长匹配的成员完成；若现有成员都不合适，直接 `@你` 说明缺口，不要亲自顶上。\n")
 			b.WriteString("- 派发协议：确认需求清晰后，在回复**最末尾**附一个派发块（之后不要再输出任何文字），系统会唤醒对应成员执行并在完成后回传给你：\n")
 			b.WriteString("<dispatch>\n[{\"to\": \"<成员名称或botId>\", \"task\": \"清晰具体的子任务说明，带必要的上下文与验收标准\"}]\n</dispatch>\n")
 			b.WriteString("- `to` 必须逐字使用花名册中的成员名称或 botId，JSON 必须合法；无前后依赖的独立子任务才放在同一个派发块里并行。\n")
 			b.WriteString("- 需要单个成员接手时，调用 `space_wake` 工具（目标用花名册中的 botId）；多任务并行仍用 `<dispatch>`。正文里的 `@名字` 只用于展示，不会唤醒任何人。\n")
-			b.WriteString("- 收到成员回传后，整理简明要点并 `@你` 确认下一步，不要擅自连跳替用户拍板。\n")
+			b.WriteString("- 收到成员回传后，整理结构化汇报（讲清已完成内容、核心结论/分歧、待决策选项及其利弊与推荐方案）并 `@你` 确认下一步，不要一句话草草带过，也不要擅自连跳替用户拍板。\n")
 		}
-		b.WriteString(fmt.Sprintf("- **长产物优先落盘**：正式长交付物（剧本、设计方案、长文档等）优先写入空间目录（如 `outputs/` 下的 `.md` 文件），群聊里只发核心结论与相对文件链接（如 `[方案 v1](outputs/plan-v1.md)`），避免刷屏与截断。\n"))
+		if hasBoundProject {
+			b.WriteString(fmt.Sprintf("- **项目目录边界**：当前空间已绑定项目目录 `%s`，代码修改、命令执行与项目文档按该项目规范直接在工作目录内进行；不要随意在项目根目录新建 `outputs/` 等无关临时文件夹污染仓库。非项目源码的过程性长方案/草稿可写入空间资料目录 `%s`。\n", sp.Cwd, filepath.Join(sf.Dir, "outputs")))
+		} else {
+			b.WriteString("- **长产物优先落盘**：正式长交付物（剧本、设计方案、长文档等）优先写入当前工作目录（如 `outputs/` 下的 `.md` 文件），群聊里只发核心结论与相对文件链接（如 `[方案 v1](outputs/plan-v1.md)`），避免刷屏与截断。\n")
+		}
 		b.WriteString(fmt.Sprintf("- 空间共享长期记忆路径：`%s`；空间章程路径：`%s`。作为空间超管，你是共享记忆的唯一维护者：当完成重要阶段决策或用户要求沉淀记忆时，请增量更新 MEMORY.md；仅在用户明确要求修改群规时才更新 SOUL.md。\n", sf.MemoryPath, sf.SoulPath))
 		if !isDedicatedLeader && bf.MemoryPath != "" {
 			b.WriteString(fmt.Sprintf("- 你的个人记忆路径：`%s`。\n", bf.MemoryPath))
@@ -2942,7 +3106,11 @@ func spaceRulesText(sp Space, sf SpaceFiles, bf BotFiles, isLead, isDedicatedLea
 	} else {
 		b.WriteString("- 你是本空间的协作专家，请基于你的专长高质量完成当前指派或 `@` 提问，给出清晰、可验证的结论。\n")
 		b.WriteString("- 不要替用户做超出指派范围的重大假设；如发现关键歧义或需要用户拍板，请在回复中显式 `@你` 说明。\n")
-		b.WriteString("- **长产物优先落盘**：超过 500 字的正式交付物（剧本、方案、大纲、长文档等）优先写入空间目录（如 `outputs/` 下的 `.md` 文件），群聊回复里给出精简摘要与相对文件链接即可。\n")
+		if hasBoundProject {
+			b.WriteString(fmt.Sprintf("- **项目目录边界**：当前空间已绑定项目目录 `%s`，代码修改、命令执行与项目文档请在项目目录内按既有规范进行；不要随意在项目根目录新建 `outputs/` 等无关临时文件夹污染仓库。若需产出非项目源码的长方案/草稿，可写入空间资料目录 `%s`。\n", sp.Cwd, filepath.Join(sf.Dir, "outputs")))
+		} else {
+			b.WriteString("- **长产物优先落盘**：超过 500 字的正式交付物（剧本、方案、大纲、长文档等）优先写入当前工作目录（如 `outputs/` 下的 `.md` 文件），群聊回复里给出精简摘要与相对文件链接即可。\n")
+		}
 		b.WriteString("- 不要输出 `<dispatch>` 派发块（任务调度由超管负责）。\n")
 		b.WriteString("- 需要超管或其他成员接手时，必须调用 `space_wake` 工具（目标用花名册中的 botId），并在 reason 里说明要对方做什么；正文里的 `@名字` 只用于展示，不会唤醒任何人。\n")
 		b.WriteString(fmt.Sprintf("- 群共享记忆（只读参考）：`%s`，请不要直接修改群共享记忆，关键结论在回复中汇报给超管即可。\n", sf.MemoryPath))
@@ -2991,10 +3159,12 @@ func buildSpaceMemberPrompt(
 	if freshSession {
 		b.WriteString("<space-context>\n")
 		b.WriteString(fmt.Sprintf("协作空间: %s (%s)\n", sp.Name, sp.ID))
-		if sp.Cwd != "" {
-			b.WriteString(fmt.Sprintf("当前执行工作目录（项目目录）: %s\n", sp.Cwd))
+		if strings.TrimSpace(sp.Cwd) != "" {
+			b.WriteString(fmt.Sprintf("当前执行工作目录（已绑定项目目录）: %s\n", sp.Cwd))
+		} else if ws := effectiveSpaceWorkDir(sp); ws != "" {
+			b.WriteString(fmt.Sprintf("当前执行工作目录（空间独立工作区）: %s\n", ws))
 		}
-		b.WriteString(fmt.Sprintf("协作空间资料目录: %s\n", sf.Dir))
+		b.WriteString(fmt.Sprintf("空间元数据目录（章程/记忆）: %s\n", sf.Dir))
 		b.WriteString(fmt.Sprintf("你的身份: %s (%s)", bot.Name, bot.ID))
 		if isLead {
 			b.WriteString(" — 本空间超级管理员 Bot（Leader）\n")
@@ -3073,17 +3243,17 @@ func buildSpaceMemberPrompt(
 			b.WriteString("【用户在群聊中显式 @ 了你】\n")
 		}
 	case "lead":
-		b.WriteString("【用户向协作空间发来了新消息，你是超管。严禁替用户做决定或脑补默认设定：如果需求有未明确的关键选项/风格/方向，先用 @你 给出简明选项让用户拍板（不要派发）；只有在需求已明确时，才在群聊里说明分工并派发给成员（单成员移交可调用 space_wake，需要回传汇总或多任务并行则在末尾用 <dispatch>...</dispatch>）】\n")
+		b.WriteString("【用户向协作空间发来了新消息，你是超管。严禁替用户做决定或脑补默认设定：如果需求有未明确的关键选项/风格/方向，先用 @你 向用户确认（不要派发）——务必讲清背景与卡点、每个选项的具体做法与利弊，并给出你的推荐方案与理由，禁止只列干瘪标题；只有在需求已明确时，才在群聊里说明分工并派发给成员（单成员移交可调用 space_wake，需要回传汇总或多任务并行则在末尾用 <dispatch>...</dispatch>）】\n")
 	case "dispatch":
 		b.WriteString("【Lead Agent 向你派发了协作任务】\n")
 	case "handoff":
 		if isLead {
-			b.WriteString("【成员通过 space_wake 把任务移交给你；请处理它的汇报并决定下一步，需要用户拍板时 @你，非必要不要重新派发】\n")
+			b.WriteString("【成员通过 space_wake 把任务移交给你；请处理它的汇报并决定下一步。若需要用户拍板或确认，务必 @你 并说清问题背景、可选方案的利弊与你的推荐理由（禁止一句话带过），非必要不要重新派发】\n")
 		} else {
 			b.WriteString("【有人（超管或其他成员）通过 space_wake 把任务移交给你；请按它的说明接手，完成后视需要继续移交或汇报给超管】\n")
 		}
 	case "callback":
-		b.WriteString("【成员协作结果已回报，请你汇总并决定直接回复用户或继续下一步】\n")
+		b.WriteString("【成员协作结果已回报，请你把核心结果与影响决策的关键细节整理清楚后回复用户；如需用户审阅或抉择，务必说清各选项的具体含义、利弊与你的推荐方案，并显式 @你】\n")
 	case "summarize":
 		b.WriteString(fmt.Sprintf("【请整理近期群聊中的关键决策、约定与结论，增量写入群共享记忆 `%s`，并简短汇报更新了哪些内容】\n", sf.MemoryPath))
 	}
@@ -3199,16 +3369,11 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 		Resumed       bool   `json:"resumed"`
 		ConfigOptions []any  `json:"configOptions"`
 	}
+	sessionCwd := ""
 	if scErr == nil {
 		openCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 		defer cancel()
-		sessionCwd := sp.Cwd
-		if sessionCwd == "" || !isDir(sessionCwd) {
-			sessionCwd = sp.Dir
-		}
-		if sessionCwd == "" || !isDir(sessionCwd) {
-			sessionCwd = h.scratchDir()
-		}
+		sessionCwd = h.resolveSpaceWorkspaceDir(sp, true)
 		ms := h.spaces.memberState(sp.ID, sessionID, bot.ID)
 		params := map[string]any{
 			"key":       spaceSessionKey(sp.ID, sessionID, bot.ID),
@@ -3216,7 +3381,7 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 			"cwd":       sessionCwd,
 			"autoAllow": h.effectiveSpaceAutoAllow(sp, bot),
 		}
-		if ms.AcpSessionID != "" {
+		if canResumeSpaceSession(ms, sessionCwd) {
 			params["resumeId"] = ms.AcpSessionID
 		}
 		if err := sc.call(openCtx, "open", params, &openRes); err != nil {
@@ -3245,6 +3410,7 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 	}
 	h.spaces.setMemberState(sp.ID, sessionID, bot.ID, func(ms *SpaceMemberState) {
 		ms.AcpSessionID = openRes.AcpSessionID
+		ms.SessionCwd = sessionCwd
 	})
 	mVal, mLabel := extractModelFromConfigOptions(openRes.ConfigOptions, bot.ModelValue)
 	tVal, tLabel := extractThoughtFromConfigOptions(openRes.ConfigOptions, bot.ThoughtValue)
@@ -3999,6 +4165,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	if forced, _ := turnEnd["forced"].(bool); forced {
 		h.spaces.setMemberState(spaceID, sessionID, botID, func(s *SpaceMemberState) {
 			s.AcpSessionID = ""
+			s.SessionCwd = ""
 		})
 	}
 
@@ -4430,12 +4597,12 @@ func (h *Host) completeBatchWorker(spaceID, sessionID, batchID, runID, output, e
 		if r.errMsg != "" {
 			sb.WriteString(fmt.Sprintf("状态：执行失败（%s）\n\n", r.errMsg))
 		} else if strings.TrimSpace(r.output) != "" {
-			sb.WriteString(truncateRunes(strings.TrimSpace(r.output), 2000) + "\n\n")
+			sb.WriteString(truncateRunes(strings.TrimSpace(r.output), 3000) + "\n\n")
 		} else {
 			sb.WriteString("（无正文输出）\n\n")
 		}
 	}
-	sb.WriteString("请综合以上结果给出简明总结（如有落盘文件请附链接），并在需要用户审阅、选择方向或进入下一依赖阶段时显式 `@你` 请求确认，不要替用户拍板或擅自继续派发下一阶段。")
+	sb.WriteString("请综合以上结果给出清晰、有信息量的总结（提炼核心产出、关键发现或分歧，有落盘文件请附链接）；凡是需要用户审阅、选择方向或进入下一依赖阶段的地方，务必显式 `@你` 说明当前卡点、每个选项的具体做法与利弊，以及你的推荐方案和理由（不要只列干瘪标题或一句话带过），等待用户拍板，不要擅自继续派发下一阶段。")
 
 	seq := h.spaces.latestSeq(runKey)
 	h.launchSpaceBotReserved(spaceID, sessionID, func(release func()) {
@@ -4504,6 +4671,7 @@ func (h *Host) spaceSessionClosed(spaceID, sessionID, botID, reason string) {
 		// persisted resume id; the next invoke opens a fresh session.
 		h.spaces.setMemberState(spaceID, sessionID, botID, func(s *SpaceMemberState) {
 			s.AcpSessionID = ""
+			s.SessionCwd = ""
 		})
 		h.maybeNotifySpaceSessionDone(spaceID, sessionID, run.botID, run.botName, "error", msg)
 	}

@@ -120,6 +120,7 @@ export const api = {
   saveBotFiles: (botId: string, soul: string, memory: string) => call<BotFiles>("SaveBotFiles", botId, soul, memory),
   createSpace: (input: SpaceInput) => call<Space>("CreateSpace", input),
   updateSpace: (id: string, input: SpaceInput) => call<Space>("UpdateSpace", id, input),
+  setSpaceCwd: (id: string, cwd: string) => call<Space>("SetSpaceCwd", id, cwd),
   deleteSpace: (id: string) => call<void>("DeleteSpace", id),
   openSpace: (id: string, sessionId?: string) => call<SpaceDetail>("OpenSpace", id, sessionId ?? ""),
   getSpaceIndexPage: (spaceId: string, sessionId: string, pageId: string) =>
