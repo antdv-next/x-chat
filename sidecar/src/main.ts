@@ -371,6 +371,10 @@ interface Live {
   turnActive: boolean;
   /** Latest config options pushed by the agent, used to confirm an applied-but-rejected setConfig. */
   lastConfigOptions?: unknown[];
+  /** pi-acp's session-start banner, collapsed into a notice (see absorbStartupBanner). */
+  startupBanner?: string;
+  /** Banner fragments held back while waiting for the rest of it. */
+  startupBannerSeen?: string;
 }
 
 interface AdapterEntry {
@@ -717,6 +721,80 @@ function armWatchdog(live: Live, stage: 1 | 2 = 1): void {
   live.watchdog = { timer, stage };
 }
 
+/**
+ * pi-acp prints an environment banner (version, context files, skills,
+ * extensions) as the session's first agent message, so a chat UI renders it as
+ * the agent talking and persists it into the transcript. The adapter also
+ * reports the exact text in the session response; take it from there and
+ * collapse it (see summarizeBanner) instead of matching agent output.
+ */
+export function startupBanner(raw: unknown): string | null {
+  const info = (raw as { _meta?: { piAcp?: { startupInfo?: unknown } } } | null)?._meta?.piAcp
+    ?.startupInfo;
+  return typeof info === "string" && info.trim() ? info : null;
+}
+
+const bannerSections: Record<string, string> = {
+  Context: "上下文",
+  Skills: "技能",
+  Prompts: "提示词",
+  Extensions: "扩展",
+};
+
+/** One muted line for a banner: version, per-section item counts, upgrade hint. */
+export function summarizeBanner(text: string): string {
+  const parts: string[] = [];
+  const counts = new Map<string, number>();
+  let section = "";
+  for (const raw of text.split("\n")) {
+    const line = raw.trim();
+    if (!line || line === "---") continue;
+    const heading = /^#{1,6}\s+(.+)$/.exec(line);
+    if (heading) {
+      section = heading[1].trim();
+      continue;
+    }
+    if (/^new version available/i.test(line)) {
+      parts.push(line.replace(/^new version available:?\s*/i, "有新版本 "));
+      continue;
+    }
+    if (section) {
+      if (/^[-*]\s+/.test(line)) counts.set(section, (counts.get(section) ?? 0) + 1);
+      continue;
+    }
+    if (parts.length === 0) parts.push(line);
+  }
+  for (const [title, count] of counts) parts.push(`${bannerSections[title] ?? title} ${count}`);
+  return parts.join(" · ");
+}
+
+/**
+ * Replace the banner with one notice. A client may deliver it in fragments, so
+ * matching text is buffered; anything that does not continue the banner is
+ * released untouched, and a real reply is never swallowed.
+ */
+function absorbStartupBanner(live: Live, event: SessionEvent): SessionEvent[] {
+  const banner = live.startupBanner;
+  if (!banner) return [event];
+  if (event.type !== "message_delta") return [event];
+  const held = (live.startupBannerSeen ?? "") + event.text;
+  const got = held.trimEnd();
+  const want = banner.trimEnd();
+  live.startupBannerSeen = undefined;
+  if (got === want) {
+    live.startupBanner = undefined;
+    const summary = summarizeBanner(banner);
+    return summary ? [{ type: "notice", level: "info", text: summary } as never] : [];
+  }
+  if (want.startsWith(got)) {
+    live.startupBannerSeen = held;
+    return [];
+  }
+  // Not the banner after all: hand back everything held so far.
+  live.startupBanner = undefined;
+  return [{ type: "message_delta", text: held }];
+}
+
 function normalize(event: SessionEvent): SessionEvent | Record<string, unknown> | null {
   if (event.type === "session_info") {
     // ACP puts the title on the update itself; core 0.0.1 looks under `sessionInfo`.
@@ -791,7 +869,9 @@ function pump(live: Live): void {
           live.pendingPermissions.add(event.requestId);
         }
         const normalized = normalize(event);
-        if (normalized) enqueue(live, normalized as SessionEvent);
+        if (normalized) {
+          for (const out of absorbStartupBanner(live, normalized as SessionEvent)) enqueue(live, out);
+        }
         // Permission requests block the agent: deliver them without waiting for the window.
         if (event.type === "permission_request") flush(live);
       }
@@ -1018,6 +1098,7 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       // check compares against what the agent really reports, not an empty set.
       const described = describeSession(session, caps, resumed);
       live.lastConfigOptions = described.configOptions;
+      live.startupBanner = startupBanner(session.raw) ?? undefined;
       lives.set(key, live);
       installed = true; // the live now owns this adapter reservation
       pump(live);
