@@ -89,6 +89,7 @@ func sidecarScript(cacheDir string) (string, error) {
 	dir := filepath.Join(cacheDir, "sidecar")
 	path := filepath.Join(dir, "sidecar-"+hex.EncodeToString(sum[:6])+".mjs")
 	if b, err := os.ReadFile(path); err == nil && len(b) == len(src) {
+		pruneOldSidecarScripts(dir, filepath.Base(path), 7*24*time.Hour)
 		return path, nil
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
