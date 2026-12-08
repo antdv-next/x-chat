@@ -546,6 +546,16 @@ type Meta struct {
 	// the next prompt should prepend a structured summary of prior turns.
 	PendingHandoff bool   `json:"pendingHandoff,omitempty"`
 	Preview        string `json:"preview,omitempty"`
+
+	// PendingFork marks that the conversation was just forked: its transcript
+	// was copied, but the ACP session is new, so the next prompt prepends the
+	// copied turns as <fork-context>.
+	PendingFork bool `json:"pendingFork,omitempty"`
+	// ForkedFrom is the parent conversation id and ForkedFromTurnID the turn
+	// (user_message id) the fork was cut at. The parent is never modified, so
+	// the pair survives even after the parent is deleted.
+	ForkedFrom       string `json:"forkedFrom,omitempty"`
+	ForkedFromTurnID string `json:"forkedFromTurnId,omitempty"`
 	// Status is live state, not stored: idle | connecting | ready | running | error.
 	Status string `json:"status"`
 	// Pending is how many permission requests wait on the user.

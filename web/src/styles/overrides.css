@@ -716,6 +716,10 @@
   flex: 1;
   min-width: 0;
 }
+.xc-convs .conv-fork-mark {
+  color: var(--text-3);
+  font-weight: 500;
+}
 .xc-convs .conv-meta {
   display: flex;
   align-items: center;

@@ -864,12 +864,13 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 		delete(h.sending, id)
 		h.liveMu.Unlock()
 	}()
-	blocks = stripHandoffBlocks(blocks)
+	blocks = stripInjectedBlocks(blocks)
 	if len(blocks) == 0 {
 		return errors.New("消息不能为空")
 	}
 	blocks = h.injectBotContextIfNeeded(m, blocks)
 	blocks, usedHandoff := h.injectHandoffContextIfNeeded(m, blocks)
+	blocks, usedFork := h.injectForkContextIfNeeded(m, blocks)
 	text := ""
 	for _, b := range blocks {
 		if b["type"] == "text" {
@@ -939,8 +940,15 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 	}
 	if err != nil {
 		h.finishTurn(id, Event{"type": "turn_end", "stopReason": "error", "error": err.Error()})
-	} else if usedHandoff {
+		return nil
+	}
+	if usedHandoff {
 		if updated, ok := h.store.update(id, func(mm *Meta) { mm.PendingHandoff = false }); ok {
+			h.pushMeta(updated)
+		}
+	}
+	if usedFork {
+		if updated, ok := h.store.update(id, func(mm *Meta) { mm.PendingFork = false }); ok {
 			h.pushMeta(updated)
 		}
 	}

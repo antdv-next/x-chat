@@ -877,7 +877,12 @@ function renderConvLabel(item: ConversationItemType, inBotGroup = false) {
   return h("div", { class: "conv", "data-conv-id": m.id, "data-selected": checked ? "true" : void 0 }, [
     h("div", { class: "conv-row" }, [
       leading,
-      h("span", { class: "conv-title" }, m.title || "新对话"),
+      h("span", { class: "conv-title" }, [
+        // The stored title stays untouched so it can still be renamed; the
+        // "Fork ·" marker is purely a display-layer prefix.
+        m.forkedFrom ? h("span", { class: "conv-fork-mark" }, "分叉 · ") : null,
+        m.title || "新对话",
+      ]),
       statusNodeFor(m),
     ]),
     h("div", { class: "conv-meta" }, [

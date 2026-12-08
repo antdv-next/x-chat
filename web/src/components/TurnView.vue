@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { Actions, ActionsCopy, Bubble, BubbleDivider, FileCard } from "@antdv-next/x";
 import type { ItemType as ActionItemType } from "@antdv-next/x";
-import { ReloadOutlined, WarningOutlined } from "@antdv-next/icons";
+import { ForkOutlined, ReloadOutlined, WarningOutlined } from "@antdv-next/icons";
 import { Image } from "antdv-next";
 import { computed, h, ref } from "vue";
+import { parseInjectedPrompt } from "../promptContext";
 import { activeMeta, store } from "../store";
 import { stateForTurn } from "../botAvatar";
 import { useThinkingPhrase } from "../thinkingPhrases";
@@ -29,38 +30,17 @@ const props = defineProps<{
   isLast?: boolean;
   pendingPerm?: boolean;
   canRetry: boolean;
+  canFork?: boolean;
 }>();
 
 const showBotContext = ref(false);
 
-const emit = defineEmits<{ retry: [blocks: Block[]] }>();
+const emit = defineEmits<{ retry: [blocks: Block[]]; fork: [turnId: string] }>();
 
 const text = computed(() => answerText(props.turn));
 const userBlocks = computed(() => props.turn.user?.blocks ?? []);
 const userPrompt = computed(() => userText(userBlocks.value));
-const parsedPromptContext = computed(() => {
-  const raw = userPrompt.value;
-  let rest = raw.trim();
-  let kind: "bot" | "handoff" | null = null;
-  let context = "";
-
-  if (rest.startsWith("<handoff-context>")) {
-    const end = rest.indexOf("</handoff-context>");
-    if (end !== -1) {
-      kind = "handoff";
-      context = rest.slice("<handoff-context>".length, end).trim();
-      rest = rest.slice(end + "</handoff-context>".length).trim();
-    }
-  } else if (rest.startsWith("<bot-context>")) {
-    const end = rest.indexOf("</bot-context>");
-    if (end !== -1) {
-      kind = "bot";
-      context = rest.slice("<bot-context>".length, end).trim();
-      rest = rest.slice(end + "</bot-context>".length).trim();
-    }
-  }
-  return { kind, context, task: kind ? rest : raw };
-});
+const parsedPromptContext = computed(() => parseInjectedPrompt(userPrompt.value));
 const displayUserPrompt = computed(() => parsedPromptContext.value.task || userPrompt.value);
 const userSkill = computed(() => splitSkillPrefix(displayUserPrompt.value));
 const contextDividerContent = computed(() =>
@@ -79,7 +59,9 @@ const contextDividerContent = computed(() =>
         "span",
         parsedPromptContext.value.kind === "handoff"
           ? `已自动衔接前文上下文给 ${props.agentName || "当前 Agent"}`
-          : `已加载「${props.botName || "Bot"}」人设与长期记忆`,
+          : parsedPromptContext.value.kind === "fork"
+            ? "已把分叉前的对话作为上下文带入"
+            : `已加载「${props.botName || "Bot"}」人设与长期记忆`,
       ),
       h("span", { class: "text-[11px] opacity-70" }, showBotContext.value ? "收起" : "查看"),
     ],
@@ -328,6 +310,28 @@ const waitingPhrase = useThinkingPhrase(
   computed(() => streaming.value && !hasAnswer.value && !hasAgentOutput.value),
 );
 
+// A turn can be forked once it finished normally: a running, failed or
+// cancelled turn would copy an incomplete answer into the new chat.
+// `end.error` can arrive with stopReason "end_turn" (an agent that reports
+// the failure in _meta); the host refuses those, so do not offer them.
+// Mirrors the host's forkTurnHasOutput: a turn that produced nothing but a
+// notice (a failed agent, e.g. pi returning a bare end_turn) has nothing worth
+// copying, and the host would refuse it anyway.
+const hasForkableOutput = computed(() =>
+  props.turn.segments.some(
+    (s) =>
+      (s.kind === "text" && s.text.trim() !== "") ||
+      (s.kind === "tools" && s.calls.length > 0) ||
+      s.kind === "plan",
+  ),
+);
+const canForkTurn = computed(
+  () =>
+    Boolean(props.canFork) && Boolean(props.turn.user) &&
+    props.turn.end?.stopReason === "end_turn" && !props.turn.end.error &&
+    hasForkableOutput.value,
+);
+
 const actionItems = computed<ActionItemType[]>(() => {
   const items: ActionItemType[] = [];
   if (hasAnswer.value) {
@@ -335,6 +339,14 @@ const actionItems = computed<ActionItemType[]>(() => {
       key: "copy",
       label: "复制回答",
       actionRender: () => h(ActionsCopy, { text: text.value }),
+    });
+  }
+  if (canForkTurn.value) {
+    items.push({
+      key: "fork",
+      label: "分叉",
+      icon: h(ForkOutlined),
+      onItemClick: () => emit("fork", props.turn.id),
     });
   }
   if (props.canRetry && props.turn.user) {
@@ -563,10 +575,10 @@ const actionItems = computed<ActionItemType[]>(() => {
           </div>
         </template>
 
-        <template v-if="!streaming && actionItems.length > 0 && (hasAnswer || failed)" #footer>
+        <template v-if="!streaming && actionItems.length > 0 && (hasAnswer || failed || canForkTurn)" #footer>
           <div
             class="flex items-center gap-1 h-[26px] transition-opacity duration-150 ease-xc group-hover/turn:opacity-100"
-            :class="isLast ? 'opacity-72' : 'opacity-0'"
+            :class="canForkTurn ? 'opacity-72' : isLast ? 'opacity-72' : 'opacity-0'"
           >
             <Actions :items="actionItems" variant="borderless" class="xc-actions" />
           </div>

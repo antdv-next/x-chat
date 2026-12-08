@@ -517,6 +517,11 @@ export interface Meta {
   thoughtConfigId?: string;
   thoughtValue?: string;
   pendingHandoff?: boolean;
+  /** Set by a fork: the next prompt prepends the copied turns as <fork-context>. */
+  pendingFork?: boolean;
+  /** Parent conversation id and the turn (user_message id) the fork was cut at. */
+  forkedFrom?: string;
+  forkedFromTurnId?: string;
   preview?: string;
   status: Status;
   pending?: number;

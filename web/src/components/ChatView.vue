@@ -23,6 +23,7 @@ import {
   cancel,
   connect,
   enqueueMessage,
+  forkConversation,
   hasTrafficLights,
   isArchived,
   isMac,
@@ -48,7 +49,9 @@ import {
   switchAgent,
   worktreeStatus,
 } from "../store";
+import { FORK_DIVIDER_TOP, forkDividerAnchor } from "../forkDivider";
 import { findModelOption } from "../modelOptions";
+import { stripInjectedContext } from "../promptContext";
 import { userText, type Turn } from "../transcript";
 import { getBotPreset, resolveBotAvatar, stateForLiveStatus } from "../botAvatar";
 import type { Block, PermissionOption, WorktreeStatus } from "../types";
@@ -56,6 +59,7 @@ import AsyncSkeleton from "./AsyncSkeleton.vue";
 import BotAvatar from "./BotAvatar.vue";
 import Composer from "./Composer.vue";
 import FolderPicker from "./FolderPicker.vue";
+import ForkDivider from "./ForkDivider.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import TurnView from "./TurnView.vue";
 import WindowControls from "./WindowControls.vue";
@@ -230,19 +234,6 @@ function onRailItemSelect(id: string | number) {
   });
 }
 
-function stripInjectedContextText(raw: string): string {
-  let s = raw.trim();
-  for (const tag of ["handoff-context", "bot-context"]) {
-    const open = `<${tag}>`;
-    const close = `</${tag}>`;
-    if (s.startsWith(open)) {
-      const end = s.indexOf(close);
-      if (end !== -1) s = s.slice(end + close.length).trim();
-    }
-  }
-  return s || raw;
-}
-
 function openBotSettings() {
   openBots("list", meta.value.botId);
 }
@@ -290,7 +281,7 @@ const scrollerItems = computed<MessageScrollerItem[]>(() =>
         return cached.item;
       }
     }
-    const prompt = stripInjectedContextText(userText(t.user?.blocks ?? [])).replace(/\s+/g, " ").trim();
+    const prompt = stripInjectedContext(userText(t.user?.blocks ?? [])).replace(/\s+/g, " ").trim();
     const item: MessageScrollerItem = {
       id: t.id,
       title: prompt ? (prompt.length > 36 ? `${prompt.slice(0, 36)}…` : prompt) : `第 ${i + 1} 轮对话`,
@@ -448,6 +439,35 @@ async function onSend(blocks: Block[]) {
 
 async function retry(blocks: Block[]) {
   await send(meta.value.id, blocks);
+}
+
+async function onFork(turnId: string) {
+  try {
+    await forkConversation(meta.value.id, turnId);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+// The copied transcript ends at this turn; the "分叉自" pill sits right
+// after it, so the boundary between inherited and new turns stays visible. When
+// that turn is paged out it moves to the top of the visible window instead.
+const forkParentTitle = computed(() =>
+  meta.value.forkedFrom ? store.metas[meta.value.forkedFrom]?.title : undefined,
+);
+const forkAnchor = computed(() =>
+  meta.value.forkedFrom
+    ? forkDividerAnchor(
+      turns.value.map((turn) => turn.id),
+      hiddenTurnCount.value,
+      meta.value.forkedFromTurnId ?? "",
+    )
+    : null,
+);
+
+async function openForkParent() {
+  const parent = meta.value.forkedFrom;
+  if (parent && store.metas[parent]) await select(parent);
 }
 
 async function reveal() {
@@ -957,22 +977,37 @@ async function changeDir(path: string) {
               全部展开
             </button>
           </div>
-          <TurnView
-            v-for="(turn, i) in visibleTurns"
-            :key="turn.id"
-            :data-message-id="turn.id"
-            :turn="turn"
-            :conversation-id="meta.id"
-            :agent-id="turn.agentId || meta.agentId"
-            :agent-name="turn.agentName || meta.agentName"
-            :bot-name="meta.botId ? botDisplayName : undefined"
-            :bot-avatar="meta.botId ? botAvatar : undefined"
-            :live="i === visibleTurns.length - 1 && (running || live.status === 'connecting')"
-            :is-last="i === visibleTurns.length - 1"
-            :pending-perm="i === visibleTurns.length - 1 && pendingPerms.length > 0"
-            :can-retry="!running"
-            @retry="retry"
+          <ForkDivider
+            v-if="forkAnchor === FORK_DIVIDER_TOP"
+            class="mt-0"
+            :parent-title="forkParentTitle"
+            :clickable="Boolean(meta.forkedFrom && store.metas[meta.forkedFrom])"
+            @open="openForkParent"
           />
+          <template v-for="(turn, i) in visibleTurns" :key="turn.id">
+            <TurnView
+              :data-message-id="turn.id"
+              :turn="turn"
+              :conversation-id="meta.id"
+              :agent-id="turn.agentId || meta.agentId"
+              :agent-name="turn.agentName || meta.agentName"
+              :bot-name="meta.botId ? botDisplayName : undefined"
+              :bot-avatar="meta.botId ? botAvatar : undefined"
+              :live="i === visibleTurns.length - 1 && (running || live.status === 'connecting')"
+              :is-last="i === visibleTurns.length - 1"
+              :pending-perm="i === visibleTurns.length - 1 && pendingPerms.length > 0"
+              :can-retry="!running"
+              :can-fork="!running"
+              @retry="retry"
+              @fork="onFork"
+            />
+            <ForkDivider
+              v-if="forkAnchor === turn.id"
+              :parent-title="forkParentTitle"
+              :clickable="Boolean(meta.forkedFrom && store.metas[meta.forkedFrom])"
+              @open="openForkParent"
+            />
+          </template>
           <div class="h-4 flex-none" />
         </div>
       </MessageScroller>

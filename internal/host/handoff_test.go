@@ -66,12 +66,25 @@ func TestStripHandoffBlocksPreventsNesting(t *testing.T) {
 		{"type": "text", "text": "<handoff-context>\nold summary\n</handoff-context>\n\n继续任务"},
 		{"type": "image", "data": "abc", "mimeType": "image/png"},
 	}
-	cleaned := stripHandoffBlocks(blocks)
+	cleaned := stripInjectedBlocks(blocks)
 	if len(cleaned) != 2 {
 		t.Fatalf("len(cleaned) = %d, want 2", len(cleaned))
 	}
 	if cleaned[0]["text"] != "继续任务" {
 		t.Fatalf("cleaned text = %q, want %q", cleaned[0]["text"], "继续任务")
+	}
+}
+
+func TestStripInjectedBlocksAlsoStripsForkContext(t *testing.T) {
+	blocks := []Block{
+		{"type": "text", "text": "<fork-context>\nold summary\n</fork-context>\n\n继续任务"},
+	}
+	cleaned := stripInjectedBlocks(blocks)
+	if len(cleaned) != 1 || cleaned[0]["text"] != "继续任务" {
+		t.Fatalf("fork context not stripped: %#v", cleaned)
+	}
+	if got := stripDisplayContext("<fork-context>\nold\n</fork-context>\n\n真正的标题"); got != "真正的标题" {
+		t.Fatalf("stripDisplayContext = %q", got)
 	}
 }
 
@@ -144,6 +157,20 @@ func TestSwitchAgentLifecycleAndGuards(t *testing.T) {
 	}
 	if !updated.PendingHandoff {
 		t.Fatal("expected PendingHandoff=true when history exists")
+	}
+
+	// A pending fork context is superseded by the handoff summary: injecting
+	// both would duplicate the transcript on the next prompt.
+	st.update("c1", func(m *Meta) { m.PendingFork = true })
+	reswitched, err := h.switchAgent(context.Background(), "c1", "agent-a", "", "")
+	if err != nil {
+		t.Fatalf("switchAgent back failed: %v", err)
+	}
+	if reswitched.PendingFork {
+		t.Fatal("expected PendingFork to be cleared when switching agent")
+	}
+	if !reswitched.PendingHandoff {
+		t.Fatal("expected PendingHandoff to stay set when switching agent")
 	}
 
 	tr := st.transcript("c1")
