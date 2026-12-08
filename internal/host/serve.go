@@ -11,19 +11,24 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Hub fans pushes out to the pages connected over HTTP (web mode).
 type Hub struct {
-	mu   sync.Mutex
-	subs map[chan []byte]struct{}
+	mu       sync.Mutex
+	subs     map[chan []byte]struct{}
+	subCount atomic.Int32
 }
 
 func NewHub() *Hub { return &Hub{subs: map[chan []byte]struct{}{}} }
 
 // Push sends p to every connected page.
 func (h *Hub) Push(p Push) {
+	if h.subCount.Load() == 0 {
+		return
+	}
 	b, err := json.Marshal(p)
 	if err != nil {
 		return
@@ -37,6 +42,7 @@ func (h *Hub) Push(p Push) {
 			// A page that can't keep up is dropped; it reconnects and reloads.
 			close(ch)
 			delete(h.subs, ch)
+			h.subCount.Store(int32(len(h.subs)))
 		}
 	}
 }
@@ -45,6 +51,7 @@ func (h *Hub) subscribe() chan []byte {
 	ch := make(chan []byte, 1024)
 	h.mu.Lock()
 	h.subs[ch] = struct{}{}
+	h.subCount.Store(int32(len(h.subs)))
 	h.mu.Unlock()
 	return ch
 }
@@ -53,6 +60,7 @@ func (h *Hub) unsubscribe(ch chan []byte) {
 	h.mu.Lock()
 	if _, ok := h.subs[ch]; ok {
 		delete(h.subs, ch)
+		h.subCount.Store(int32(len(h.subs)))
 		close(ch)
 	}
 	h.mu.Unlock()

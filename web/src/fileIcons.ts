@@ -1,5 +1,5 @@
 import { Icon, addCollection, type IconifyJSON } from "@iconify/vue";
-import rawCatppuccin from "@iconify-json/catppuccin/icons.json";
+import rawCatppuccin from "virtual:iconify-catppuccin";
 import { h, type VNode } from "vue";
 
 const collection = rawCatppuccin as unknown as IconifyJSON;

@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -32,10 +33,15 @@ const (
 	defaultRemoteListenAddr = "0.0.0.0:4319"
 	defaultRemoteWebAppURL  = "https://antdv-next.github.io/x-chat"
 	remotePairTTL           = 5 * time.Minute
+	remotePairMaxFailures   = 5
 	remoteApproveTimeout    = 2 * time.Minute
 	remoteMaxBlobBytes      = 16 << 20 // 16 MiB
 	remoteBlobChunkBytes    = 192 * 1024
 )
+
+// remoteSessionReadTimeout closes half-open WebSockets that stop sending
+// application frames or client keepalive pings (sent every 20s).
+var remoteSessionReadTimeout = 90 * time.Second
 
 type remoteStateFile struct {
 	DeviceID          string             `json:"deviceId"`
@@ -49,9 +55,10 @@ type pendingPairEntry struct {
 }
 
 type activePairEntry struct {
-	code      string
-	normCode  string
-	expiresAt time.Time
+	code           string
+	normCode       string
+	expiresAt      time.Time
+	failedAttempts int
 }
 
 type remoteSession struct {
@@ -118,10 +125,11 @@ type RemoteManager struct {
 	actualAddr   string
 	srv          *http.Server
 	authorized   map[string]*AuthorizedClient // keyed by base64url pubKey
-	pendingPairs map[string]*pendingPairEntry
-	activePair   *activePairEntry
-	sessions     map[string]*remoteSession
-	calls        map[string]method
+	pendingPairs   map[string]*pendingPairEntry
+	activePair     *activePairEntry
+	sessions       map[string]*remoteSession
+	activeSessions atomic.Int32
+	calls          map[string]method
 	tunnelStatus string // off | starting | running | error
 	tunnelURL    string
 	tunnelErr    string
@@ -331,6 +339,7 @@ func (rm *RemoteManager) disconnectAll() {
 		list = append(list, s)
 	}
 	rm.sessions = map[string]*remoteSession{}
+	rm.activeSessions.Store(0)
 	rm.mu.Unlock()
 	for _, s := range list {
 		s.close()
@@ -461,7 +470,7 @@ func redactSettingsForRemote(s Settings) Settings {
 // Push fans out host push events to every connected remote session over E2EE.
 func (rm *RemoteManager) Push(p Push) {
 	// Never leak local desktop remote-management UI updates over remote sessions.
-	if p.Kind == "remote_status" {
+	if p.Kind == "remote_status" || rm.activeSessions.Load() == 0 {
 		return
 	}
 	// Never leak sensitive remote management secrets (relay token, webhook URLs/secrets)
@@ -794,6 +803,7 @@ func (rm *RemoteManager) RevokeClient(pubKey string) error {
 			delete(rm.sessions, id)
 		}
 	}
+	rm.activeSessions.Store(int32(len(rm.sessions)))
 	rm.mu.Unlock()
 	for _, s := range toClose {
 		s.close()
@@ -1006,6 +1016,7 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 		rm.saveStateLocked()
 	}
 	rm.sessions[sess.id] = sess
+	rm.activeSessions.Store(int32(len(rm.sessions)))
 	rm.mu.Unlock()
 	rm.broadcastStatus()
 
@@ -1013,6 +1024,7 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 		sess.close()
 		rm.mu.Lock()
 		delete(rm.sessions, sess.id)
+		rm.activeSessions.Store(int32(len(rm.sessions)))
 		rm.mu.Unlock()
 		rm.broadcastStatus()
 	}()
@@ -1035,6 +1047,9 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 
 	// Reader loop: open encrypted binary frames and dispatch.
 	for {
+		if timeout := remoteSessionReadTimeout; timeout > 0 {
+			_ = ws.SetReadDeadline(time.Now().Add(timeout))
+		}
 		var frame []byte
 		if err := websocket.Message.Receive(ws, &frame); err != nil {
 			return
@@ -1075,7 +1090,18 @@ func (rm *RemoteManager) checkOrAwaitAuthorization(
 		pairCode != "" &&
 		subtle.ConstantTimeCompare([]byte(normalizePairCode(pairCode)), []byte(ap.normCode)) == 1
 	if !validCode {
+		invalidated := false
+		if ap != nil && time.Now().Before(ap.expiresAt) && pairCode != "" {
+			ap.failedAttempts++
+			if ap.failedAttempts >= remotePairMaxFailures {
+				rm.activePair = nil
+				invalidated = true
+			}
+		}
 		rm.mu.Unlock()
+		if invalidated {
+			rm.broadcastStatus()
+		}
 		_ = sendWSJSON(ws, remoteHandshakeNotice{
 			Type:    "error",
 			Code:    "unauthorized",

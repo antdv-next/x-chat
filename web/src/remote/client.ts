@@ -108,6 +108,7 @@ export class RemoteConnection {
   private reqSeq = 0;
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastActivityAt = 0;
   private retryMs = 800;
   private activeRoute = "";
   private activeHostPubKey = "";
@@ -348,6 +349,7 @@ export class RemoteConnection {
     this.cipher = cipher;
     this.sendChain = Promise.resolve();
     this.recvChain = Promise.resolve();
+    this.lastActivityAt = Date.now();
 
     ws.onmessage = (ev) => {
       // Strictly serialize decryptions so seq verification matches wire arrival order.
@@ -363,6 +365,7 @@ export class RemoteConnection {
             return;
           }
           const plain = await this.cipher.open(raw);
+          this.lastActivityAt = Date.now();
           const msg = decodeWireJSON<WireMessage>(plain);
           this.dispatchWireMessage(msg);
         })
@@ -388,9 +391,17 @@ export class RemoteConnection {
     };
 
     this.pingTimer = setInterval(() => {
-      if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
-        void this.sendEncrypted({ kind: "ping", id: `p-${Date.now()}` }).catch(() => {});
+      if (this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+      // If no frame (including pong) arrived for >65s, assume a half-open socket and reconnect.
+      if (Date.now() - this.lastActivityAt > 65_000) {
+        try {
+          ws.close();
+        } catch {
+          /* ignore */
+        }
+        return;
       }
+      void this.sendEncrypted({ kind: "ping", id: `p-${Date.now()}` }).catch(() => {});
     }, 20_000);
   }
 

@@ -933,9 +933,16 @@ function resetHostStateForSwitch() {
   store.metas = {};
   store.transcripts = {};
   store.lives = {};
+  store.drafts = {};
+  store.draftAttachments = {};
+  store.queues = {};
+  store.loading = {};
   store.spaces = {};
   store.spaceTranscripts = {};
+  store.spaceTranscriptSessions = {};
   store.spaceMembers = {};
+  store.spaceDrafts = {};
+  store.spaceLoading = {};
   store.activeId = null;
   store.activeSpaceId = null;
   store.activeSpaceSessionId = null;

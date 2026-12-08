@@ -14,7 +14,7 @@ await build({
   platform: "node",
   format: "esm",
   target: "node22",
-  minify: false,
+  minify: true,
   sourcemap: false,
   legalComments: "none",
   // cross-spawn & friends are CommonJS; give the ESM bundle a require().
