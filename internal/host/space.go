@@ -1466,6 +1466,45 @@ func hashText(s string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// isPathWithin reports whether target is equal to or nested inside base.
+func isPathWithin(target, base string) bool {
+	target = strings.TrimSpace(target)
+	base = strings.TrimSpace(base)
+	if target == "" || base == "" {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	if realTarget, err := filepath.EvalSymlinks(absTarget); err == nil {
+		absTarget = realTarget
+	}
+	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		absBase = realBase
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
+// canResumeSpaceSession returns true only when a persisted ACP session was
+// opened in the exact same working directory as targetCwd. Legacy spaces
+// upgraded from <sp.Dir> to <sp.Dir>/workspace have an empty SessionCwd and
+// therefore start a fresh session with updated <space-context>.
+func canResumeSpaceSession(ms SpaceMemberState, targetCwd string) bool {
+	if strings.TrimSpace(ms.AcpSessionID) == "" || strings.TrimSpace(ms.SessionCwd) == "" || strings.TrimSpace(targetCwd) == "" {
+		return false
+	}
+	return filepath.Clean(ms.SessionCwd) == filepath.Clean(targetCwd)
+}
+
 // ------------------------------------------------------------ CRUD
 
 func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
@@ -1475,8 +1514,13 @@ func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
 	}
 	in.Description = strings.TrimSpace(in.Description)
 	in.Cwd = expandHome(strings.TrimSpace(in.Cwd))
-	if in.Cwd != "" && !isDir(in.Cwd) {
-		return SpaceInput{}, fmt.Errorf("绑定的工作目录不存在：%s", in.Cwd)
+	if in.Cwd != "" {
+		if !isDir(in.Cwd) {
+			return SpaceInput{}, fmt.Errorf("绑定的工作目录不存在：%s", in.Cwd)
+		}
+		if h.opts.DataDir != "" && isPathWithin(in.Cwd, filepath.Join(h.opts.DataDir, "spaces")) {
+			return SpaceInput{}, errors.New("不能将工作目录绑定到协作空间内部目录，请留空以使用空间独立工作区")
+		}
 	}
 	seen := map[string]bool{}
 	members := make([]string, 0, len(in.MemberBotIDs))
@@ -1823,6 +1867,7 @@ func (h *Host) resetSpaceBotStateAllSessions(spaceID, botID string) {
 	for _, sess := range h.spaces.sessionsOf(spaceID) {
 		h.spaces.setMemberState(spaceID, sess.ID, botID, func(ms *SpaceMemberState) {
 			ms.AcpSessionID = ""
+			ms.SessionCwd = ""
 		})
 	}
 }
@@ -2016,7 +2061,7 @@ func (h *Host) botDisplayName(botID string) string {
 
 func (h *Host) decorateSpace(sp Space) Space {
 	sp.Sessions = h.spaces.sessionsOf(sp.ID)
-	sp.WorkspaceDir = h.resolveSpaceWorkspaceDir(sp, sp.Cwd == "" && sp.Dir != "")
+	sp.WorkspaceDir = effectiveSpaceWorkDir(sp)
 	// Space-level status aggregates every session of the space.
 	running := []string{}
 	pending := 0
@@ -3321,10 +3366,11 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 		Resumed       bool   `json:"resumed"`
 		ConfigOptions []any  `json:"configOptions"`
 	}
+	sessionCwd := ""
 	if scErr == nil {
 		openCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 		defer cancel()
-		sessionCwd := h.resolveSpaceWorkspaceDir(sp, true)
+		sessionCwd = h.resolveSpaceWorkspaceDir(sp, true)
 		ms := h.spaces.memberState(sp.ID, sessionID, bot.ID)
 		params := map[string]any{
 			"key":       spaceSessionKey(sp.ID, sessionID, bot.ID),
@@ -3332,7 +3378,7 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 			"cwd":       sessionCwd,
 			"autoAllow": h.effectiveSpaceAutoAllow(sp, bot),
 		}
-		if ms.AcpSessionID != "" {
+		if canResumeSpaceSession(ms, sessionCwd) {
 			params["resumeId"] = ms.AcpSessionID
 		}
 		if err := sc.call(openCtx, "open", params, &openRes); err != nil {
@@ -3361,6 +3407,7 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 	}
 	h.spaces.setMemberState(sp.ID, sessionID, bot.ID, func(ms *SpaceMemberState) {
 		ms.AcpSessionID = openRes.AcpSessionID
+		ms.SessionCwd = sessionCwd
 	})
 	mVal, mLabel := extractModelFromConfigOptions(openRes.ConfigOptions, bot.ModelValue)
 	tVal, tLabel := extractThoughtFromConfigOptions(openRes.ConfigOptions, bot.ThoughtValue)
@@ -4115,6 +4162,7 @@ func (h *Host) finishSpaceRun(spaceID, sessionID, botID string, turnEnd Event) {
 	if forced, _ := turnEnd["forced"].(bool); forced {
 		h.spaces.setMemberState(spaceID, sessionID, botID, func(s *SpaceMemberState) {
 			s.AcpSessionID = ""
+			s.SessionCwd = ""
 		})
 	}
 
@@ -4620,6 +4668,7 @@ func (h *Host) spaceSessionClosed(spaceID, sessionID, botID, reason string) {
 		// persisted resume id; the next invoke opens a fresh session.
 		h.spaces.setMemberState(spaceID, sessionID, botID, func(s *SpaceMemberState) {
 			s.AcpSessionID = ""
+			s.SessionCwd = ""
 		})
 		h.maybeNotifySpaceSessionDone(spaceID, sessionID, run.botID, run.botName, "error", msg)
 	}

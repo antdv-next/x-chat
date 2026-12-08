@@ -2456,7 +2456,7 @@ async function confirmDelete() {
       @cancel="deleteOpen = false"
     >
       <p class="m-0 text-[13px] text-ink-2">
-        将删除「{{ space.name }}」的全部聊天记录与空间资料目录（SOUL.md / MEMORY.md / ROSTER.md）。
+        将删除「{{ space.name }}」的全部聊天记录与空间资料目录（SOUL.md / MEMORY.md / ROSTER.md）<template v-if="!space.cwd">，以及空间独立工作区（workspace/）中的全部文件</template>。
       </p>
       <p v-if="space.cwd" class="m-0 mt-2 text-[12px] text-ink-3">
         已绑定的项目目录 <code class="font-mono text-ink-2">{{ space.cwd }}</code> 不会被删除。

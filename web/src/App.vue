@@ -29,6 +29,7 @@ import {
   newConversation,
   openWorkspaceFile,
   openWorkspaceSearch,
+  resolveWorkspaceRelPath,
   refreshRemoteStatus,
   store,
   switchToRemoteHost,
@@ -189,6 +190,39 @@ function ctxSelectAll() {
   }
 }
 
+async function openSpaceLink(href: string, cwd: string, spaceDir: string) {
+  const rel = cwd ? resolveWorkspaceRelPath(href, cwd) : null;
+  const metaRel = spaceDir ? resolveWorkspaceRelPath(href, spaceDir) : null;
+  if (rel && metaRel && rel === metaRel) {
+    // Relative link in space mode: prefer the active working directory, but fall
+    // back to spaceDir when the file only exists there (e.g. legacy outputs/).
+    try {
+      await api.workspaceFileInfo(cwd, rel);
+      if (openWorkspaceFile(href, cwd)) {
+        store.spaceFileScope = "workspace";
+        return;
+      }
+    } catch {
+      try {
+        await api.workspaceFileInfo(spaceDir, metaRel);
+        if (openWorkspaceFile(href, spaceDir)) {
+          store.spaceFileScope = "meta";
+          return;
+        }
+      } catch {
+        // Neither exists on disk; fall back to opening against the working dir.
+      }
+    }
+  }
+  if (rel && openWorkspaceFile(href, cwd)) {
+    store.spaceFileScope = "workspace";
+    return;
+  }
+  if (metaRel && openWorkspaceFile(href, spaceDir)) {
+    store.spaceFileScope = "meta";
+  }
+}
+
 // Links in the transcript (and anywhere else): files inside the active
 // workspace open directly in the right-hand file tree; web links and external
 // paths go through the host (browser / file manager).
@@ -197,15 +231,17 @@ function onLinkClick(e: MouseEvent) {
   const href = anchor?.getAttribute("href") ?? "";
   if (!href || href.startsWith("#")) return;
   const cwd = activeWorkspaceCwd.value;
-  if (cwd && openWorkspaceFile(href, cwd)) {
-    if (store.navMode === "space") store.spaceFileScope = "workspace";
-    e.preventDefault();
-    e.stopPropagation();
-    return;
-  }
   const spaceDir = store.navMode === "space" ? activeSpace.value?.dir || "" : "";
-  if (spaceDir && spaceDir !== cwd && openWorkspaceFile(href, spaceDir)) {
-    store.spaceFileScope = "meta";
+  if (spaceDir && spaceDir !== cwd) {
+    const rel = cwd ? resolveWorkspaceRelPath(href, cwd) : null;
+    const metaRel = resolveWorkspaceRelPath(href, spaceDir);
+    if (rel || metaRel) {
+      e.preventDefault();
+      e.stopPropagation();
+      void openSpaceLink(href, cwd, spaceDir);
+      return;
+    }
+  } else if (cwd && openWorkspaceFile(href, cwd)) {
     e.preventDefault();
     e.stopPropagation();
     return;

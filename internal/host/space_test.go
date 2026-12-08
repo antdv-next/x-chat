@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1521,5 +1522,139 @@ func TestSpacePromptDirectoryBoundaries(t *testing.T) {
 	}
 	if unboundHashes.rulesHash == boundHashes.rulesHash {
 		t.Fatalf("expected rulesHash to differ between unbound and project-bound spaces")
+	}
+}
+
+func TestSpaceLegacySessionResumeGuardAndInternalCwdReject(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.presets = []preset{{ID: "claude-code", Name: "Claude Code", Command: exe, Probe: exe}}
+
+	sp, err := api.CreateSpace(SpaceInput{
+		Name:         "升级兼容测试",
+		LeadBotID:    "bot-lead",
+		MemberBotIDs: []string{"bot-lead"},
+	})
+	if err != nil {
+		t.Fatalf("CreateSpace: %v", err)
+	}
+	wantWS := filepath.Join(sp.Dir, "workspace")
+
+	// 1. Binding Cwd inside <DataDir>/spaces (including sp.Dir or sp.Dir/workspace)
+	// must be rejected so DeleteSpace can never delete a user-bound "project dir".
+	for _, bad := range []string{sp.Dir, wantWS, filepath.Join(h.opts.DataDir, "spaces")} {
+		if _, err := api.SetSpaceCwd(sp.ID, bad); err == nil {
+			t.Fatalf("expected SetSpaceCwd(%q) to be rejected", bad)
+		}
+	}
+
+	// 2. decorateSpace must be pure/no-I/O: removing workspace/ and calling decorateSpace
+	// should not recreate it on disk (openSpace / ensureSpaceFiles / connectSpaceSession do).
+	if err := os.RemoveAll(wantWS); err != nil {
+		t.Fatal(err)
+	}
+	dec := h.decorateSpace(sp)
+	if dec.WorkspaceDir != wantWS {
+		t.Fatalf("expected decorated WorkspaceDir %q, got %q", wantWS, dec.WorkspaceDir)
+	}
+	if isDir(wantWS) {
+		t.Fatalf("decorateSpace should not perform disk I/O to create %q", wantWS)
+	}
+	if _, err := api.OpenSpace(sp.ID, sp.ActiveSessionID); err != nil {
+		t.Fatalf("OpenSpace: %v", err)
+	}
+	if !isDir(wantWS) {
+		t.Fatalf("OpenSpace should ensure default workspace dir exists at %q", wantWS)
+	}
+
+	// 3. Legacy space upgrade: persisted member state has an old AcpSessionID from
+	// <sp.Dir> (with empty SessionCwd). connectSpaceSession must NOT pass resumeId
+	// into the new <sp.Dir>/workspace directory, and must persist SessionCwd after
+	// opening so subsequent connects in the same directory DO resume.
+	h.spaces.setMemberState(sp.ID, sp.ActiveSessionID, "bot-lead", func(ms *SpaceMemberState) {
+		ms.AcpSessionID = "legacy-acp-in-sp-dir"
+		ms.SessionCwd = ""
+	})
+
+	reader, writer := io.Pipe()
+	sc := &sidecarProc{
+		stdin:   writer,
+		pending: map[int64]chan rpcResponse{},
+		dead:    make(chan struct{}),
+	}
+	openCalls := make(chan map[string]any, 4)
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		n := 0
+		for scanner.Scan() {
+			var f frame
+			if err := json.Unmarshal(scanner.Bytes(), &f); err != nil {
+				continue
+			}
+			var params map[string]any
+			_ = json.Unmarshal(f.Params, &params)
+			if f.Method == "open" {
+				n++
+				openCalls <- params
+			}
+			sc.mu.Lock()
+			ch := sc.pending[f.ID]
+			delete(sc.pending, f.ID)
+			sc.mu.Unlock()
+			if ch != nil {
+				resumed := params["resumeId"] != nil
+				resp, _ := json.Marshal(map[string]any{
+					"acpSessionId": fmt.Sprintf("fresh-acp-%d", n),
+					"resumed":      resumed,
+				})
+				ch <- rpcResponse{Result: resp}
+			}
+		}
+	}()
+	h.scMu.Lock()
+	h.sc = sc
+	h.scMu.Unlock()
+	t.Cleanup(func() {
+		h.scMu.Lock()
+		h.sc = nil
+		h.scMu.Unlock()
+		_ = writer.Close()
+		_ = reader.Close()
+	})
+
+	leadBot, _ := h.botByID("bot-lead")
+	resumed1, acp1, _, err := h.connectSpaceSession(context.Background(), sp, sp.ActiveSessionID, leadBot)
+	if err != nil {
+		t.Fatalf("connectSpaceSession (legacy upgrade): %v", err)
+	}
+	call1 := <-openCalls
+	if _, hasResume := call1["resumeId"]; hasResume {
+		t.Fatalf("legacy member state with empty SessionCwd must NOT pass resumeId, got %+v", call1)
+	}
+	if call1["cwd"] != wantWS {
+		t.Fatalf("expected cwd=%q, got %v", wantWS, call1["cwd"])
+	}
+	if resumed1 {
+		t.Fatalf("expected resumed=false on legacy cwd upgrade")
+	}
+	msAfter1 := h.spaces.memberState(sp.ID, sp.ActiveSessionID, "bot-lead")
+	if msAfter1.SessionCwd != wantWS || msAfter1.AcpSessionID != acp1 {
+		t.Fatalf("expected persisted SessionCwd=%q and AcpSessionID=%q, got %+v", wantWS, acp1, msAfter1)
+	}
+
+	// Second connect in the same working directory should pass resumeId.
+	resumed2, _, _, err := h.connectSpaceSession(context.Background(), sp, sp.ActiveSessionID, leadBot)
+	if err != nil {
+		t.Fatalf("connectSpaceSession (same cwd resume): %v", err)
+	}
+	call2 := <-openCalls
+	if call2["resumeId"] != acp1 {
+		t.Fatalf("expected resumeId=%q for matching SessionCwd, got %+v", acp1, call2)
+	}
+	if !resumed2 {
+		t.Fatalf("expected resumed=true when SessionCwd matches")
 	}
 }

@@ -398,6 +398,7 @@ type SpaceDetail struct {
 type SpaceMemberState struct {
 	BotID        string `json:"botId"`
 	AcpSessionID string `json:"acpSessionId,omitempty"`
+	SessionCwd   string `json:"sessionCwd,omitempty"`
 	LastSeenSeq  int64  `json:"lastSeenSeq"`
 	SoulHash     string `json:"soulHash,omitempty"`
 	MemoryHash   string `json:"memoryHash,omitempty"`
