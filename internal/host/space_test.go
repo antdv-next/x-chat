@@ -916,12 +916,146 @@ func TestSpaceSessionMigrationAndIsolation(t *testing.T) {
 		t.Fatalf("session not auto-named from first message: %q", d2b.Session.Name)
 	}
 
-	// The last remaining session cannot be deleted.
+	// Deleting one session works, and deleting the last remaining session
+	// replaces it with a fresh empty active session.
 	if err := api.DeleteSpaceSession(sp.ID, migrated); err != nil {
 		t.Fatalf("deleting one of two sessions should work: %v", err)
 	}
-	if err := api.DeleteSpaceSession(sp.ID, sess2.ID); err == nil {
-		t.Fatal("deleting the last remaining session should be rejected")
+	if err := api.DeleteSpaceSession(sp.ID, sess2.ID); err != nil {
+		t.Fatalf("deleting the last remaining session should succeed: %v", err)
+	}
+	afterDelete, err := api.OpenSpace(sp.ID, "")
+	if err != nil {
+		t.Fatalf("open space after deleting last session: %v", err)
+	}
+	if len(afterDelete.Sessions) != 1 || afterDelete.Session.ID == sess2.ID {
+		t.Fatalf("expected 1 fresh replacement session, got %+v (active=%q)", afterDelete.Sessions, afterDelete.Session.ID)
+	}
+	if events := spaceTestTranscript(t, api, afterDelete); len(events) != 0 {
+		t.Fatalf("replacement session should be empty, got %+v", events)
+	}
+
+	// Archiving the last active session also provisions a fresh empty active session,
+	// and deleting that active session keeps archived sessions archived.
+	freshID := afterDelete.Session.ID
+	if err := api.ArchiveSpaceSession(sp.ID, freshID, true); err != nil {
+		t.Fatalf("archiving the last active session should succeed: %v", err)
+	}
+	afterArchive, err := api.OpenSpace(sp.ID, "")
+	if err != nil {
+		t.Fatalf("open space after archiving last active session: %v", err)
+	}
+	if afterArchive.Session.ID == freshID || afterArchive.Session.Archived {
+		t.Fatalf("expected active session to switch to a fresh non-archived session, got %+v", afterArchive.Session)
+	}
+	if err := api.DeleteSpaceSession(sp.ID, afterArchive.Session.ID); err != nil {
+		t.Fatalf("deleting the only active session with archived sibling should succeed: %v", err)
+	}
+	afterDeleteWithArchived, err := api.OpenSpace(sp.ID, "")
+	if err != nil {
+		t.Fatalf("open space after deleting active session with archived sibling: %v", err)
+	}
+	if afterDeleteWithArchived.Session.ID == freshID || afterDeleteWithArchived.Session.Archived {
+		t.Fatalf("archived session should stay archived; active=%+v", afterDeleteWithArchived.Session)
+	}
+	var foundArchived bool
+	for _, s := range afterDeleteWithArchived.Sessions {
+		if s.ID == freshID && s.Archived {
+			foundArchived = true
+		}
+	}
+	if !foundArchived {
+		t.Fatalf("expected archived session %s to remain archived, got %+v", freshID, afterDeleteWithArchived.Sessions)
+	}
+}
+
+func TestSpaceSessionReplacementPersistsAndPreservesArchivedHistory(t *testing.T) {
+	for _, action := range []string{"delete", "archive", "archive-then-delete", "archive-view-then-delete", "archive-view-then-archive"} {
+		t.Run(action, func(t *testing.T) {
+			h, api := newTestSpaceHost(t)
+			sp := lifecycleSpace(t, api, false)
+			sid := sp.ActiveSessionID
+			runKey := spaceRunKey(sp.ID, sid)
+			if _, err := h.spaces.append(runKey, Event{"type": "notice", "text": "my-project history"}); err != nil {
+				t.Fatal(err)
+			}
+			state := h.spaces.setMemberState(sp.ID, sid, "bot-lead", func(ms *SpaceMemberState) {
+				ms.AcpSessionID = "my-project-session"
+				ms.LastSeenSeq = 1
+			})
+			h.spaces.updateSessionPreview(sp.ID, sid, "my-project history")
+			h.spaces.update(sp.ID, func(s *Space) { s.Preview = "my-project history" })
+			var err error
+			if action == "delete" {
+				err = api.DeleteSpaceSession(sp.ID, sid)
+			} else {
+				err = api.ArchiveSpaceSession(sp.ID, sid, true)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			fresh := assertSpaceReplacement(t, h.spaces, sp.ID, sid)
+			if strings.HasPrefix(action, "archive-view") {
+				if _, err := api.OpenSpace(sp.ID, sid); err != nil {
+					t.Fatal(err)
+				}
+				h.spaces.update(sp.ID, func(s *Space) { s.Preview = "my-project history" })
+			}
+			if strings.HasSuffix(action, "then-delete") {
+				if err := api.DeleteSpaceSession(sp.ID, fresh.ID); err != nil {
+					t.Fatal(err)
+				}
+				fresh = assertSpaceReplacement(t, h.spaces, sp.ID, sid, fresh.ID)
+			} else if strings.HasSuffix(action, "then-archive") {
+				if err := api.ArchiveSpaceSession(sp.ID, fresh.ID, true); err != nil {
+					t.Fatal(err)
+				}
+				fresh = assertSpaceReplacement(t, h.spaces, sp.ID, sid, fresh.ID)
+			}
+			h.spaces.flush()
+			h.spaces.closeAllRepos()
+			reopened, err := openSpaceStore(h.opts.DataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(reopened.flush)
+			t.Cleanup(reopened.closeAllRepos)
+			if got := assertSpaceReplacement(t, reopened, sp.ID, sid); got != fresh {
+				t.Fatalf("replacement changed after reload: %+v, want %+v", got, fresh)
+			}
+			sessions := reopened.sessionsOf(sp.ID)
+			if action == "delete" {
+				if len(sessions) != 1 || reopened.hasSession(sp.ID, sid) {
+					t.Fatalf("deleted session survived reload: %+v", sessions)
+				}
+				if _, err := os.Stat(reopened.sessionDir(sp.ID, sid)); !os.IsNotExist(err) {
+					t.Fatalf("deleted directory survived reload: %v", err)
+				}
+				return
+			}
+			wantSessions := 2
+			if strings.HasSuffix(action, "then-archive") {
+				wantSessions = 3
+			}
+			if len(sessions) != wantSessions || fresh.Name != fmt.Sprintf("会话 %d", wantSessions) {
+				t.Fatalf("archived history or unique default name lost: %+v", sessions)
+			}
+			var archived SpaceSession
+			for _, sess := range sessions {
+				if sess.ID == sid {
+					archived = sess
+				}
+			}
+			if !archived.Archived || archived.Name != "会话 1" || archived.Preview != "my-project history" {
+				t.Fatalf("archived metadata changed: %+v", archived)
+			}
+			if events := reopened.transcript(runKey); len(events) != 1 || events[0]["text"] != "my-project history" {
+				t.Fatalf("archived history changed: %+v", events)
+			}
+			if got := reopened.memberState(sp.ID, sid, "bot-lead"); got != state {
+				t.Fatalf("archived member state changed: %+v, want %+v", got, state)
+			}
+		})
 	}
 }
 

@@ -870,8 +870,8 @@ func (a *API) ArchiveSpaceSession(id, sessionID string, archived bool) error {
 	return a.h.archiveSpaceSession(id, sessionID, archived)
 }
 
-// DeleteSpaceSession removes one session (never the last remaining one) and
-// closes its member connections.
+// DeleteSpaceSession removes one session and closes its member connections.
+// If no active session remains, a fresh empty session is created automatically.
 func (a *API) DeleteSpaceSession(id, sessionID string) error {
 	return a.h.deleteSpaceSession(id, sessionID)
 }

@@ -84,9 +84,47 @@ func lifecycleCall(t *testing.T, calls <-chan frame, method, key string) frame {
 	}
 }
 
+func assertSpaceReplacement(t *testing.T, store *spaceStore, spaceID string, previousIDs ...string) SpaceSession {
+	t.Helper()
+	sp, ok := store.get(spaceID)
+	if !ok {
+		t.Fatal("space disappeared during session replacement")
+	}
+	var active SpaceSession
+	count := 0
+	for _, sess := range sp.Sessions {
+		if !sess.Archived {
+			active = sess
+			count++
+		}
+	}
+	if count != 1 || active.ID == "" || sp.ActiveSessionID != active.ID || sp.Preview != "" || active.Preview != "" {
+		t.Fatalf("expected one empty active replacement: %+v", sp)
+	}
+	for _, id := range previousIDs {
+		if active.ID == id {
+			t.Fatalf("replacement reused previous session %s", id)
+		}
+	}
+	if !spaceDefaultSessionNameRe.MatchString(active.Name) {
+		t.Fatalf("replacement name = %q", active.Name)
+	}
+	runKey := spaceRunKey(spaceID, active.ID)
+	if store.latestSeq(runKey) != 0 || len(store.transcript(runKey)) != 0 {
+		t.Fatal("replacement inherited transcript or sequence")
+	}
+	for _, botID := range sp.MemberBotIDs {
+		if state := store.memberState(spaceID, active.ID, botID); state != (SpaceMemberState{BotID: botID}) {
+			t.Fatalf("replacement inherited member state: %+v", state)
+		}
+	}
+	return active
+}
+
 func TestSpaceLifecycleDeleteClosesRunningAndConnecting(t *testing.T) {
-	for _, connecting := range []bool{false, true} {
-		t.Run(fmt.Sprintf("connecting=%t", connecting), func(t *testing.T) {
+	for _, tc := range []struct{ connecting, sole bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		t.Run(fmt.Sprintf("connecting=%t/sole=%t", tc.connecting, tc.sole), func(t *testing.T) {
+			connecting := tc.connecting
 			h, api := newTestSpaceHost(t)
 			exe, err := os.Executable()
 			if err != nil {
@@ -95,8 +133,10 @@ func TestSpaceLifecycleDeleteClosesRunningAndConnecting(t *testing.T) {
 			h.presets = []preset{{ID: "claude-code", Name: "my-agent", Command: exe, Probe: exe}}
 			sp := lifecycleSpace(t, api, true)
 			sid := sp.ActiveSessionID
-			if _, err := api.NewSpaceSession(sp.ID, "my-second-session"); err != nil {
-				t.Fatal(err)
+			if !tc.sole {
+				if _, err := api.NewSpaceSession(sp.ID, "my-second-session"); err != nil {
+					t.Fatal(err)
+				}
 			}
 			runKey := spaceRunKey(sp.ID, sid)
 			key := spaceSessionKey(sp.ID, sid, "bot-lead")
@@ -173,6 +213,9 @@ func TestSpaceLifecycleDeleteClosesRunningAndConnecting(t *testing.T) {
 			}
 			if _, err := os.Stat(h.spaces.sessionDir(sp.ID, sid)); !os.IsNotExist(err) {
 				t.Fatalf("deleted data directory recreated: %v", err)
+			}
+			if tc.sole {
+				assertSpaceReplacement(t, h.spaces, sp.ID, sid)
 			}
 			select {
 			case f := <-calls:
@@ -255,9 +298,15 @@ func TestSpaceLifecycleDeleteValidationHasNoSideEffects(t *testing.T) {
 	rt.pendingDispatches["my-proposal"] = &spacePendingDispatch{}
 	h.spaceMu.Unlock()
 	calls := captureSpacePrompts(t, h)
-	for _, id := range []string{sid, "my-missing-session"} {
-		if err := api.DeleteSpaceSession(sp.ID, id); err == nil {
-			t.Fatalf("delete %s unexpectedly succeeded", id)
+	for _, target := range []struct{ spaceID, sessionID string }{
+		{sp.ID, "my-missing-session"},
+		{sp.ID, ""},
+		{sp.ID, "../" + sid},
+		{"my-missing-space", sid},
+		{"", sid},
+	} {
+		if err := api.DeleteSpaceSession(target.spaceID, target.sessionID); err == nil {
+			t.Fatalf("delete %+v unexpectedly succeeded", target)
 		}
 	}
 	h.spaceMu.Lock()
@@ -275,47 +324,177 @@ func TestSpaceLifecycleDeleteValidationHasNoSideEffects(t *testing.T) {
 	}
 }
 
-func TestSpaceLifecycleConcurrentDeletePreservesLastSession(t *testing.T) {
+func TestSpaceLifecycleConcurrentDeleteCreatesOneReplacement(t *testing.T) {
+	for _, duplicate := range []bool{false, true} {
+		t.Run(fmt.Sprintf("duplicate=%t", duplicate), func(t *testing.T) {
+			h, api := newTestSpaceHost(t)
+			sp := lifecycleSpace(t, api, false)
+			ids := []string{sp.ActiveSessionID, sp.ActiveSessionID}
+			wantSuccess := 1
+			if !duplicate {
+				second, err := api.NewSpaceSession(sp.ID, "my-second-session")
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids[1] = second.ID
+				wantSuccess = 2
+			}
+			h.spaceMu.Lock()
+			for _, sid := range ids {
+				seedReadySession(h.spaceRuntimeLocked(spaceRunKey(sp.ID, sid)), "bot-lead")
+			}
+			h.spaceMu.Unlock()
+			calls, _ := lifecycleSidecar(t, h, nil)
+			start := make(chan struct{})
+			results := make(chan error, len(ids))
+			for _, sid := range ids {
+				go func() {
+					<-start
+					results <- api.DeleteSpaceSession(sp.ID, sid)
+				}()
+			}
+			close(start)
+			success := 0
+			for range ids {
+				if err := <-results; err == nil {
+					success++
+				}
+			}
+			if success != wantSuccess {
+				t.Fatalf("successful deletes = %d, want %d", success, wantSuccess)
+			}
+			fresh := assertSpaceReplacement(t, h.spaces, sp.ID, ids...)
+			if sessions := h.spaces.sessionsOf(sp.ID); len(sessions) != 1 {
+				t.Fatalf("remaining sessions = %d", len(sessions))
+			}
+			closed := map[string]bool{}
+			for range wantSuccess {
+				select {
+				case call := <-calls:
+					var params struct{ Key string }
+					if err := json.Unmarshal(call.Params, &params); err != nil {
+						t.Fatal(err)
+					}
+					if call.Method != "close" || closed[params.Key] ||
+						(params.Key != spaceSessionKey(sp.ID, ids[0], "bot-lead") && params.Key != spaceSessionKey(sp.ID, ids[1], "bot-lead")) {
+						t.Fatalf("unexpected or duplicate close: %s %s", call.Method, params.Key)
+					}
+					closed[params.Key] = true
+				default:
+					t.Fatal("missing close call")
+				}
+			}
+			h.spaceMu.Lock()
+			remaining := len(h.spaceRuntimes)
+			rt := h.spaceRuntimeLocked(spaceRunKey(sp.ID, fresh.ID))
+			sess := seedReadySession(rt, "bot-lead")
+			h.spaceMu.Unlock()
+			if remaining != 0 {
+				t.Fatalf("deleted runtimes retained: %d", remaining)
+			}
+			for _, sid := range ids {
+				if err := api.DeleteSpaceSession(sp.ID, sid); err == nil {
+					t.Fatal("duplicate deletion succeeded")
+				}
+			}
+			h.spaceMu.Lock()
+			intact := h.spaceRuntimes[spaceRunKey(sp.ID, fresh.ID)] == rt && !rt.closing && rt.cancelGen == 0 && rt.sessions["bot-lead"] == sess
+			h.spaceMu.Unlock()
+			if !intact || len(calls) != 0 || assertSpaceReplacement(t, h.spaces, sp.ID, ids...).ID != fresh.ID {
+				t.Fatal("duplicate deletion disturbed replacement")
+			}
+		})
+	}
+}
+
+func TestSpaceLifecycleArchiveDuringDeleteCreatesOneReplacement(t *testing.T) {
+	for _, sameSession := range []bool{false, true} {
+		t.Run(fmt.Sprintf("same-session=%t", sameSession), func(t *testing.T) {
+			h, api := newTestSpaceHost(t)
+			sp := lifecycleSpace(t, api, false)
+			deletedID, archivedID := sp.ActiveSessionID, sp.ActiveSessionID
+			if !sameSession {
+				second, err := api.NewSpaceSession(sp.ID, "my-second-session")
+				if err != nil {
+					t.Fatal(err)
+				}
+				archivedID = second.ID
+			}
+			h.spaceMu.Lock()
+			seedReadySession(h.spaceRuntimeLocked(spaceRunKey(sp.ID, deletedID)), "bot-lead")
+			h.spaceMu.Unlock()
+			calls, respond := lifecycleSidecar(t, h, map[string]bool{"close": true})
+			deleted := make(chan error, 1)
+			go func() { deleted <- api.DeleteSpaceSession(sp.ID, deletedID) }()
+			closeCall := lifecycleCall(t, calls, "close", spaceSessionKey(sp.ID, deletedID, "bot-lead"))
+			defer respond(closeCall)
+			if err := api.ArchiveSpaceSession(sp.ID, archivedID, true); err != nil {
+				t.Fatal(err)
+			}
+			respond(closeCall)
+			select {
+			case err := <-deleted:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("delete did not finish after concurrent archive")
+			}
+			fresh := assertSpaceReplacement(t, h.spaces, sp.ID, deletedID, archivedID)
+			wantSessions := 2
+			if sameSession {
+				wantSessions = 1
+			}
+			h.spaces.flush()
+			reopened, err := openSpaceStore(h.opts.DataDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(reopened.flush)
+			t.Cleanup(reopened.closeAllRepos)
+			if got := assertSpaceReplacement(t, reopened, sp.ID, deletedID, archivedID); got != fresh {
+				t.Fatalf("replacement changed after reload: %+v, want %+v", got, fresh)
+			}
+			if sessions := reopened.sessionsOf(sp.ID); len(sessions) != wantSessions || reopened.hasSession(sp.ID, deletedID) {
+				t.Fatalf("wrong persisted sessions: %+v", sessions)
+			}
+			if !sameSession && !reopened.hasSession(sp.ID, archivedID) {
+				t.Fatal("concurrent archive was lost")
+			}
+		})
+	}
+}
+
+func TestSpaceLifecycleConcurrentArchivesCreateOneReplacement(t *testing.T) {
 	h, api := newTestSpaceHost(t)
 	sp := lifecycleSpace(t, api, false)
 	second, err := api.NewSpaceSession(sp.ID, "my-second-session")
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.spaceMu.Lock()
-	for _, sid := range []string{sp.ActiveSessionID, second.ID} {
-		seedReadySession(h.spaceRuntimeLocked(spaceRunKey(sp.ID, sid)), "bot-lead")
-	}
-	h.spaceMu.Unlock()
-	calls := captureSpacePrompts(t, h)
 	start := make(chan struct{})
 	results := make(chan error, 2)
 	for _, sid := range []string{sp.ActiveSessionID, second.ID} {
 		go func() {
 			<-start
-			results <- api.DeleteSpaceSession(sp.ID, sid)
+			results <- api.ArchiveSpaceSession(sp.ID, sid, true)
 		}()
 	}
 	close(start)
-	success := 0
 	for range 2 {
-		if err := <-results; err == nil {
-			success++
+		if err := <-results; err != nil {
+			t.Fatal(err)
 		}
 	}
-	if success != 1 {
-		t.Fatalf("successful deletes = %d, want 1", success)
+	fresh := assertSpaceReplacement(t, h.spaces, sp.ID, sp.ActiveSessionID, second.ID)
+	if sessions := h.spaces.sessionsOf(sp.ID); len(sessions) != 3 {
+		t.Fatalf("archived sessions lost or duplicate replacements created: %+v", sessions)
 	}
-	sessions := h.spaces.sessionsOf(sp.ID)
-	if len(sessions) != 1 {
-		t.Fatalf("remaining sessions = %d", len(sessions))
+	if err := api.ArchiveSpaceSession(sp.ID, sp.ActiveSessionID, true); err != nil {
+		t.Fatal(err)
 	}
-	h.spaceMu.Lock()
-	survivor := h.spaceRuntimes[spaceRunKey(sp.ID, sessions[0].ID)]
-	intact := survivor != nil && !survivor.closing && survivor.cancelGen == 0 && survivor.sessions["bot-lead"] != nil
-	h.spaceMu.Unlock()
-	if !intact || len(calls) != 1 {
-		t.Fatalf("last session disturbed: intact=%t close calls=%d", intact, len(calls))
+	if got := assertSpaceReplacement(t, h.spaces, sp.ID, sp.ActiveSessionID, second.ID); got != fresh {
+		t.Fatal("duplicate archive replaced the fresh session")
 	}
 }
 

@@ -601,43 +601,76 @@ func (s *spaceStore) renameSession(spaceID, sessionID, name string) (SpaceSessio
 	return SpaceSession{}, errors.New("协作会话不存在")
 }
 
+func (s *spaceStore) nextDefaultSessionNameLocked(spaceID string) string {
+	used := make(map[string]bool, len(s.sessions[spaceID]))
+	for _, x := range s.sessions[spaceID] {
+		used[x.Name] = true
+	}
+	for n := 1; ; n++ {
+		cand := fmt.Sprintf("会话 %d", n)
+		if !used[cand] {
+			return cand
+		}
+	}
+}
+
+func (s *spaceStore) appendFreshSessionLocked(spaceID string) *SpaceSession {
+	t := now()
+	sess := &SpaceSession{
+		ID:        "ss-" + newID(),
+		Name:      s.nextDefaultSessionNameLocked(spaceID),
+		CreatedAt: t,
+		UpdatedAt: t,
+	}
+	s.sessions[spaceID] = append(s.sessions[spaceID], sess)
+	if sp, ok := s.spaces[spaceID]; ok {
+		sp.ActiveSessionID = sess.ID
+		sp.Preview = sess.Preview
+		s.markDirtyLocked("\x00index")
+	}
+	runKey := spaceRunKey(spaceID, sess.ID)
+	s.events[runKey] = []Event{}
+	s.seqs[runKey] = 0
+	s.states[runKey] = map[string]SpaceMemberState{}
+	s.markDirtyLocked("ss:" + spaceID)
+	s.markDirtyLocked("ev:" + runKey)
+	s.markDirtyLocked("st:" + runKey)
+	return sess
+}
+
 func (s *spaceStore) archiveSession(spaceID, sessionID string, archived bool) (SpaceSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	ss := s.loadSessionsLocked(spaceID)
 	var target *SpaceSession
-	activeCount := 0
 	for _, x := range ss {
-		if !x.Archived {
-			activeCount++
-		}
 		if x.ID == sessionID {
 			target = x
+			break
 		}
 	}
 	if target == nil {
 		return SpaceSession{}, errors.New("协作会话不存在")
 	}
-	if archived && !target.Archived && activeCount <= 1 {
-		return SpaceSession{}, errors.New("空间至少保留一个活跃会话")
-	}
 	target.Archived = archived
 	s.markDirtyLocked("ss:" + spaceID)
 	if archived {
-		if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == sessionID {
-			var next *SpaceSession
-			for _, x := range ss {
-				if x.Archived {
-					continue
-				}
-				if next == nil || x.UpdatedAt > next.UpdatedAt {
-					next = x
-				}
+		var next *SpaceSession
+		for _, x := range s.sessions[spaceID] {
+			if x.Archived {
+				continue
 			}
-			if next != nil {
-				sp.ActiveSessionID = next.ID
-				s.markDirtyLocked("\x00index")
+			if next == nil || x.UpdatedAt > next.UpdatedAt {
+				next = x
 			}
+		}
+		if next == nil {
+			next = s.appendFreshSessionLocked(spaceID)
+		}
+		if sp, ok := s.spaces[spaceID]; ok && (sp.ActiveSessionID == sessionID || sp.ActiveSessionID == "") {
+			sp.ActiveSessionID = next.ID
+			sp.Preview = next.Preview
+			s.markDirtyLocked("\x00index")
 		}
 	}
 	s.schedule()
@@ -667,10 +700,6 @@ func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
 	defer s.flushMu.Unlock()
 	s.mu.Lock()
 	ss := s.loadSessionsLocked(spaceID)
-	if len(ss) <= 1 {
-		s.mu.Unlock()
-		return errors.New("空间至少保留一个会话")
-	}
 	idx := -1
 	for i, x := range ss {
 		if x.ID == sessionID {
@@ -697,26 +726,21 @@ func (s *spaceStore) deleteSession(spaceID, sessionID string) error {
 		s.dropRepoOrderLocked(runKey)
 	}
 	s.markDirtyLocked("ss:" + spaceID)
-	if sp, ok := s.spaces[spaceID]; ok && sp.ActiveSessionID == sessionID {
-		var next *SpaceSession
-		for _, x := range s.sessions[spaceID] {
-			if x.Archived {
-				continue
-			}
-			if next == nil || x.UpdatedAt > next.UpdatedAt {
-				next = x
-			}
+	var next *SpaceSession
+	for _, x := range s.sessions[spaceID] {
+		if x.Archived {
+			continue
 		}
-		if next == nil {
-			next = s.sessions[spaceID][0]
-			for _, x := range s.sessions[spaceID] {
-				if x.UpdatedAt > next.UpdatedAt {
-					next = x
-				}
-			}
-			next.Archived = false
+		if next == nil || x.UpdatedAt > next.UpdatedAt {
+			next = x
 		}
+	}
+	if next == nil {
+		next = s.appendFreshSessionLocked(spaceID)
+	}
+	if sp, ok := s.spaces[spaceID]; ok && (sp.ActiveSessionID == sessionID || sp.ActiveSessionID == "") {
 		sp.ActiveSessionID = next.ID
+		sp.Preview = next.Preview
 	}
 	s.markDirtyLocked("\x00index")
 	s.schedule()
@@ -5738,8 +5762,8 @@ func (h *Host) archiveSpaceSession(spaceID, sessionID string, archived bool) err
 }
 
 func (h *Host) deleteSpaceSession(spaceID, sessionID string) error {
-	// Serialize validation through removal, otherwise concurrent deletions can
-	// both tear down a session before one discovers it was the last survivor.
+	// Serialize validation through removal so duplicate deletions cannot tear
+	// down the same session twice.
 	h.spaceDeleteMu.Lock()
 	defer h.spaceDeleteMu.Unlock()
 	sp, ok := h.spaces.get(spaceID)
@@ -5748,9 +5772,6 @@ func (h *Host) deleteSpaceSession(spaceID, sessionID string) error {
 	}
 	if !h.spaces.hasSession(spaceID, sessionID) {
 		return errors.New("协作会话不存在")
-	}
-	if len(sp.Sessions) <= 1 {
-		return errors.New("空间至少保留一个会话")
 	}
 	runKey := spaceRunKey(spaceID, sessionID)
 	h.spaceMu.Lock()

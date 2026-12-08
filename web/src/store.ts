@@ -969,10 +969,15 @@ function onPush(p: Push) {
     case "space_session_removed": {
       const sid = p.sessionId;
       evictSpaceSession(sid);
-      if (store.activeSpaceSessionId === sid) {
-        const next = store.spaces[p.spaceId]?.activeSessionId ?? "";
-        store.activeSpaceSessionId = next || null;
-        if (next) void loadSpace(p.spaceId, next);
+      const sp = store.spaces[p.spaceId];
+      if (sp) {
+        sp.sessions = (sp.sessions ?? []).filter((s) => s.id !== sid);
+        if (sp.activeSessionId === sid) sp.activeSessionId = "";
+      }
+      if (store.activeSpaceId === p.spaceId && store.activeSpaceSessionId === sid) {
+        const next = sp?.sessions?.find((s) => s.id === sp.activeSessionId && !s.archived);
+        store.activeSpaceSessionId = next?.id ?? null;
+        void loadSpace(p.spaceId, next?.id);
       }
       return;
     }
@@ -1997,33 +2002,32 @@ export async function renameSpaceSession(spaceId: string, sessionId: string, nam
 }
 
 export async function archiveSpaceSession(spaceId: string, sessionId: string, archived: boolean) {
+  const generation = hostGeneration;
   await api.archiveSpaceSession(spaceId, sessionId, archived);
+  if (generation !== hostGeneration) return;
   const sp = store.spaces[spaceId];
-  if (sp?.sessions) {
-    const target = sp.sessions.find((s) => s.id === sessionId);
-    if (target) target.archived = archived;
-    if (archived && store.activeSpaceId === spaceId && store.activeSpaceSessionId === sessionId) {
-      const next = sp.sessions.find((s) => !s.archived);
-      if (next) {
-        sp.activeSessionId = next.id;
-        await loadSpace(spaceId, next.id);
-      }
-    }
+  const target = sp?.sessions?.find((s) => s.id === sessionId);
+  if (target) target.archived = archived;
+  if (archived && store.activeSpaceId === spaceId && store.activeSpaceSessionId === sessionId) {
+    const next = sp?.sessions?.find((s) => s.id === sp.activeSessionId && s.id !== sessionId && !s.archived);
+    await loadSpace(spaceId, next?.id);
   }
 }
 
 export async function deleteSpaceSession(spaceId: string, sessionId: string) {
+  const generation = hostGeneration;
   await api.deleteSpaceSession(spaceId, sessionId);
+  if (generation !== hostGeneration) return;
   const sp = store.spaces[spaceId];
   if (sp) {
     sp.sessions = (sp.sessions ?? []).filter((s) => s.id !== sessionId);
-    if (sp.activeSessionId === sessionId) sp.activeSessionId = sp.sessions[0]?.id ?? "";
+    if (sp.activeSessionId === sessionId) sp.activeSessionId = "";
   }
   evictSpaceSession(sessionId);
-  if (store.activeSpaceSessionId === sessionId) {
-    const next = sp?.activeSessionId ?? "";
-    store.activeSpaceSessionId = next || null;
-    if (next) await loadSpace(spaceId, next);
+  if (store.activeSpaceId === spaceId && store.activeSpaceSessionId === sessionId) {
+    const next = sp?.sessions?.find((s) => s.id === sp.activeSessionId && !s.archived);
+    store.activeSpaceSessionId = next?.id ?? null;
+    await loadSpace(spaceId, next?.id);
   }
 }
 

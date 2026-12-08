@@ -257,7 +257,23 @@ onBeforeUnmount(() => {
 const PINNED_GROUP_KEY = "__pinned__";
 const NO_PROJECT_KEY = "__no_project__";
 const BOT_GROUP_PREFIX = "__bot__:";
+const PROJECT_MORE_PREFIX = "__proj_more__:";
+const GROUP_PREVIEW_LIMIT = 6;
 const COLLAPSED_PROJECTS_KEY = "x-chat.collapsedProjects";
+
+const expandedAllProjects = ref<Set<string>>(new Set());
+
+function isProjectShowAll(groupKey: string): boolean {
+  if (store.search.trim()) return true;
+  return expandedAllProjects.value.has(groupKey);
+}
+
+function toggleProjectShowAll(groupKey: string) {
+  const next = new Set(expandedAllProjects.value);
+  if (next.has(groupKey)) next.delete(groupKey);
+  else next.add(groupKey);
+  expandedAllProjects.value = next;
+}
 
 const groupMode = computed<"time" | "project">(() =>
   store.settings?.conversationGroupBy === "project" ? "project" : "time",
@@ -436,15 +452,33 @@ const expandedProjectKeys = computed(() => {
   return projectGroupKeys.value.filter((k) => !collapsedProjects.value.has(k));
 });
 
+const projectGroupCounts = computed(() => {
+  const counts = new Map<string, number>();
+  if (!isProjectMode.value) return counts;
+  for (const m of filtered.value) {
+    if (m.pinned) continue;
+    const key = projectKeyOf(m);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+});
+
 function onProjectExpand(nextExpandedKeys: string[]) {
   if (store.search.trim()) return;
   const expandedSet = new Set(nextExpandedKeys);
   const next = new Set(collapsedProjects.value);
+  let showAllChanged = false;
+  const nextShowAll = new Set(expandedAllProjects.value);
   for (const k of projectGroupKeys.value) {
-    if (expandedSet.has(k)) next.delete(k);
-    else next.add(k);
+    if (expandedSet.has(k)) {
+      next.delete(k);
+    } else {
+      next.add(k);
+      if (nextShowAll.delete(k)) showAllChanged = true;
+    }
   }
   persistCollapsedProjects(next);
+  if (showAllChanged) expandedAllProjects.value = nextShowAll;
 }
 
 function startNewInProject(groupKey: string) {
@@ -466,7 +500,7 @@ function startNewInProject(groupKey: string) {
 
 function renderProjectGroupLabel(group: string, info: { groupInfo: { data: unknown[] } }) {
   if (group === PINNED_GROUP_KEY) return "置顶";
-  const count = info.groupInfo.data.length;
+  const count = projectGroupCounts.value.get(group) ?? info.groupInfo.data.length;
 
   if (group.startsWith(BOT_GROUP_PREFIX)) {
     const botId = group.slice(BOT_GROUP_PREFIX.length);
@@ -565,30 +599,97 @@ const groupableConfig = computed(() => {
   };
 });
 
-const items = computed<ConversationItemType[]>(() =>
-  filtered.value.map((m) => ({
-    key: m.id,
-    label: m.title,
-    group: showArchived.value
-      ? "已归档"
-      : groupMode.value === "project"
-        ? m.pinned
-          ? PINNED_GROUP_KEY
-          : projectKeyOf(m)
-        : groupName(m),
-    "data-meta": m,
-  })),
-);
+const items = computed<ConversationItemType[]>(() => {
+  if (!isProjectMode.value) {
+    return filtered.value.map((m) => ({
+      key: m.id,
+      label: m.title,
+      group: showArchived.value ? "已归档" : groupName(m),
+      "data-meta": m,
+    }));
+  }
+  const out: ConversationItemType[] = [];
+  const searching = Boolean(store.search.trim());
+  const grouped = new Map<string, Meta[]>();
+  const groupOrder: string[] = [];
+  for (const m of filtered.value) {
+    if (m.pinned) {
+      out.push({
+        key: m.id,
+        label: m.title,
+        group: PINNED_GROUP_KEY,
+        "data-meta": m,
+      });
+      continue;
+    }
+    const key = projectKeyOf(m);
+    let bucket = grouped.get(key);
+    if (!bucket) {
+      bucket = [];
+      grouped.set(key, bucket);
+      groupOrder.push(key);
+    }
+    bucket.push(m);
+  }
+  for (const key of groupOrder) {
+    const list = grouped.get(key)!;
+    const showAll = isProjectShowAll(key);
+    const hasMore = list.length > GROUP_PREVIEW_LIMIT;
+    const shown = hasMore && !showAll ? list.slice(0, GROUP_PREVIEW_LIMIT) : list;
+    for (const m of shown) {
+      out.push({
+        key: m.id,
+        label: m.title,
+        group: key,
+        "data-meta": m,
+      });
+    }
+    if (hasMore && !searching) {
+      const remaining = list.length - GROUP_PREVIEW_LIMIT;
+      out.push({
+        key: `${PROJECT_MORE_PREFIX}${key}`,
+        label: showAll ? "收起" : `展开全部 (还有 ${remaining} 条)`,
+        group: key,
+        class: "xc-conv-more-item",
+        "data-more-group": key,
+        "data-more-expanded": showAll,
+        "data-more-remaining": remaining,
+      } as ConversationItemType);
+    }
+  }
+  return out;
+});
+
+function onConvActiveChange(key: string) {
+  if (key.startsWith(PROJECT_MORE_PREFIX)) {
+    toggleProjectShowAll(key.slice(PROJECT_MORE_PREFIX.length));
+    return;
+  }
+  if (!selecting.value) void select(key);
+}
 
 const visibleMetas = computed(() => {
   if (store.navMode === "bot") {
     return expandedBotMetas.value;
   }
-  const main =
-    !isProjectMode.value || store.search.trim()
-      ? filtered.value
-      : filtered.value.filter((m) => m.pinned || !collapsedProjects.value.has(projectKeyOf(m)));
-  return main;
+  if (!isProjectMode.value || store.search.trim()) {
+    return filtered.value;
+  }
+  const seenPerGroup = new Map<string, number>();
+  const out: Meta[] = [];
+  for (const m of filtered.value) {
+    if (m.pinned) {
+      out.push(m);
+      continue;
+    }
+    const key = projectKeyOf(m);
+    if (collapsedProjects.value.has(key)) continue;
+    const count = seenPerGroup.get(key) ?? 0;
+    if (!expandedAllProjects.value.has(key) && count >= GROUP_PREVIEW_LIMIT) continue;
+    seenPerGroup.set(key, count + 1);
+    out.push(m);
+  }
+  return out;
 });
 
 const visibleSelectedIds = computed(() =>
@@ -624,19 +725,39 @@ watch(showArchived, () => {
   if (selecting.value) exitSelectMode();
 });
 
+const activeEligibleMeta = computed(() => {
+  const m = store.activeId ? store.metas[store.activeId] : undefined;
+  return m && !isArchived(m.id) && hasConversationContent(m) ? m : null;
+});
+
+// Watch group eligibility, not list/rank changes, so manual collapse survives metadata updates.
 watch(
-  () => store.activeId,
-  (id) => {
-    if (!id || !isProjectMode.value) return;
-    const m = store.metas[id];
-    if (!m || m.pinned) return;
-    const key = projectKeyOf(m);
+  [
+    () => store.activeId,
+    () => {
+      const m = activeEligibleMeta.value;
+      return m && !m.botId && !m.pinned ? projectKeyOf(m) : null;
+    },
+    () => store.ready && store.navMode === "chat" && isProjectMode.value,
+  ],
+  ([id, key, visible]) => {
+    if (!id || !key || !visible) return;
     if (collapsedProjects.value.has(key)) {
       const next = new Set(collapsedProjects.value);
       next.delete(key);
       persistCollapsedProjects(next);
     }
+    const groupItems = sortedMetas.value.filter(
+      (m) => !m.botId && !m.pinned && !isArchived(m.id) && hasConversationContent(m) && projectKeyOf(m) === key,
+    );
+    const idx = groupItems.findIndex((m) => m.id === id);
+    if (idx >= GROUP_PREVIEW_LIMIT && !expandedAllProjects.value.has(key)) {
+      const next = new Set(expandedAllProjects.value);
+      next.add(key);
+      expandedAllProjects.value = next;
+    }
   },
+  { immediate: true },
 );
 
 watch(
@@ -715,6 +836,19 @@ function statusNodeFor(m: Meta) {
 }
 
 function renderConvLabel(item: ConversationItemType, inBotGroup = false) {
+  const moreInfo = item as unknown as {
+    "data-more-group"?: string;
+    "data-more-expanded"?: boolean;
+    "data-more-remaining"?: number;
+  };
+  if (moreInfo["data-more-group"]) {
+    const expanded = Boolean(moreInfo["data-more-expanded"]);
+    const remaining = moreInfo["data-more-remaining"] ?? 0;
+    return h("span", { class: "xc-conv-more-label" }, [
+      lucideIcon(expanded ? "lucide:chevron-up" : "lucide:chevron-down", 11.5, "flex-none opacity-75"),
+      h("span", expanded ? "收起" : `展开全部 (还有 ${remaining} 条)`),
+    ]);
+  }
   const m = (item as unknown as { "data-meta": Meta })["data-meta"];
   const checked = selecting.value && selectedIds.value.has(m.id);
   const bot = !inBotGroup && m.botId ? botById(m.botId) : undefined;
@@ -802,7 +936,8 @@ async function toggleArchive(m: Meta) {
 const checkSquareIcon = () => lucideIcon("lucide:square-check", 13);
 
 function menuFor(value: ConversationItemType) {
-  const m = (value as unknown as { "data-meta": Meta })["data-meta"];
+  const m = (value as unknown as { "data-meta"?: Meta })["data-meta"];
+  if (!m) return undefined as never;
   const archived = isArchived(m.id);
   const item = (key: string, icon: () => unknown, label: string, danger = false) => ({
     key,
@@ -1076,8 +1211,8 @@ watch(
   },
 );
 
-function botMetasOf(botId: string): Meta[] {
-  const q = botSearch.value.trim().toLowerCase();
+function botMetasOf(botId: string, search = botSearch.value): Meta[] {
+  const q = search.trim().toLowerCase();
   return sortedMetas.value
     .filter((m) => !isArchived(m.id) && m.botId === botId && hasConversationContent(m))
     .filter((m) => !q || m.title.toLowerCase().includes(q) || (m.botName ?? "").toLowerCase().includes(q))
@@ -1095,8 +1230,28 @@ const filteredBots = computed(() => {
   );
 });
 
+const expandedAllBotIds = ref<Set<string>>(new Set());
+
+function isBotShowAll(botId: string): boolean {
+  if (botSearch.value.trim()) return true;
+  return expandedAllBotIds.value.has(botId);
+}
+
+function toggleBotShowAll(botId: string) {
+  const next = new Set(expandedAllBotIds.value);
+  if (next.has(botId)) next.delete(botId);
+  else next.add(botId);
+  expandedAllBotIds.value = next;
+}
+
+function visibleBotMetasOf(botId: string): Meta[] {
+  const all = botMetasOf(botId);
+  if (all.length <= GROUP_PREVIEW_LIMIT || isBotShowAll(botId)) return all;
+  return all.slice(0, GROUP_PREVIEW_LIMIT);
+}
+
 function botItemsOf(botId: string): ConversationItemType[] {
-  return botMetasOf(botId).map((m) => ({
+  return visibleBotMetasOf(botId).map((m) => ({
     key: m.id,
     label: m.title,
     "data-meta": m,
@@ -1107,7 +1262,7 @@ const expandedBotMetas = computed<Meta[]>(() => {
   const res: Meta[] = [];
   for (const b of filteredBots.value) {
     if (isBotExpanded(b.id)) {
-      res.push(...botMetasOf(b.id));
+      res.push(...visibleBotMetasOf(b.id));
     }
   }
   return res;
@@ -1143,24 +1298,43 @@ function isBotExpanded(botId: string): boolean {
 
 function toggleBotRow(botId: string) {
   const next = new Set(expandedBotIds.value);
-  if (next.has(botId)) next.delete(botId);
-  else next.add(botId);
+  if (next.has(botId)) {
+    next.delete(botId);
+    if (expandedAllBotIds.value.has(botId)) {
+      const nextAll = new Set(expandedAllBotIds.value);
+      nextAll.delete(botId);
+      expandedAllBotIds.value = nextAll;
+    }
+  } else {
+    next.add(botId);
+  }
   expandedBotIds.value = next;
 }
 
 watch(
-  () => store.activeId,
-  (id, prev) => {
-    if (!id || id === prev) return;
-    const m = store.metas[id];
-    if (m?.botId && botById(m.botId)) {
-      if (!expandedBotIds.value.has(m.botId)) {
-        const next = new Set(expandedBotIds.value);
-        next.add(m.botId);
-        expandedBotIds.value = next;
-      }
+  [
+    () => store.activeId,
+    () => {
+      const m = activeEligibleMeta.value;
+      return m?.botId && botById(m.botId) ? m.botId : null;
+    },
+    () => store.ready && store.navMode === "bot",
+  ],
+  ([id, botId, visible]) => {
+    if (!id || !botId || !visible) return;
+    if (!expandedBotIds.value.has(botId)) {
+      const next = new Set(expandedBotIds.value);
+      next.add(botId);
+      expandedBotIds.value = next;
+    }
+    const idx = botMetasOf(botId, "").findIndex((m) => m.id === id);
+    if (idx >= GROUP_PREVIEW_LIMIT && !expandedAllBotIds.value.has(botId)) {
+      const nextAll = new Set(expandedAllBotIds.value);
+      nextAll.add(botId);
+      expandedAllBotIds.value = nextAll;
     }
   },
+  { immediate: true },
 );
 
 watch(
@@ -1312,6 +1486,7 @@ async function confirmDeleteSpaceItem() {
 // ------------------------------------------------------------ 空间会话列表（仿 Bot 模式展开）
 
 const expandedSpaceIds = ref<Set<string>>(new Set());
+const expandedAllSpaceIds = ref<Set<string>>(new Set());
 const expandedArchivedSessionSpaces = ref<Set<string>>(new Set());
 
 function isSpaceExpanded(id: string): boolean {
@@ -1319,10 +1494,30 @@ function isSpaceExpanded(id: string): boolean {
   return expandedSpaceIds.value.has(id);
 }
 
+function isSpaceShowAll(spaceId: string): boolean {
+  if (spaceSearch.value.trim()) return true;
+  return expandedAllSpaceIds.value.has(spaceId);
+}
+
+function toggleSpaceShowAll(spaceId: string) {
+  const next = new Set(expandedAllSpaceIds.value);
+  if (next.has(spaceId)) next.delete(spaceId);
+  else next.add(spaceId);
+  expandedAllSpaceIds.value = next;
+}
+
 function toggleSpaceRow(id: string) {
   const next = new Set(expandedSpaceIds.value);
-  if (next.has(id)) next.delete(id);
-  else next.add(id);
+  if (next.has(id)) {
+    next.delete(id);
+    if (expandedAllSpaceIds.value.has(id)) {
+      const nextAll = new Set(expandedAllSpaceIds.value);
+      nextAll.delete(id);
+      expandedAllSpaceIds.value = nextAll;
+    }
+  } else {
+    next.add(id);
+  }
   expandedSpaceIds.value = next;
 }
 
@@ -1341,11 +1536,21 @@ function rawActiveSpaceSessions(sp: Space) {
 }
 
 function activeSpaceSessions(sp: Space) {
-  return rawActiveSpaceSessions(sp).filter(hasSpaceSessionContent);
+  return rawActiveSpaceSessions(sp)
+    .filter(hasSpaceSessionContent)
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+function visibleActiveSpaceSessions(sp: Space) {
+  const all = activeSpaceSessions(sp);
+  if (all.length <= GROUP_PREVIEW_LIMIT || isSpaceShowAll(sp.id)) return all;
+  return all.slice(0, GROUP_PREVIEW_LIMIT);
 }
 
 function archivedSpaceSessions(sp: Space) {
-  return (sp.sessions ?? []).filter((s) => Boolean(s.archived));
+  return (sp.sessions ?? [])
+    .filter((s) => Boolean(s.archived))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 function toggleArchivedSpaceSessions(spaceId: string) {
@@ -1357,9 +1562,19 @@ function toggleArchivedSpaceSessions(spaceId: string) {
 
 
 watch(
-  () => store.activeSpaceId,
-  (id) => {
-    if (id && !expandedSpaceIds.value.has(id)) toggleSpaceRow(id);
+  [() => store.activeSpaceId, () => store.activeSpaceSessionId],
+  ([id, sid]) => {
+    if (!id) return;
+    if (!expandedSpaceIds.value.has(id)) toggleSpaceRow(id);
+    if (!sid) return;
+    const sp = store.spaces[id];
+    if (!sp) return;
+    const idx = activeSpaceSessions(sp).findIndex((s) => s.id === sid);
+    if (idx >= GROUP_PREVIEW_LIMIT && !expandedAllSpaceIds.value.has(id)) {
+      const nextAll = new Set(expandedAllSpaceIds.value);
+      nextAll.add(id);
+      expandedAllSpaceIds.value = nextAll;
+    }
   },
   { immediate: true },
 );
@@ -1586,7 +1801,7 @@ async function confirmDeleteSpaceSession() {
           :groupable="groupableConfig"
           class="xc-convs"
           :class="{ 'is-selecting': selecting, 'is-project-mode': isProjectMode }"
-          @active-change="(key: string) => { if (!selecting) void select(key); }"
+          @active-change="onConvActiveChange"
         />
         <div
           v-else
@@ -1780,16 +1995,37 @@ async function confirmDeleteSpaceSession() {
 
             <div class="xc-collapse" :class="{ 'is-open': isBotExpanded(b.id) }">
               <div class="xc-collapse-inner pt-[4px] pb-[4px]">
-                <Conversations
-                  v-if="botItemsOf(b.id).length"
-                  :items="botItemsOf(b.id)"
-                  :active-key="selecting ? undefined : (store.activeId ?? undefined)"
-                  :label-render="botLabelRender"
-                  :menu="selecting ? undefined : menuFor"
-                  class="xc-convs xc-bot-convs"
-                  :class="{ 'is-selecting': selecting }"
-                  @active-change="(key: string) => { if (!selecting) void select(key); }"
-                />
+                <template v-if="botItemsOf(b.id).length">
+                  <Conversations
+                    :items="botItemsOf(b.id)"
+                    :active-key="selecting ? undefined : (store.activeId ?? undefined)"
+                    :label-render="botLabelRender"
+                    :menu="selecting ? undefined : menuFor"
+                    class="xc-convs xc-bot-convs"
+                    :class="{ 'is-selecting': selecting }"
+                    @active-change="(key: string) => { if (!selecting) void select(key); }"
+                  />
+                  <button
+                    v-if="!botSearch.trim() && botMetasOf(b.id).length > GROUP_PREVIEW_LIMIT"
+                    type="button"
+                    class="xc-group-more-btn pl-[14px]"
+                    @click.stop="toggleBotShowAll(b.id)"
+                  >
+                    <Icon
+                      :icon="isBotShowAll(b.id) ? 'lucide:chevron-up' : 'lucide:chevron-down'"
+                      :width="11.5"
+                      :height="11.5"
+                      class="flex-none opacity-75"
+                    />
+                    <span>
+                      {{
+                        isBotShowAll(b.id)
+                          ? "收起"
+                          : `展开全部 (还有 ${botMetasOf(b.id).length - GROUP_PREVIEW_LIMIT} 条)`
+                      }}
+                    </span>
+                  </button>
+                </template>
                 <button
                   v-else
                   type="button"
@@ -1995,17 +2231,16 @@ async function confirmDeleteSpaceSession() {
               <div class="xc-collapse-inner pl-2.5 pt-[2px] pb-[2px] flex flex-col gap-[1px]">
                 <template v-if="activeSpaceSessions(sp).length > 0">
                   <div
-                    v-for="s in activeSpaceSessions(sp)"
+                    v-for="s in visibleActiveSpaceSessions(sp)"
                     :key="s.id"
                     role="button"
                     tabindex="0"
-                    class="group/ss ss-row relative w-full border-0 pl-2.5 pr-2 py-[6px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-colors duration-130"
-                    :class="[
+                    class="group/ss ss-row has-actions relative w-full border-0 pl-2.5 pr-2 py-[6px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-colors duration-130"
+                    :class="
                       store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
                         ? 'bg-surface text-ink shadow-card border border-solid border-line'
-                        : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink border border-solid border-transparent',
-                      (sp.sessions?.length ?? 0) > 1 ? 'has-actions' : '',
-                    ]"
+                        : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink border border-solid border-transparent'
+                    "
                     @click.stop="selectSpaceSession(sp.id, s.id)"
                   >
                     <div class="relative flex items-center gap-1.5 min-w-0">
@@ -2023,16 +2258,14 @@ async function confirmDeleteSpaceSession() {
                         {{ s.name }}
                       </span>
                       <span
-                        class="font-mono text-[10px] text-ink-3 flex-none transition-opacity duration-120"
-                        :class="{ 'group-hover/ss:opacity-0': (sp.sessions?.length ?? 0) > 1 }"
+                        class="font-mono text-[10px] text-ink-3 flex-none transition-opacity duration-120 group-hover/ss:opacity-0"
                       >
                         {{ ago(s.updatedAt) }}
                       </span>
                       <div
-                        v-if="(sp.sessions?.length ?? 0) > 1"
                         class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/ss:opacity-100 group-hover/ss:pointer-events-auto transition-opacity"
                       >
-                        <Tooltip v-if="rawActiveSpaceSessions(sp).length > 1" title="归档会话" :mouse-enter-delay="0.3">
+                        <Tooltip title="归档会话" :mouse-enter-delay="0.3">
                           <button
                             type="button"
                             class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
@@ -2058,6 +2291,26 @@ async function confirmDeleteSpaceSession() {
                       s.preview
                     }}</span>
                   </div>
+                  <button
+                    v-if="!spaceSearch.trim() && activeSpaceSessions(sp).length > GROUP_PREVIEW_LIMIT"
+                    type="button"
+                    class="xc-group-more-btn pl-2.5"
+                    @click.stop="toggleSpaceShowAll(sp.id)"
+                  >
+                    <Icon
+                      :icon="isSpaceShowAll(sp.id) ? 'lucide:chevron-up' : 'lucide:chevron-down'"
+                      :width="11.5"
+                      :height="11.5"
+                      class="flex-none opacity-75"
+                    />
+                    <span>
+                      {{
+                        isSpaceShowAll(sp.id)
+                          ? "收起"
+                          : `展开全部 (还有 ${activeSpaceSessions(sp).length - GROUP_PREVIEW_LIMIT} 条)`
+                      }}
+                    </span>
+                  </button>
                 </template>
                 <button
                   v-else

@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
     bootstrap: vi.fn(), agents: vi.fn(), open: vi.fn(), openSpace: vi.fn(), resumeSpaceStream: vi.fn(), sendSpace: vi.fn(),
     remoteStatus: vi.fn(), create: vi.fn(), createWorktree: vi.fn(), attachWorktree: vi.fn(), connect: vi.fn(), send: vi.fn(),
     setConfig: vi.fn(), setMode: vi.fn(), saveSettings: vi.fn(), probeModels: vi.fn(), refreshModels: vi.fn(),
+    deleteSpaceSession: vi.fn(), archiveSpaceSession: vi.fn(),
   },
 }));
 vi.mock("./api", () => ({
@@ -339,6 +340,7 @@ describe("Space load selection and lifetime", () => {
   it("captures selection for implicit loads triggered by session removal", async () => {
     await mod.selectSpaceSession("A", "old");
     mod.store.spaces.A.activeSessionId = "replacement";
+    mod.store.spaces.A.sessions?.push(detail("A", "replacement").session);
     const open = deferred<SpaceDetail>();
     const entered = deferred<void>();
     mocks.api.openSpace.mockImplementation(async (id: string, sid: string) => {
@@ -391,6 +393,118 @@ describe("Space load selection and lifetime", () => {
     expect(mod.store.spaceTranscriptSessions).toEqual({});
     expect(mod.store.spaceTranscripts).toEqual({});
     expect(mod.store.spaces.A).toBeUndefined();
+  });
+});
+
+describe("Space session replacement", () => {
+  async function openCurrent() {
+    const current = detail("A", "current");
+    const history = { ...detail("A", "history").session, archived: true };
+    current.space.sessions = current.sessions = [current.session, history];
+    mocks.api.openSpace.mockResolvedValueOnce(current);
+    await mod.selectSpaceSession("A", "current");
+    mocks.api.openSpace.mockClear();
+    return history;
+  }
+
+  const operations = ["delete", "archive"] as const;
+  function mutate(operation: typeof operations[number]) {
+    return operation === "delete"
+      ? mod.deleteSpaceSession("A", "current")
+      : mod.archiveSpaceSession("A", "current", true);
+  }
+
+  it.each(operations.flatMap((operation) => [
+    { operation, pushFirst: false }, { operation, pushFirst: true },
+  ]))("selects the fresh session after $operation, pushFirst=$pushFirst", async ({ operation, pushFirst }) => {
+    const history = await openCurrent();
+    const replacement = detail("A", "fresh");
+    replacement.space.sessions = replacement.sessions = [history, replacement.session];
+    if (operation === "archive") replacement.sessions.push({ ...detail("A", "current").session, archived: true });
+    mocks.api.openSpace.mockResolvedValue(replacement);
+    const response = deferred<void>();
+    const api = operation === "delete" ? mocks.api.deleteSpaceSession : mocks.api.archiveSpaceSession;
+    api.mockReturnValueOnce(response.promise);
+    const pending = mutate(operation);
+    const pushReplacement = () => {
+      mocks.listener({ kind: "space_meta", spaceId: "A", space: replacement.space });
+      if (operation === "delete") mocks.listener({ kind: "space_session_removed", spaceId: "A", sessionId: "current" });
+    };
+    if (pushFirst) {
+      pushReplacement();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    response.resolve();
+    await pending;
+    if (!pushFirst) {
+      pushReplacement();
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(mocks.api.openSpace).toHaveBeenCalledWith("A", pushFirst ? "fresh" : "");
+    expect(mocks.api.openSpace.mock.calls.every(([, sid]) => sid !== "history" && sid !== "current")).toBe(true);
+    expect(mod.store.activeSpaceSessionId).toBe("fresh");
+    expect(mod.store.spaces.A.sessions?.find((s) => s.id === "history")?.archived).toBe(true);
+    if (operation === "delete") expect(mod.store.spaceTranscriptSessions.current).toBeUndefined();
+  });
+
+  it("resolves a removal push without replacement metadata through the backend", async () => {
+    const history = await openCurrent();
+    const replacement = detail("A", "fresh");
+    replacement.space.sessions = replacement.sessions = [history, replacement.session];
+    mocks.api.openSpace.mockResolvedValue(replacement);
+    mocks.listener({ kind: "space_session_removed", spaceId: "A", sessionId: "current" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.api.openSpace).toHaveBeenCalledWith("A", "");
+    expect(mod.store.activeSpaceSessionId).toBe("fresh");
+  });
+
+  it.each(operations)("does not steal a newer selection while %s replacement loads", async (operation) => {
+    await openCurrent();
+    const open = deferred<SpaceDetail>();
+    const entered = deferred<void>();
+    mocks.api.openSpace.mockImplementation(async (id: string, sid: string) => {
+      if (id === "A") { entered.resolve(); return open.promise; }
+      return detail(id, sid);
+    });
+    const pending = mutate(operation);
+    await entered.promise;
+    await mod.selectSpaceSession("B", "B-session");
+    open.resolve(detail("A", "fresh"));
+    await pending;
+    expect(mod.store.activeSpaceId).toBe("B");
+    expect(mod.store.activeSpaceSessionId).toBe("B-session");
+  });
+
+  it.each(operations)("ignores a delayed %s response after switching hosts", async (operation) => {
+    await openCurrent();
+    const response = deferred<void>();
+    const api = operation === "delete" ? mocks.api.deleteSpaceSession : mocks.api.archiveSpaceSession;
+    api.mockReturnValueOnce(response.promise);
+    const pending = mutate(operation);
+    await mod.switchToRemoteHost(null);
+    await openCurrent();
+    const current = mod.store.spaceTranscriptSessions.current;
+    response.resolve();
+    await pending;
+    expect(mocks.api.openSpace).not.toHaveBeenCalled();
+    expect(mod.store.spaceTranscriptSessions.current).toBe(current);
+    expect(mod.store.spaces.A.sessions?.find((s) => s.id === "current")?.archived).toBeFalsy();
+    expect(mod.store.activeSpaceSessionId).toBe("current");
+  });
+
+  it.each(operations)("does not navigate after %s if another session was selected", async (operation) => {
+    await openCurrent();
+    const response = deferred<void>();
+    const api = operation === "delete" ? mocks.api.deleteSpaceSession : mocks.api.archiveSpaceSession;
+    api.mockReturnValueOnce(response.promise);
+    const pending = mutate(operation);
+    await mod.selectSpaceSession("B", "B-session");
+    mocks.api.openSpace.mockClear();
+    response.resolve();
+    await pending;
+    expect(mocks.api.openSpace).not.toHaveBeenCalled();
+    expect(mod.store.activeSpaceId).toBe("B");
+    expect(mod.store.activeSpaceSessionId).toBe("B-session");
   });
 });
 
