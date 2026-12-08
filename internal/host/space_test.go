@@ -2441,3 +2441,98 @@ func TestSpaceQueueVisibilityCancelAndSteer(t *testing.T) {
 	}
 	h.spaceMu.Unlock()
 }
+
+// pi-acp reports a failed pi turn as a bare end_turn; the sidecar recovers the
+// reason from pi's session file and, for a space run, hands it over as
+// turn_end.error. That must fail the run and suppress the generic "empty reply"
+// notice + retry that an errorless empty end_turn would trigger.
+func TestSpaceAgentErrorFailsRunWithoutEmptyTurnRetry(t *testing.T) {
+	const piError = "Connection error.: bad port"
+	for _, tc := range []struct {
+		name       string
+		agentError string
+		wantEmpty  bool
+	}{
+		{name: "with agent error", agentError: piError},
+		{name: "empty end_turn only", wantEmpty: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, api := newTestSpaceHost(t)
+			sp, err := api.CreateSpace(SpaceInput{
+				Name:         "agent 错误",
+				LeaderMode:   "bot",
+				LeadBotID:    "bot-lead",
+				MemberBotIDs: []string{"bot-lead", "bot-fe"},
+			})
+			if err != nil {
+				t.Fatalf("CreateSpace: %v", err)
+			}
+			runKey := spaceRunKey(sp.ID, sp.ActiveSessionID)
+			h.spaceMu.Lock()
+			rt := h.spaceRuntimeLocked(runKey)
+			run := &spaceRun{
+				runID:     "run-err",
+				spaceID:   sp.ID,
+				sessionID: sp.ActiveSessionID,
+				botID:     "bot-lead",
+				botName:   "Lead",
+				isLead:    true,
+				source:    "lead",
+				startedAt: now() - 200,
+				cancelGen: rt.cancelGen,
+				handoffs:  map[string]*spaceHandoff{},
+			}
+			rt.sessions["bot-lead"] = &spaceMemberSession{
+				botID:     "bot-lead",
+				status:    "running",
+				pending:   map[string]bool{},
+				activeRun: run,
+			}
+			h.spaceMu.Unlock()
+
+			turnEnd := Event{"type": "turn_end", "stopReason": "end_turn"}
+			if tc.agentError != "" {
+				turnEnd["error"] = tc.agentError
+			}
+			h.finishSpaceRun(sp.ID, sp.ActiveSessionID, "bot-lead", turnEnd)
+
+			detail, err := api.OpenSpace(sp.ID, sp.ActiveSessionID)
+			if err != nil {
+				t.Fatalf("OpenSpace: %v", err)
+			}
+			sawRunEnd, sawEmptyNotice := false, false
+			for _, ev := range spaceTestTranscript(t, api, detail) {
+				switch ev["type"] {
+				case "bot_run_end":
+					if ev["runId"] != "run-err" {
+						continue
+					}
+					got, _ := ev["error"].(string)
+					if got != tc.agentError {
+						t.Fatalf("bot_run_end error = %q, want %q", got, tc.agentError)
+					}
+					sawRunEnd = true
+				case "notice":
+					if text, _ := ev["text"].(string); strings.Contains(text, "本次回复为空") {
+						sawEmptyNotice = true
+					}
+				}
+			}
+			if !sawRunEnd {
+				t.Fatal("missing bot_run_end for the failed run")
+			}
+			if sawEmptyNotice != tc.wantEmpty {
+				t.Fatalf("empty-turn notice = %v, want %v", sawEmptyNotice, tc.wantEmpty)
+			}
+			h.spaceMu.Lock()
+			pendingRetries := h.spaceRuntimes[runKey].pendingRetries
+			h.spaceMu.Unlock()
+			if tc.wantEmpty && pendingRetries != 1 {
+				t.Fatalf("empty turn should schedule one retry, got %d", pendingRetries)
+			}
+			if !tc.wantEmpty && pendingRetries != 0 {
+				t.Fatalf("failed run must not be retried as an empty turn, got %d", pendingRetries)
+			}
+		})
+	}
+}

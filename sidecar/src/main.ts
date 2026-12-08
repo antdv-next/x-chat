@@ -1003,25 +1003,30 @@ function pump(live: Live): void {
             disarmWatchdog(live);
             live.turnActive = false;
             const failed = end.stopReason === "end_turn" && !end.error;
-            // Space runs already diagnose empty turns (with a retry) in the
-            // host, so only chats report here.
             const chat = !live.key.startsWith("space:");
+            // pi-acp reports a failed pi turn as a bare end_turn. The reason is
+            // still in pi's own session file, so recover it and report it:
+            // chats get a notice before the turn closes, space runs hand it to
+            // the host as the run's error (a failed run and space_done
+            // notification, and no generic empty-turn retry on top).
             const agentError =
-              failed && chat && live.piBridge && live.turnStartedAt > 0
+              failed && live.piBridge && live.turnStartedAt > 0
                 ? lastPiTurnError(live.cwd, live.turnStartedAt, { ...process.env, ...live.agentEnv })
                 : null;
+            // Space runs diagnose their own empty turns (with a retry).
             const empty = failed && chat && !agentError && live.turnOutput === 0;
-            const notice = agentError
+            const notice = agentError && chat
               ? failedTurnNotice(live.agentId, agentError)
               : empty
                 ? emptyTurnNotice(live.agentId, live.agentEntry.stderrTail)
                 : null;
+            const turnEnd = agentError && !chat ? { ...end, error: agentError } : end;
             flush(live);
             notify("events", {
               key: live.key,
               events: [
                 ...(notice ? [{ type: "notice", level: "warn", text: notice } as SessionEvent] : []),
-                { type: "turn_end", ...end },
+                { type: "turn_end", ...turnEnd },
               ],
             });
             continue;
