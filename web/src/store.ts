@@ -938,15 +938,27 @@ function resetHostStateForSwitch() {
   store.bootError = "";
   store.remoteStandby = false;
   store.boot = null;
+  store.settings = null;
+  store.agents = [];
   store.metas = {};
   store.transcripts = {};
   store.lives = {};
+  store.drafts = {};
+  store.draftAttachments = {};
+  store.queues = {};
+  store.loading = {};
   store.spaces = {};
   store.spaceTranscripts = {};
+  store.spaceTranscriptSessions = {};
   store.spaceMembers = {};
+  store.spaceDrafts = {};
+  store.spaceLoading = {};
   store.activeId = null;
   store.activeSpaceId = null;
   store.activeSpaceSessionId = null;
+  store.spaceDialogOpen = false;
+  store.spaceDialogEditId = null;
+  store.spaceInspectBotId = null;
   store.turnOutcome = {};
   store.spaceOutcome = {};
 }

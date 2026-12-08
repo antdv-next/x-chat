@@ -13,7 +13,7 @@ import {
 import { MessageScroller } from "@antdv-next/x-pro";
 import type { MessageScrollerItem, MessageScrollerRef } from "@antdv-next/x-pro";
 import { Checkbox, Dropdown, Modal, Tooltip, message } from "antdv-next";
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRaw, watch } from "vue";
 import { api } from "../api";
 import {
   activeLive,
@@ -47,7 +47,7 @@ import {
   switchAgent,
   worktreeStatus,
 } from "../store";
-import { answerText, userText } from "../transcript";
+import { userText, type Turn } from "../transcript";
 import { getBotPreset, resolveBotAvatar, stateForLiveStatus } from "../botAvatar";
 import type { Block, PermissionOption, WorktreeStatus } from "../types";
 import AsyncSkeleton from "./AsyncSkeleton.vue";
@@ -128,6 +128,8 @@ const pendingPerms = computed(() => {
     options: PermissionOption[];
   }[] = [];
   for (const t of turns.value) {
+    // finalizeSegments marks all unresolved permissions on turn_end, so ended turns cannot have pending ones.
+    if (t.end) continue;
     for (const seg of t.segments) {
       if (seg.kind === "permission" && !seg.resolved) {
         list.push({
@@ -243,15 +245,59 @@ function openBotSettings() {
   openBots("list", meta.value.botId);
 }
 
+// Extract a bounded single-line preview without concatenating or regex-scanning
+// multi-kilobyte streaming responses on every delta.
+function answerPreview(turn: Turn, maxLen: number): string | undefined {
+  let out = "";
+  for (const seg of turn.segments) {
+    if (seg.kind !== "text") continue;
+    const trimmed = seg.text.trimStart();
+    if (!trimmed) continue;
+    const budget = (maxLen - out.length + 1) * 4;
+    const chunk = trimmed.slice(0, budget).replace(/\s+/g, " ").trim();
+    if (!chunk) continue;
+    out = out ? `${out} ${chunk}` : chunk;
+    if (out.length > maxLen) return `${out.slice(0, maxLen)}…`;
+  }
+  return out || undefined;
+}
+
+const scrollerItemCache = new WeakMap<
+  Turn,
+  { index: number; endT: number; segLen: number; textLen: number; item: MessageScrollerItem }
+>();
+
 const scrollerItems = computed<MessageScrollerItem[]>(() =>
   turns.value.map((t, i) => {
+    const raw = toRaw(t);
+    const endT = t.end?.t;
+    const segLen = t.segments.length;
+    let textLen = 0;
+    if (endT !== undefined) {
+      // Ended turns still accept late frames for up to 2s (see transcript
+      // currentTurn), so text length is part of the cache key.
+      for (const seg of t.segments) if (seg.kind === "text") textLen += seg.text.length;
+      const cached = scrollerItemCache.get(raw);
+      if (
+        cached &&
+        cached.index === i &&
+        cached.endT === endT &&
+        cached.segLen === segLen &&
+        cached.textLen === textLen
+      ) {
+        return cached.item;
+      }
+    }
     const prompt = stripInjectedContextText(userText(t.user?.blocks ?? [])).replace(/\s+/g, " ").trim();
-    const reply = answerText(t).replace(/\s+/g, " ").trim();
-    return {
+    const item: MessageScrollerItem = {
       id: t.id,
       title: prompt ? (prompt.length > 36 ? `${prompt.slice(0, 36)}…` : prompt) : `第 ${i + 1} 轮对话`,
-      description: reply ? (reply.length > 56 ? `${reply.slice(0, 56)}…` : reply) : undefined,
+      description: answerPreview(t, 56),
     };
+    if (endT !== undefined) {
+      scrollerItemCache.set(raw, { index: i, endT, segLen, textLen, item });
+    }
+    return item;
   }),
 );
 
@@ -269,6 +315,8 @@ const shortCwd = computed(() => {
   return p;
 });
 
+let scrollableRaf = 0;
+
 function updateScrollable() {
   const vp = scroller.value?.viewportElement;
   if (!vp) {
@@ -282,6 +330,14 @@ function updateScrollable() {
   }
 }
 
+function scheduleUpdateScrollable() {
+  if (scrollableRaf) return;
+  scrollableRaf = requestAnimationFrame(() => {
+    scrollableRaf = 0;
+    updateScrollable();
+  });
+}
+
 function scrollToBottom(smooth = false) {
   jumpLockUntil = 0;
   scroller.value?.setFollowing(true);
@@ -290,9 +346,8 @@ function scrollToBottom(smooth = false) {
 
 watch(
   () => [meta.value.id, transcript.value?.version, turns.value.length],
-  async () => {
-    await nextTick();
-    updateScrollable();
+  () => {
+    scheduleUpdateScrollable();
   },
 );
 
@@ -317,13 +372,19 @@ onMounted(async () => {
   await nextTick();
   scrollToBottom();
   updateScrollable();
-  window.addEventListener("resize", updateScrollable);
+  window.addEventListener("resize", scheduleUpdateScrollable);
   const id = meta.value.id;
   requestAnimationFrame(() => {
     if (meta.value?.id === id && live.value.status === "idle") void connect(id);
   });
 });
-onBeforeUnmount(() => window.removeEventListener("resize", updateScrollable));
+onBeforeUnmount(() => {
+  window.removeEventListener("resize", scheduleUpdateScrollable);
+  if (scrollableRaf) {
+    cancelAnimationFrame(scrollableRaf);
+    scrollableRaf = 0;
+  }
+});
 
 const usage = computed(() => live.value.usage ?? null);
 const contextPct = computed(() => {

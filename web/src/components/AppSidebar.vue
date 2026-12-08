@@ -15,7 +15,7 @@ import {
 } from "@antdv-next/icons";
 import { Checkbox, Dropdown, Input, Modal, Tooltip, message } from "antdv-next";
 import { Icon, addCollection, type IconifyJSON } from "@iconify/vue";
-import rawLucide from "@iconify-json/lucide/icons.json";
+import rawLucide from "virtual:iconify-lucide";
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { inApp } from "../api";
 import { activeRemoteHost, remoteState } from "../remote/hosts";
@@ -63,8 +63,8 @@ import SpaceAvatarStack, { type SpaceStackAvatar } from "./SpaceAvatarStack.vue"
 
 addCollection(rawLucide as unknown as IconifyJSON);
 
-const lucideIcon = (name: string, size = 14, className?: string) =>
-  h(Icon, { icon: `lucide:${name}`, width: size, height: size, class: className });
+const lucideIcon = (icon: `lucide:${string}`, size = 14, className?: string) =>
+  h(Icon, { icon, width: size, height: size, class: className });
 
 const activeRemote = computed(() => activeRemoteHost());
 const canReturnLocal = computed(() => inApp || remoteState.hasLocalHost);
@@ -504,7 +504,7 @@ function renderProjectGroupLabel(group: string, info: { groupInfo: { data: unkno
                         startNewInProject(group);
                       },
                     },
-                    [lucideIcon("plus", 12)],
+                    [lucideIcon("lucide:plus", 12)],
                   ),
               },
             )
@@ -519,7 +519,7 @@ function renderProjectGroupLabel(group: string, info: { groupInfo: { data: unkno
   const canAdd = !isNoProject && !selecting.value;
 
   return h("div", { class: ["proj-group-head", { "has-add": canAdd }], title: fullPath }, [
-    lucideIcon(isNoProject ? "message-square" : "folder", 12, "proj-group-ic"),
+    lucideIcon(isNoProject ? "lucide:message-square" : "lucide:folder", 12, "proj-group-ic"),
     h("span", { class: "proj-group-name" }, displayName),
     h("span", { class: "proj-group-tail" }, [
       h("span", { class: "proj-group-count font-mono" }, String(count)),
@@ -541,7 +541,7 @@ function renderProjectGroupLabel(group: string, info: { groupInfo: { data: unkno
                       startNewInProject(group);
                     },
                   },
-                  [lucideIcon("plus", 12)],
+                  [lucideIcon("lucide:plus", 12)],
                 ),
             },
           )
@@ -726,7 +726,7 @@ function renderConvLabel(item: ConversationItemType, inBotGroup = false) {
           role: "checkbox",
           "aria-checked": checked,
         },
-        checked ? [lucideIcon("check", 11, "conv-check-ic")] : [],
+        checked ? [lucideIcon("lucide:check", 11, "conv-check-ic")] : [],
       )
     : !inBotGroup && m.botId
       ? h(BotAvatar, {
@@ -799,7 +799,7 @@ async function toggleArchive(m: Meta) {
   message.success(next ? "已归档" : "已恢复到对话列表");
 }
 
-const checkSquareIcon = () => lucideIcon("square-check", 13);
+const checkSquareIcon = () => lucideIcon("lucide:square-check", 13);
 
 function menuFor(value: ConversationItemType) {
   const m = (value as unknown as { "data-meta": Meta })["data-meta"];
@@ -816,7 +816,7 @@ function menuFor(value: ConversationItemType) {
     items: [
       ...(archived ? [] : [item("pin", () => (m.pinned ? h(PushpinFilled) : h(PushpinOutlined)), m.pinned ? "取消置顶" : "置顶")]),
       item("rename", () => h(EditOutlined), "重命名"),
-      item("archive", () => lucideIcon(archived ? "archive-arrow-up" : "archive-arrow-down", 13), archived ? "取消归档" : "归档"),
+      item("archive", () => lucideIcon(archived ? "lucide:archive-arrow-up" : "lucide:archive-arrow-down", 13), archived ? "取消归档" : "归档"),
       item("select", checkSquareIcon, "多选"),
       { type: "divider" as const },
       item("delete", () => h(DeleteOutlined), "删除对话", true),
@@ -1266,7 +1266,7 @@ function spaceMenuFor(sp: Space) {
       ...(archived
         ? []
         : [item("pin", () => (sp.pinned ? h(PushpinFilled) : h(PushpinOutlined)), sp.pinned ? "取消置顶" : "置顶空间")]),
-      item("archive", () => lucideIcon(archived ? "archive-arrow-up" : "archive-arrow-down", 13), archived ? "取消归档" : "归档空间"),
+      item("archive", () => lucideIcon(archived ? "lucide:archive-arrow-up" : "lucide:archive-arrow-down", 13), archived ? "取消归档" : "归档空间"),
       { type: "divider" as const },
       item("delete", () => h(DeleteOutlined), "删除协作空间", true),
     ],

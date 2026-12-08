@@ -453,6 +453,10 @@ func (s *store) mergeDiskIndexLocked() {
 // over path, preventing concurrent writers or multiple instances from racing on
 // a shared ".tmp" filename.
 func writeAtomic(path string, b []byte) error {
+	return writeAtomicMode(path, b, 0o644)
+}
+
+func writeAtomicMode(path string, b []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
 	f, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
@@ -476,7 +480,7 @@ func writeAtomic(path string, b []byte) error {
 	if err := f.Close(); err != nil {
 		return err
 	}
-	_ = os.Chmod(tmp, 0o644)
+	_ = os.Chmod(tmp, perm)
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
@@ -807,5 +811,6 @@ func saveSettings(dir string, s Settings) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(dir, "settings.json"), b)
+	// settings.json may contain relay tokens, webhook secrets, and custom agent env secrets.
+	return writeAtomicMode(filepath.Join(dir, "settings.json"), b, 0o600)
 }

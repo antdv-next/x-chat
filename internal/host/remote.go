@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -21,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/net/websocket"
@@ -32,10 +34,16 @@ const (
 	defaultRemoteListenAddr = "0.0.0.0:4319"
 	defaultRemoteWebAppURL  = "https://antdv-next.github.io/x-chat"
 	remotePairTTL           = 5 * time.Minute
+	remotePairMaxFailures   = 5
+	remotePairBlockDuration = time.Minute
 	remoteApproveTimeout    = 2 * time.Minute
 	remoteMaxBlobBytes      = 16 << 20 // 16 MiB
 	remoteBlobChunkBytes    = 192 * 1024
 )
+
+// remoteSessionReadTimeout closes half-open WebSockets that stop sending
+// application frames or client keepalive pings (sent every 20s).
+var remoteSessionReadTimeout = 90 * time.Second
 
 type remoteStateFile struct {
 	DeviceID          string             `json:"deviceId"`
@@ -52,6 +60,17 @@ type activePairEntry struct {
 	code      string
 	normCode  string
 	expiresAt time.Time
+}
+
+// pairFailure throttles one client fingerprint that keeps submitting a wrong
+// pairing code. The active code itself is never invalidated: doing so handed
+// anyone who could reach the socket an unauthenticated way to cancel the
+// operator's code, and a client retrying a stale code would burn attempts
+// against whichever code happened to be active.
+type pairFailure struct {
+	failures     int
+	blockedUntil time.Time
+	seen         time.Time
 }
 
 type remoteSession struct {
@@ -110,28 +129,30 @@ type RemoteManager struct {
 	hostPubB64 string
 	hostFP     string
 
-	mu           sync.Mutex
-	enabled      bool
-	running      bool
-	lastErr      string
-	listenAddr   string
-	actualAddr   string
-	srv          *http.Server
-	authorized   map[string]*AuthorizedClient // keyed by base64url pubKey
-	pendingPairs map[string]*pendingPairEntry
-	activePair   *activePairEntry
-	sessions     map[string]*remoteSession
-	calls        map[string]method
-	tunnelStatus string // off | starting | running | error
-	tunnelURL    string
-	tunnelErr    string
-	tunnelCmd    *exec.Cmd
-	tunnelCancel context.CancelFunc
-	relayStatus  string // off | connecting | connected | error
-	relayErr     string
-	relayCancel  context.CancelFunc
-	relayConfig  string
-	closed       bool
+	mu             sync.Mutex
+	enabled        bool
+	running        bool
+	lastErr        string
+	listenAddr     string
+	actualAddr     string
+	srv            *http.Server
+	authorized     map[string]*AuthorizedClient // keyed by base64url pubKey
+	pendingPairs   map[string]*pendingPairEntry
+	activePair     *activePairEntry
+	pairFailures   map[string]*pairFailure // keyed by client fingerprint
+	sessions       map[string]*remoteSession
+	activeSessions atomic.Int32
+	calls          map[string]method
+	tunnelStatus   string // off | starting | running | error
+	tunnelURL      string
+	tunnelErr      string
+	tunnelCmd      *exec.Cmd
+	tunnelCancel   context.CancelFunc
+	relayStatus    string // off | connecting | connected | error
+	relayErr       string
+	relayCancel    context.CancelFunc
+	relayConfig    string
+	closed         bool
 }
 
 func newRemoteManager(h *Host) *RemoteManager {
@@ -140,6 +161,7 @@ func newRemoteManager(h *Host) *RemoteManager {
 		statePath:    filepath.Join(h.opts.DataDir, "remote.json"),
 		authorized:   map[string]*AuthorizedClient{},
 		pendingPairs: map[string]*pendingPairEntry{},
+		pairFailures: map[string]*pairFailure{},
 		sessions:     map[string]*remoteSession{},
 		tunnelStatus: "off",
 		relayStatus:  "off",
@@ -331,6 +353,7 @@ func (rm *RemoteManager) disconnectAll() {
 		list = append(list, s)
 	}
 	rm.sessions = map[string]*remoteSession{}
+	rm.activeSessions.Store(0)
 	rm.mu.Unlock()
 	for _, s := range list {
 		s.close()
@@ -461,7 +484,7 @@ func redactSettingsForRemote(s Settings) Settings {
 // Push fans out host push events to every connected remote session over E2EE.
 func (rm *RemoteManager) Push(p Push) {
 	// Never leak local desktop remote-management UI updates over remote sessions.
-	if p.Kind == "remote_status" {
+	if p.Kind == "remote_status" || rm.activeSessions.Load() == 0 {
 		return
 	}
 	// Never leak sensitive remote management secrets (relay token, webhook URLs/secrets)
@@ -475,10 +498,6 @@ func (rm *RemoteManager) Push(p Push) {
 		return
 	}
 	rm.mu.Lock()
-	if len(rm.sessions) == 0 {
-		rm.mu.Unlock()
-		return
-	}
 	sessions := make([]*remoteSession, 0, len(rm.sessions))
 	for _, s := range rm.sessions {
 		sessions = append(sessions, s)
@@ -794,6 +813,7 @@ func (rm *RemoteManager) RevokeClient(pubKey string) error {
 			delete(rm.sessions, id)
 		}
 	}
+	rm.activeSessions.Store(int32(len(rm.sessions)))
 	rm.mu.Unlock()
 	for _, s := range toClose {
 		s.close()
@@ -1006,6 +1026,7 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 		rm.saveStateLocked()
 	}
 	rm.sessions[sess.id] = sess
+	rm.activeSessions.Store(int32(len(rm.sessions)))
 	rm.mu.Unlock()
 	rm.broadcastStatus()
 
@@ -1013,6 +1034,7 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 		sess.close()
 		rm.mu.Lock()
 		delete(rm.sessions, sess.id)
+		rm.activeSessions.Store(int32(len(rm.sessions)))
 		rm.mu.Unlock()
 		rm.broadcastStatus()
 	}()
@@ -1035,6 +1057,9 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 
 	// Reader loop: open encrypted binary frames and dispatch.
 	for {
+		if timeout := remoteSessionReadTimeout; timeout > 0 {
+			_ = ws.SetReadDeadline(time.Now().Add(timeout))
+		}
 		var frame []byte
 		if err := websocket.Message.Receive(ws, &frame); err != nil {
 			return
@@ -1060,6 +1085,36 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 	}
 }
 
+func (rm *RemoteManager) pairBlockedLocked(clientFP string, now time.Time) bool {
+	f := rm.pairFailures[clientFP]
+	return f != nil && now.Before(f.blockedUntil)
+}
+
+// recordPairFailureLocked counts a wrong pairing code for one client. After
+// remotePairMaxFailures the client is throttled for remotePairBlockDuration,
+// while the operator's active code stays valid.
+func (rm *RemoteManager) recordPairFailureLocked(clientFP string, now time.Time) {
+	if len(rm.pairFailures) > 256 {
+		for k, f := range rm.pairFailures {
+			if !now.Before(f.blockedUntil) && now.Sub(f.seen) > remotePairBlockDuration {
+				delete(rm.pairFailures, k)
+			}
+		}
+	}
+	f := rm.pairFailures[clientFP]
+	if f == nil {
+		f = &pairFailure{}
+		rm.pairFailures[clientFP] = f
+	}
+	f.seen = now
+	f.failures++
+	if f.failures >= remotePairMaxFailures {
+		log.Printf("remote: throttled pairing attempts from client %s for %s", clientFP, remotePairBlockDuration)
+		f.failures = 0
+		f.blockedUntil = now.Add(remotePairBlockDuration)
+	}
+}
+
 func (rm *RemoteManager) checkOrAwaitAuthorization(
 	ws *websocket.Conn,
 	clientPubB64, clientFP, clientName, remoteAddr, pairCode string,
@@ -1069,12 +1124,27 @@ func (rm *RemoteManager) checkOrAwaitAuthorization(
 		rm.mu.Unlock()
 		return true
 	}
+	now := time.Now()
+	if rm.pairBlockedLocked(clientFP, now) {
+		rm.mu.Unlock()
+		_ = sendWSJSON(ws, remoteHandshakeNotice{
+			Type:    "error",
+			Code:    "unauthorized",
+			Message: "配对尝试过于频繁，请稍后再试",
+		})
+		return false
+	}
 	ap := rm.activePair
 	validCode := ap != nil &&
-		time.Now().Before(ap.expiresAt) &&
+		now.Before(ap.expiresAt) &&
 		pairCode != "" &&
 		subtle.ConstantTimeCompare([]byte(normalizePairCode(pairCode)), []byte(ap.normCode)) == 1
 	if !validCode {
+		// Only count guesses while a usable code exists: a reconnect during the
+		// approval wait (code already consumed) must not burn the throttle.
+		if pairCode != "" && ap != nil && now.Before(ap.expiresAt) {
+			rm.recordPairFailureLocked(clientFP, now)
+		}
 		rm.mu.Unlock()
 		_ = sendWSJSON(ws, remoteHandshakeNotice{
 			Type:    "error",
@@ -1083,6 +1153,7 @@ func (rm *RemoteManager) checkOrAwaitAuthorization(
 		})
 		return false
 	}
+	delete(rm.pairFailures, clientFP)
 
 	// Consume the one-time pairing code immediately so no bystander can reuse it
 	// to enqueue a competing approval request while the first device waits.

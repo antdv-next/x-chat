@@ -89,12 +89,41 @@ func sidecarScript(cacheDir string) (string, error) {
 	dir := filepath.Join(cacheDir, "sidecar")
 	path := filepath.Join(dir, "sidecar-"+hex.EncodeToString(sum[:6])+".mjs")
 	if b, err := os.ReadFile(path); err == nil && len(b) == len(src) {
+		pruneOldSidecarScripts(dir, filepath.Base(path), 7*24*time.Hour)
 		return path, nil
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
-	return path, writeAtomic(path, src)
+	if err := writeAtomic(path, src); err != nil {
+		return "", err
+	}
+	pruneOldSidecarScripts(dir, filepath.Base(path), 7*24*time.Hour)
+	return path, nil
+}
+
+// pruneOldSidecarScripts removes stale cached sidecar bundles older than maxAge
+// so upgrades do not accumulate old scripts while concurrent instances stay safe.
+func pruneOldSidecarScripts(dir, keepName string, maxAge time.Duration) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-maxAge)
+	for _, ent := range entries {
+		name := ent.Name()
+		if name == keepName || ent.IsDir() {
+			continue
+		}
+		if len(name) < len("sidecar-.mjs") || name[:8] != "sidecar-" || name[len(name)-4:] != ".mjs" {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(dir, name))
+	}
 }
 
 func startSidecar(node, script string, env []string, onNotify func(method string, params json.RawMessage), onCall func(method string, params json.RawMessage) (any, error)) (*sidecarProc, error) {
@@ -153,9 +182,18 @@ func startSidecar(node, script string, env []string, onNotify func(method string
 			}
 			onNotify(f.Method, f.Params)
 		}
+		scanErr := sc.Err()
+		if scanErr != nil {
+			log.Printf("sidecar: stdout scanner error: %v", scanErr)
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		}
 		err := cmd.Wait()
 		p.mu.Lock()
-		if err == nil {
+		if scanErr != nil {
+			err = fmt.Errorf("sidecar stdout 读取失败: %w", scanErr)
+		} else if err == nil {
 			err = errors.New("sidecar 已退出")
 		}
 		p.err = err
@@ -200,12 +238,18 @@ func (p *sidecarProc) call(ctx context.Context, method string, params any, out a
 
 	b, err := json.Marshal(map[string]any{"id": id, "method": method, "params": params})
 	if err != nil {
+		p.mu.Lock()
+		delete(p.pending, id)
+		p.mu.Unlock()
 		return err
 	}
 	p.writeMu.Lock()
 	_, err = p.stdin.Write(append(b, '\n'))
 	p.writeMu.Unlock()
 	if err != nil {
+		p.mu.Lock()
+		delete(p.pending, id)
+		p.mu.Unlock()
 		return err
 	}
 	select {
