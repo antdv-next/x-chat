@@ -193,6 +193,11 @@ export interface Capabilities {
   embeddedContext: boolean;
 }
 
+export interface ChatModelPref {
+  configId: string;
+  value: string;
+}
+
 export interface Command {
   name: string;
   description?: string;
@@ -203,6 +208,8 @@ export interface Conversation {
   meta: Meta;
   events: Record<string, unknown>[];
   live: LiveState;
+  epoch: string;
+  revision: number;
 }
 
 /** CustomAgent is any other program speaking ACP over stdio. */
@@ -300,6 +307,19 @@ export interface Meta {
    * the next prompt should prepend a structured summary of prior turns.
    */
   pendingHandoff?: boolean;
+  /**
+   * PendingFork marks that the conversation was just forked: its transcript
+   * was copied, but the ACP session is new, so the next prompt prepends the
+   * copied turns as <fork-context>.
+   */
+  pendingFork?: boolean;
+  /**
+   * ForkedFrom is the parent conversation id and ForkedFromTurnID the turn
+   * (user_message id) the fork was cut at. The parent is never modified, so
+   * the pair survives even after the parent is deleted.
+   */
+  forkedFrom?: string;
+  forkedFromTurnId?: string;
   preview?: string;
   /** Status is live state, not stored: idle | connecting | ready | running | error. */
   status: string;
@@ -333,6 +353,8 @@ export interface Push {
   /** events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_done | space_session_removed | space_removed | editor_open | editor_sync | remote_status */
   kind: string;
   conversationId?: string;
+  epoch?: string;
+  revision?: number;
   spaceId?: string;
   sessionId?: string;
   events?: Record<string, unknown>[];
@@ -340,6 +362,8 @@ export interface Push {
   meta?: Meta;
   space?: Space;
   spaceMembers?: SpaceMemberLive[];
+  spacePendingDispatches?: SpacePendingDispatch[];
+  spaceQueuedTasks?: SpaceQueuedTask[];
   spaceDone?: SpaceSessionDone;
   settings?: Settings;
   agentUpdate?: AgentUpdateProgress;
@@ -443,6 +467,7 @@ export interface Settings {
   notifySound: boolean;
   /** agent of new conversations */
   defaultAgent: string;
+  chatModels?: Record<string, ChatModelPref>;
   recentDirs: string[];
   nodePath?: string;
   agents: Record<string, AgentOverride>;
@@ -527,6 +552,8 @@ export interface SpaceDetail {
   session: SpaceSession;
   sessions: SpaceSession[];
   members: SpaceMemberLive[];
+  pendingDispatches?: SpacePendingDispatch[];
+  queuedTasks?: SpaceQueuedTask[];
   manifest?: SpaceSessionManifest;
   indexPage?: SpaceIndexPage;
   items?: SpaceIndexItem[];
@@ -537,6 +564,14 @@ export interface SpaceDetail {
   storageState?: SpaceStorageState;
   /** legacy/failed compatibility only */
   events?: Record<string, unknown>[];
+}
+
+/** SpaceDispatchEntry describes one proposed or active task assigned to a member. */
+export interface SpaceDispatchEntry {
+  runId: string;
+  botId: string;
+  botName: string;
+  task: string;
 }
 
 /** SpaceFiles holds a space's on-disk SOUL.md, MEMORY.md and auto-generated ROSTER.md. */
@@ -613,14 +648,6 @@ export interface SpaceInput {
   approveDispatch?: boolean;
 }
 
-/** SpaceMemberOverride lets a space customize a member bot's model and/or thinking effort independently. */
-export interface SpaceMemberOverride {
-  modelConfigId?: string;
-  modelValue?: string;
-  thoughtConfigId?: string;
-  thoughtValue?: string;
-}
-
 /** SpaceMemberLive reports the live session state of one bot inside a space. */
 export interface SpaceMemberLive {
   botId: string;
@@ -639,6 +666,20 @@ export interface SpaceMemberLive {
   /** invokes waiting in the member's queue */
   queued?: number;
   activeRunId?: string;
+  /** stop requested; clicking again force-kills session */
+  cancelling?: boolean;
+}
+
+/**
+ * SpaceMemberOverride lets a space customize a member bot's model and/or
+ * thinking effort independently from the Bot's own settings. Empty fields
+ * follow the Bot's configured value (which falls back to the Agent default).
+ */
+export interface SpaceMemberOverride {
+  modelConfigId?: string;
+  modelValue?: string;
+  thoughtConfigId?: string;
+  thoughtValue?: string;
 }
 
 /** SpaceOpenRun is the bounded manifest summary of an unfinished bot run. */
@@ -651,6 +692,15 @@ export interface SpaceOpenRun {
   updatedAt: number;
 }
 
+/** SpacePendingDispatch holds a Leader's proposed dispatch batch waiting for user approval. */
+export interface SpacePendingDispatch {
+  id: string;
+  leaderBotId: string;
+  leaderName: string;
+  createdAt: number;
+  entries: SpaceDispatchEntry[];
+}
+
 /** SpacePendingPermission keeps unresolved permissions independent of rendering. */
 export interface SpacePendingPermission {
   requestId: string;
@@ -659,6 +709,17 @@ export interface SpacePendingPermission {
   toolCallId?: string;
   title?: string;
   updatedAt: number;
+}
+
+/** SpaceQueuedTask is a read-only summary of one pending invoke waiting in a member's queue. */
+export interface SpaceQueuedTask {
+  runId: string;
+  botId: string;
+  botName: string;
+  source: string;
+  preview: string;
+  dispatchedBy?: string;
+  position: number;
 }
 
 /** SpaceResumeResult returns complete canonical items changed after a cursor. */
@@ -848,6 +909,11 @@ export interface WorktreeStatus {
 export const Host = {
   /** Agents probes the agents again (after the user installed one, say). */
   agents: bind<[], AgentInfo[]>("Host.Agents", () => []),
+  /**
+   * ApproveSpaceDispatch approves a pending Leader dispatch proposal (all entries
+   * when runIDs is empty, or only the selected runIDs) and launches the workers.
+   */
+  approveSpaceDispatch: bind<[string, string, string, string[]], void>("Host.ApproveSpaceDispatch", (id: string, sessionID: string, dispatchID: string, runIDs: string[]) => [id, sessionID, dispatchID, runIDs]),
   /** Archive archives or unarchives a conversation. */
   archive: bind<[string, boolean], Meta>("Host.Archive", (id: string, archived: boolean) => [id, archived]),
   /** ArchiveSpace archives or unarchives a space. */
@@ -866,11 +932,8 @@ export const Host = {
   cancelAgentInstall: bind<[string], void>("Host.CancelAgentInstall", (agentID: string) => [agentID]),
   /** CancelSpaceBot stops a single running bot inside one space session. */
   cancelSpaceBot: bind<[string, string, string], void>("Host.CancelSpaceBot", (id: string, sessionID: string, botID: string) => [id, sessionID, botID]),
+  /** CancelSpaceQueuedTask removes a single pending invoke from a member's queue. */
   cancelSpaceQueuedTask: bind<[string, string, string, string], void>("Host.CancelSpaceQueuedTask", (id: string, sessionID: string, botID: string, runID: string) => [id, sessionID, botID, runID]),
-  steerSpaceQueuedTask: bind<[string, string, string, string], void>("Host.SteerSpaceQueuedTask", (id: string, sessionID: string, botID: string, runID: string) => [id, sessionID, botID, runID]),
-  interruptSpace: bind<[string, string, Record<string, unknown>[]], void>("Host.InterruptSpace", (id: string, sessionID: string, blocks: Record<string, unknown>[]) => [id, sessionID, blocks]),
-  approveSpaceDispatch: bind<[string, string, string, string[]], void>("Host.ApproveSpaceDispatch", (id: string, sessionID: string, dispatchID: string, runIDs: string[]) => [id, sessionID, dispatchID, runIDs]),
-  rejectSpaceDispatch: bind<[string, string, string, string], void>("Host.RejectSpaceDispatch", (id: string, sessionID: string, dispatchID: string, reason: string) => [id, sessionID, dispatchID, reason]),
   /**
    * CancelSpaceSession stops all running bots in one space session and cancels
    * its pending Lead callbacks.
@@ -903,8 +966,8 @@ export const Host = {
   /** DeleteSpace deletes a space, closes its member sessions, and removes its directory. */
   deleteSpace: bind<[string], void>("Host.DeleteSpace", (id: string) => [id]),
   /**
-   * DeleteSpaceSession removes one session (never the last remaining one) and
-   * closes its member connections.
+   * DeleteSpaceSession removes one session and closes its member connections.
+   * If no active session remains, a fresh empty session is created automatically.
    */
   deleteSpaceSession: bind<[string, string], void>("Host.DeleteSpaceSession", (id: string, sessionID: string) => [id, sessionID]),
   /** EditorClose closes the detached editor window if open. */
@@ -927,6 +990,13 @@ export const Host = {
    * open requests queued while it was launching.
    */
   editorTakePending: bind<[], EditorOpenRequest[]>("Host.EditorTakePending", () => []),
+  /**
+   * ForkConversation copies a conversation up to the given turn into a new
+   * conversation and leaves the original untouched. turnID is the user_message
+   * id of the turn to fork at; empty forks the latest finished turn. The child is
+   * not connected here: the first prompt carries the copied transcript.
+   */
+  forkConversation: bind<[string, string], Meta>("Host.ForkConversation", (id: string, turnID: string) => [id, turnID]),
   /** GetBotFiles returns a bot's on-disk SOUL.md and MEMORY.md, creating defaults if missing. */
   getBotFiles: bind<[string], BotFiles>("Host.GetBotFiles", (botID: string) => [botID]),
   /** GetSpaceArtifact loads one lazily stored payload from a space session. */
@@ -955,6 +1025,12 @@ export const Host = {
    * The command's output streams in as agent_update pushes; CancelAgentInstall stops it.
    */
   installAgent: bind<[string, AgentUpdateChannel], AgentUpdateResult | null>("Host.InstallAgent", (agentID: string, channel: AgentUpdateChannel) => [agentID, channel]),
+  /**
+   * InterruptSpace aborts the current orchestration, running bots, pending
+   * dispatches and queued tasks in one space session, then immediately sends the
+   * user's steering message as a high-priority override.
+   */
+  interruptSpace: bind<[string, string, Record<string, unknown>[]], void>("Host.InterruptSpace", (id: string, sessionID: string, blocks: Record<string, unknown>[]) => [id, sessionID, blocks]),
   /** ListDir lists the subdirectories of path, for the folder picker. */
   listDir: bind<[string], DirListing>("Host.ListDir", (path: string) => [path]),
   /** ListSkills returns local skills discovered in project and user skill directories. */
@@ -998,6 +1074,11 @@ export const Host = {
    * CodeBuddy CN/intl environment changes) show up without restarting x-chat.
    */
   refreshModels: bind<[string, string], unknown[]>("Host.RefreshModels", (agentID: string, cwd: string) => [agentID, cwd]),
+  /**
+   * RejectSpaceDispatch discards a pending Leader dispatch proposal and, when
+   * reason is non-empty, sends it back to the Leader as steering feedback.
+   */
+  rejectSpaceDispatch: bind<[string, string, string, string], void>("Host.RejectSpaceDispatch", (id: string, sessionID: string, dispatchID: string, reason: string) => [id, sessionID, dispatchID, reason]),
   /** RemoteApprovePair approves an incoming remote device pairing request. */
   remoteApprovePair: bind<[string], void>("Host.RemoteApprovePair", (id: string) => [id]),
   /** RemoteCancelPair invalidates the active pairing code. */
@@ -1054,6 +1135,11 @@ export const Host = {
   setSpaceCwd: bind<[string, string], Space>("Host.SetSpaceCwd", (id: string, cwd: string) => [id, cwd]),
   /** StartBot wakes a bot in a fresh conversation and immediately sends its prompt with SOUL + MEMORY. */
   startBot: bind<[string, string], Meta>("Host.StartBot", (botID: string, promptOverride: string) => [botID, promptOverride]),
+  /**
+   * SteerSpaceQueuedTask moves a queued invoke to the front of a member's queue
+   * and interrupts its current run so the queued task executes immediately.
+   */
+  steerSpaceQueuedTask: bind<[string, string, string, string], void>("Host.SteerSpaceQueuedTask", (id: string, sessionID: string, botID: string, runID: string) => [id, sessionID, botID, runID]),
   /**
    * SwitchAgent switches a conversation to another ACP agent (and optionally
    * pre-selects a model) while preserving its transcript. If the conversation
