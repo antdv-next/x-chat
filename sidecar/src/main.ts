@@ -471,6 +471,30 @@ function isExistingDir(dir: string): boolean {
 }
 
 /**
+ * Windows accepts a drive-relative path ("D:dev\\work") by resolving it
+ * against the current directory of that drive, so a host-side isDir() check
+ * passes while every ACP agent refuses the value in session/new ("cwd must be
+ * an absolute path"). Make whatever we were handed absolute before it reaches
+ * an agent, so a cwd persisted by an older build still connects.
+ */
+function normalizeCwd(raw: string): string {
+  const cwd = raw.trim();
+  if (!cwd || process.platform !== "win32") return cwd;
+  if (isAbsolute(cwd)) return cwd;
+  const drive = /^([a-zA-Z]:)(?![\\/])/.exec(cwd);
+  if (drive) {
+    const repaired = `${drive[1]}\\${cwd.slice(drive[1].length)}`;
+    if (isExistingDir(repaired)) {
+      log("warn", `cwd ${cwd} is drive-relative; using ${repaired}`);
+      return repaired;
+    }
+  }
+  const resolved = resolve(cwd);
+  log("warn", `cwd ${cwd} is not absolute; using ${resolved}`);
+  return resolved;
+}
+
+/**
  * pi-acp 0.0.x launches `pi.cmd` on Windows. npm's global install creates that
  * shim, but native installs (mise, scoop, ...) only ship `pi.exe`, so the
  * spawn target never exists: pi exits instantly and pi-acp's first write fails
@@ -892,7 +916,7 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
 
   async probe(params) {
     const agent = params?.agent as AgentLaunch;
-    const cwd = String(params?.cwd ?? process.cwd());
+    const cwd = normalizeCwd(String(params?.cwd ?? process.cwd()));
     // refresh: probe a freshly spawned process instead of the cached one, so
     // config changed outside (new models, new providers) is picked up.
     const refresh = params?.refresh === true;
@@ -923,7 +947,7 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
   async open(params) {
     const key = String(params?.key ?? "");
     const agent = params?.agent as AgentLaunch;
-    const cwd = String(params?.cwd ?? process.cwd());
+    const cwd = normalizeCwd(String(params?.cwd ?? process.cwd()));
     const resumeId = typeof params?.resumeId === "string" ? params.resumeId : undefined;
     if (!key || !agent?.command) throw new AdapterError("unknown", "open 需要 key 与 agent");
     // scope=key gives this session its own agent process: see adapterFor's note

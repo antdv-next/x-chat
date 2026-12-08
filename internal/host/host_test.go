@@ -324,3 +324,72 @@ func TestConversationGroupBySettingPersists(t *testing.T) {
 		t.Fatalf("invalid ConversationGroupBy normalized to %q, want time", normalized.ConversationGroupBy)
 	}
 }
+
+func TestRepairDriveRelative(t *testing.T) {
+	cases := map[string]string{
+		// A drive-relative path is what Windows opens against the current
+		// directory of that drive, and what every agent refuses in
+		// session/new ("cwd must be an absolute path").
+		`D:dev\work\my-project`: `D:\dev\work\my-project`,
+		`D:dev/work`:               `D:\dev/work`,
+		`c:Users`:                  `c:\Users`,
+		`D:`:                       `D:\`,
+		// Already absolute (or not a drive path): untouched.
+		`D:\dev\work`: `D:\dev\work`,
+		`D:/dev/work`: `D:/dev/work`,
+		`\\server\s`:  `\\server\s`,
+		`/usr/local`:  `/usr/local`,
+		`dev\work`:    `dev\work`,
+		`Ddev\work`:   `Ddev\work`,
+		`1:dev\work`:  `1:dev\work`,
+		`D:\dev\ `:    `D:\dev\ `,
+	}
+	for in, want := range cases {
+		if got := repairDriveRelative(in); got != want {
+			t.Errorf("repairDriveRelative(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestCanonicalDir(t *testing.T) {
+	dir := t.TempDir()
+	got, err := canonicalDir(dir)
+	if err != nil {
+		t.Fatalf("canonicalDir(%q): %v", dir, err)
+	}
+	if got != filepath.Clean(dir) {
+		t.Fatalf("canonicalDir(%q) = %q, want %q", dir, got, filepath.Clean(dir))
+	}
+	// Surrounding whitespace, a trailing separator and "." segments are gone,
+	// so two ways of naming one directory compare equal.
+	got, err = canonicalDir("  " + dir + string(filepath.Separator) + ".  ")
+	if err != nil || got != filepath.Clean(dir) {
+		t.Fatalf("canonicalDir with noise = %q, %v", got, err)
+	}
+	if got, err := canonicalDir("   "); err != nil || got != "" {
+		t.Fatalf("canonicalDir(empty) = %q, %v; want empty without error", got, err)
+	}
+	// Relative input is made absolute instead of being handed to an agent.
+	rel, err := canonicalDir(filepath.Base(dir))
+	if err != nil {
+		t.Fatalf("canonicalDir(relative): %v", err)
+	}
+	if !filepath.IsAbs(rel) {
+		t.Fatalf("canonicalDir(relative) = %q, want an absolute path", rel)
+	}
+}
+
+func TestListDirCanonicalizesCwd(t *testing.T) {
+	dir := t.TempDir()
+	listing, err := listDir("  " + dir + "  ")
+	if err != nil {
+		t.Fatalf("listDir(%q): %v", dir, err)
+	}
+	if listing.Path != filepath.Clean(dir) {
+		t.Fatalf("listDir path = %q, want %q", listing.Path, filepath.Clean(dir))
+	}
+	abs, err := listDir(dir)
+	if err != nil || !filepath.IsAbs(abs.Path) {
+		t.Fatalf("listDir did not return an absolute path: %q, %v", abs.Path, err)
+	}
+}

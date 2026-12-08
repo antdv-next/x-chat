@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1296,6 +1297,9 @@ func spaceDefaultWorkspaceDir(sp Space) string {
 // space's dedicated workspace subdirectory otherwise.
 func effectiveSpaceWorkDir(sp Space) string {
 	if cwd := strings.TrimSpace(sp.Cwd); cwd != "" {
+		if runtime.GOOS == "windows" {
+			cwd = repairDriveRelative(cwd)
+		}
 		return cwd
 	}
 	return spaceDefaultWorkspaceDir(sp)
@@ -1307,6 +1311,13 @@ func effectiveSpaceWorkDir(sp Space) string {
 // true), keeping internal space metadata files out of the working directory.
 func (h *Host) resolveSpaceWorkspaceDir(sp Space, ensure bool) string {
 	if cwd := strings.TrimSpace(sp.Cwd); cwd != "" && isDir(cwd) {
+		// Heal a cwd stored in a non-absolute form (e.g. a drive-relative
+		// "D:dev\work" from an older build): agents reject it in
+		// session/new, so every member of the space would fail to connect.
+		if fixed, err := canonicalDir(cwd); err == nil && fixed != cwd && isDir(fixed) {
+			h.spaces.update(sp.ID, func(s *Space) { s.Cwd = fixed })
+			return fixed
+		}
 		return cwd
 	}
 	if ws := spaceDefaultWorkspaceDir(sp); ws != "" {
@@ -1543,7 +1554,18 @@ func canResumeSpaceSession(ms SpaceMemberState, targetCwd string) bool {
 	if strings.TrimSpace(ms.AcpSessionID) == "" || strings.TrimSpace(ms.SessionCwd) == "" || strings.TrimSpace(targetCwd) == "" {
 		return false
 	}
-	return filepath.Clean(ms.SessionCwd) == filepath.Clean(targetCwd)
+	// Compare canonical forms: a session cwd persisted in a non-absolute form
+	// (a drive-relative "D:dev\work", say) must still match the healed one,
+	// so an old space keeps its context instead of starting over.
+	sessionCwd, err := canonicalDir(ms.SessionCwd)
+	if err != nil {
+		return false
+	}
+	target, err := canonicalDir(targetCwd)
+	if err != nil {
+		return false
+	}
+	return sessionCwd == target
 }
 
 // ------------------------------------------------------------ CRUD
@@ -1554,7 +1576,11 @@ func (h *Host) normalizeSpaceInput(in SpaceInput) (SpaceInput, error) {
 		return SpaceInput{}, errors.New("协作空间名称不能为空")
 	}
 	in.Description = strings.TrimSpace(in.Description)
-	in.Cwd = expandHome(strings.TrimSpace(in.Cwd))
+	cwd, err := canonicalDir(in.Cwd)
+	if err != nil {
+		return SpaceInput{}, err
+	}
+	in.Cwd = cwd
 	if in.Cwd != "" {
 		if !isDir(in.Cwd) {
 			return SpaceInput{}, fmt.Errorf("绑定的工作目录不存在：%s", in.Cwd)
