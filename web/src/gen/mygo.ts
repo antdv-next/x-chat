@@ -1032,6 +1032,8 @@ export const Host = {
   setConfig: bind<[string, string, unknown], void>("Host.SetConfig", (id: string, configID: string, value: unknown) => [id, configID, value]),
   /** SetMode switches the session mode (e.g. plan mode). */
   setMode: bind<[string, string], void>("Host.SetMode", (id: string, modeID: string) => [id, modeID]),
+  /** SetSpaceCwd binds, switches, or clears (empty string) a space's external working directory. */
+  setSpaceCwd: bind<[string, string], Space>("Host.SetSpaceCwd", (id: string, cwd: string) => [id, cwd]),
   /** StartBot wakes a bot in a fresh conversation and immediately sends its prompt with SOUL + MEMORY. */
   startBot: bind<[string, string], Meta>("Host.StartBot", (botID: string, promptOverride: string) => [botID, promptOverride]),
   /**
@@ -1051,8 +1053,6 @@ export const Host = {
   termWrite: bind<[string, string], void>("Host.TermWrite", (id: string, data: string) => [id, data]),
   /** UninstallAgent removes an installed agent via its detected original channel. */
   uninstallAgent: bind<[string], AgentUpdateResult | null>("Host.UninstallAgent", (agentID: string) => [agentID]),
-  /** SetSpaceCwd binds, switches, or clears (empty string) a space's external working directory. */
-  setSpaceCwd: bind<[string, string], Space>("Host.SetSpaceCwd", (id: string, cwd: string) => [id, cwd]),
   /** UpdateSpace updates a space's name, members, lead, directory, or permission policy and refreshes ROSTER.md. */
   updateSpace: bind<[string, SpaceInput], Space>("Host.UpdateSpace", (id: string, in_: SpaceInput) => [id, in_]),
   /**
