@@ -922,11 +922,9 @@ func (s *spaceStore) flushPending(gen uint64) {
 
 func cloneSpace(sp Space) Space {
 	cp := sp
-	if sp.MemberBotIDs != nil {
-		cp.MemberBotIDs = append([]string(nil), sp.MemberBotIDs...)
-	} else {
-		cp.MemberBotIDs = []string{}
-	}
+	// Never nil: memberBotIds has no omitempty, so a nil slice would serialize
+	// as null and break frontend iteration on member-less spaces.
+	cp.MemberBotIDs = append([]string{}, sp.MemberBotIDs...)
 	if sp.RunningBotIDs != nil {
 		cp.RunningBotIDs = append([]string(nil), sp.RunningBotIDs...)
 	}

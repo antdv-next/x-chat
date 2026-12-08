@@ -1658,3 +1658,50 @@ func TestSpaceLegacySessionResumeGuardAndInternalCwdReject(t *testing.T) {
 		t.Fatalf("expected resumed=true when SessionCwd matches")
 	}
 }
+
+func TestSpaceWithoutMembersSerializesEmptyMemberBotIDs(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	h.settings.DefaultAgent = "claude-code"
+
+	// A space with only a dedicated Leader agent has no member bots; memberBotIds
+	// must still serialize as [] so the page can iterate it without guarding.
+	for _, in := range []SpaceInput{
+		{Name: "仅超管", LeaderMode: "agent", LeaderName: "超管", LeaderAgentID: "claude-code"},
+		{Name: "空成员", LeaderMode: "agent", LeaderName: "超管", LeaderAgentID: "claude-code", MemberBotIDs: []string{}},
+	} {
+		sp, err := api.CreateSpace(in)
+		if err != nil {
+			t.Fatalf("CreateSpace(%s): %v", in.Name, err)
+		}
+		assertMemberBotIDsNotNull(t, "create", sp)
+		if got, ok := h.spaces.get(sp.ID); !ok {
+			t.Fatalf("space %s missing from store", sp.ID)
+		} else {
+			assertMemberBotIDsNotNull(t, "get", got)
+		}
+	}
+
+	for _, sp := range api.Bootstrap().Spaces {
+		assertMemberBotIDsNotNull(t, "bootstrap", sp)
+	}
+	for _, sp := range h.spaces.list() {
+		assertMemberBotIDsNotNull(t, "list", sp)
+	}
+}
+
+func assertMemberBotIDsNotNull(t *testing.T, label string, sp Space) {
+	t.Helper()
+	b, err := json.Marshal(sp)
+	if err != nil {
+		t.Fatalf("%s: marshal space %s: %v", label, sp.ID, err)
+	}
+	var raw struct {
+		MemberBotIDs *[]string `json:"memberBotIds"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		t.Fatalf("%s: unmarshal space %s: %v", label, sp.ID, err)
+	}
+	if raw.MemberBotIDs == nil {
+		t.Fatalf("%s: space %s serialized memberBotIds as null: %s", label, sp.ID, b)
+	}
+}

@@ -1212,7 +1212,7 @@ const filteredSpaces = computed(() => {
         (sp.description ?? "").toLowerCase().includes(q) ||
         (sp.cwd ?? "").toLowerCase().includes(q) ||
         (sp.preview ?? "").toLowerCase().includes(q) ||
-        sp.memberBotIds.some((bid) => (botById(bid)?.name ?? "").toLowerCase().includes(q)),
+        (sp.memberBotIds ?? []).some((bid) => (botById(bid)?.name ?? "").toLowerCase().includes(q)),
     );
 });
 
@@ -1235,7 +1235,7 @@ function spaceStackAvatars(sp: Space): SpaceStackAvatar[] {
   if (sp.leaderMode === "agent" || (!sp.leaderMode && Boolean(sp.leaderAgentId))) {
     out.push({ avatar: sp.leaderAvatar, name: sp.leaderName || "Leader" });
   }
-  for (const bid of sp.memberBotIds) {
+  for (const bid of sp.memberBotIds ?? []) {
     const bot = botById(bid);
     out.push({ avatar: bot?.avatar, name: bot?.name || bid });
   }
