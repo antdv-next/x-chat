@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -34,6 +35,7 @@ const (
 	defaultRemoteWebAppURL  = "https://antdv-next.github.io/x-chat"
 	remotePairTTL           = 5 * time.Minute
 	remotePairMaxFailures   = 5
+	remotePairBlockDuration = time.Minute
 	remoteApproveTimeout    = 2 * time.Minute
 	remoteMaxBlobBytes      = 16 << 20 // 16 MiB
 	remoteBlobChunkBytes    = 192 * 1024
@@ -55,10 +57,20 @@ type pendingPairEntry struct {
 }
 
 type activePairEntry struct {
-	code           string
-	normCode       string
-	expiresAt      time.Time
-	failedAttempts int
+	code      string
+	normCode  string
+	expiresAt time.Time
+}
+
+// pairFailure throttles one client fingerprint that keeps submitting a wrong
+// pairing code. The active code itself is never invalidated: doing so handed
+// anyone who could reach the socket an unauthenticated way to cancel the
+// operator's code, and a client retrying a stale code would burn attempts
+// against whichever code happened to be active.
+type pairFailure struct {
+	failures     int
+	blockedUntil time.Time
+	seen         time.Time
 }
 
 type remoteSession struct {
@@ -117,29 +129,30 @@ type RemoteManager struct {
 	hostPubB64 string
 	hostFP     string
 
-	mu           sync.Mutex
-	enabled      bool
-	running      bool
-	lastErr      string
-	listenAddr   string
-	actualAddr   string
-	srv          *http.Server
-	authorized   map[string]*AuthorizedClient // keyed by base64url pubKey
+	mu             sync.Mutex
+	enabled        bool
+	running        bool
+	lastErr        string
+	listenAddr     string
+	actualAddr     string
+	srv            *http.Server
+	authorized     map[string]*AuthorizedClient // keyed by base64url pubKey
 	pendingPairs   map[string]*pendingPairEntry
 	activePair     *activePairEntry
+	pairFailures   map[string]*pairFailure // keyed by client fingerprint
 	sessions       map[string]*remoteSession
 	activeSessions atomic.Int32
 	calls          map[string]method
-	tunnelStatus string // off | starting | running | error
-	tunnelURL    string
-	tunnelErr    string
-	tunnelCmd    *exec.Cmd
-	tunnelCancel context.CancelFunc
-	relayStatus  string // off | connecting | connected | error
-	relayErr     string
-	relayCancel  context.CancelFunc
-	relayConfig  string
-	closed       bool
+	tunnelStatus   string // off | starting | running | error
+	tunnelURL      string
+	tunnelErr      string
+	tunnelCmd      *exec.Cmd
+	tunnelCancel   context.CancelFunc
+	relayStatus    string // off | connecting | connected | error
+	relayErr       string
+	relayCancel    context.CancelFunc
+	relayConfig    string
+	closed         bool
 }
 
 func newRemoteManager(h *Host) *RemoteManager {
@@ -148,6 +161,7 @@ func newRemoteManager(h *Host) *RemoteManager {
 		statePath:    filepath.Join(h.opts.DataDir, "remote.json"),
 		authorized:   map[string]*AuthorizedClient{},
 		pendingPairs: map[string]*pendingPairEntry{},
+		pairFailures: map[string]*pairFailure{},
 		sessions:     map[string]*remoteSession{},
 		tunnelStatus: "off",
 		relayStatus:  "off",
@@ -1075,6 +1089,36 @@ func (rm *RemoteManager) handleRemoteConn(ws *websocket.Conn, remoteAddr string)
 	}
 }
 
+func (rm *RemoteManager) pairBlockedLocked(clientFP string, now time.Time) bool {
+	f := rm.pairFailures[clientFP]
+	return f != nil && now.Before(f.blockedUntil)
+}
+
+// recordPairFailureLocked counts a wrong pairing code for one client. After
+// remotePairMaxFailures the client is throttled for remotePairBlockDuration,
+// while the operator's active code stays valid.
+func (rm *RemoteManager) recordPairFailureLocked(clientFP string, now time.Time) {
+	if len(rm.pairFailures) > 256 {
+		for k, f := range rm.pairFailures {
+			if !now.Before(f.blockedUntil) && now.Sub(f.seen) > remotePairBlockDuration {
+				delete(rm.pairFailures, k)
+			}
+		}
+	}
+	f := rm.pairFailures[clientFP]
+	if f == nil {
+		f = &pairFailure{}
+		rm.pairFailures[clientFP] = f
+	}
+	f.seen = now
+	f.failures++
+	if f.failures >= remotePairMaxFailures {
+		log.Printf("remote: throttled pairing attempts from client %s for %s", clientFP, remotePairBlockDuration)
+		f.failures = 0
+		f.blockedUntil = now.Add(remotePairBlockDuration)
+	}
+}
+
 func (rm *RemoteManager) checkOrAwaitAuthorization(
 	ws *websocket.Conn,
 	clientPubB64, clientFP, clientName, remoteAddr, pairCode string,
@@ -1084,24 +1128,26 @@ func (rm *RemoteManager) checkOrAwaitAuthorization(
 		rm.mu.Unlock()
 		return true
 	}
+	now := time.Now()
+	if rm.pairBlockedLocked(clientFP, now) {
+		rm.mu.Unlock()
+		_ = sendWSJSON(ws, remoteHandshakeNotice{
+			Type:    "error",
+			Code:    "unauthorized",
+			Message: "配对尝试过于频繁，请稍后再试",
+		})
+		return false
+	}
 	ap := rm.activePair
 	validCode := ap != nil &&
-		time.Now().Before(ap.expiresAt) &&
+		now.Before(ap.expiresAt) &&
 		pairCode != "" &&
 		subtle.ConstantTimeCompare([]byte(normalizePairCode(pairCode)), []byte(ap.normCode)) == 1
 	if !validCode {
-		invalidated := false
-		if ap != nil && time.Now().Before(ap.expiresAt) && pairCode != "" {
-			ap.failedAttempts++
-			if ap.failedAttempts >= remotePairMaxFailures {
-				rm.activePair = nil
-				invalidated = true
-			}
+		if pairCode != "" {
+			rm.recordPairFailureLocked(clientFP, now)
 		}
 		rm.mu.Unlock()
-		if invalidated {
-			rm.broadcastStatus()
-		}
 		_ = sendWSJSON(ws, remoteHandshakeNotice{
 			Type:    "error",
 			Code:    "unauthorized",
@@ -1109,6 +1155,7 @@ func (rm *RemoteManager) checkOrAwaitAuthorization(
 		})
 		return false
 	}
+	delete(rm.pairFailures, clientFP)
 
 	// Consume the one-time pairing code immediately so no bystander can reuse it
 	// to enqueue a competing approval request while the first device waits.

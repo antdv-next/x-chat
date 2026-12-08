@@ -125,7 +125,7 @@ func TestHubPushFastPathAndDelivery(t *testing.T) {
 	}
 }
 
-func TestRemotePairInvalidatedAfterRepeatedFailures(t *testing.T) {
+func TestRemotePairThrottlesFailuresWithoutInvalidatingCode(t *testing.T) {
 	dataDir := t.TempDir()
 	h, err := New(Options{DataDir: dataDir, CacheDir: t.TempDir(), Version: "test", Mode: "desktop"})
 	if err != nil {
@@ -153,18 +153,14 @@ func TestRemotePairInvalidatedAfterRepeatedFailures(t *testing.T) {
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/remote/ws"
 
-	clientPub, _, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nonce := make([]byte, 16)
-	_, _ = rand.Read(nonce)
-
-	dialBadCode := func(code string) {
+	// dial performs one pairing handshake and hands the first notice to after.
+	dial := func(pub ed25519.PublicKey, code string, after func(ws *websocket.Conn, notice string)) {
+		eph, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		nonce := make([]byte, 16)
+		_, _ = rand.Read(nonce)
 		ws, err := websocket.Dial(wsURL, "", "http://localhost")
 		if err != nil {
 			t.Fatalf("dial ws: %v", err)
@@ -173,10 +169,10 @@ func TestRemotePairInvalidatedAfterRepeatedFailures(t *testing.T) {
 		hello := remoteClientHello{
 			Type:            "client_hello",
 			Protocol:        remoteProtocolVersion,
-			ClientPubKey:    b64uEncode(clientPub),
+			ClientPubKey:    b64uEncode(pub),
 			ClientEphemeral: b64uEncode(eph.PublicKey().Bytes()),
 			ClientNonce:     b64uEncode(nonce),
-			ClientName:      "attacker",
+			ClientName:      "test-client",
 			PairCode:        code,
 		}
 		if err := sendWSJSON(ws, hello); err != nil {
@@ -186,27 +182,54 @@ func TestRemotePairInvalidatedAfterRepeatedFailures(t *testing.T) {
 		if err := websocket.Message.Receive(ws, &raw); err != nil {
 			t.Fatalf("recv notice: %v", err)
 		}
-		if !strings.Contains(raw, `"unauthorized"`) {
-			t.Fatalf("expected unauthorized response, got %s", raw)
-		}
+		after(ws, raw)
 	}
 
-	for i := 0; i < remotePairMaxFailures-1; i++ {
-		dialBadCode("000-000")
-		rm.mu.Lock()
-		stillActive := rm.activePair != nil
-		rm.mu.Unlock()
-		if !stillActive {
-			t.Fatalf("pair code invalidated too early at attempt %d", i+1)
-		}
+	flooder, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < remotePairMaxFailures; i++ {
+		dial(flooder, "000-000", func(_ *websocket.Conn, raw string) {
+			if !strings.Contains(raw, `"unauthorized"`) {
+				t.Fatalf("attempt %d: expected unauthorized, got %s", i+1, raw)
+			}
+		})
 	}
 
-	// Final wrong attempt should invalidate the active pairing session.
-	dialBadCode("000-000")
+	// A wrong-code flood must never cancel the operator's active code.
 	rm.mu.Lock()
 	stillActive := rm.activePair != nil
 	rm.mu.Unlock()
-	if stillActive {
-		t.Fatal("expected active pairing code to be invalidated after max failures")
+	if !stillActive {
+		t.Fatal("active pair code was invalidated by failed attempts")
 	}
+
+	// The flooder is throttled, even with the correct code.
+	dial(flooder, pairSess.Code, func(_ *websocket.Conn, raw string) {
+		if !strings.Contains(raw, `"unauthorized"`) {
+			t.Fatalf("expected throttled client to be refused, got %s", raw)
+		}
+	})
+
+	// A fresh client with the correct code still reaches the approval step.
+	fresh, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial(fresh, pairSess.Code, func(ws *websocket.Conn, raw string) {
+		if !strings.Contains(raw, `"pair_pending"`) {
+			t.Fatalf("expected pair_pending for a fresh client, got %s", raw)
+		}
+		rm.mu.Lock()
+		for _, entry := range rm.pendingPairs {
+			entry.ch <- true
+		}
+		rm.mu.Unlock()
+		// Wait for server_hello so the handler is not left waiting on client_auth.
+		var hello string
+		if err := websocket.Message.Receive(ws, &hello); err != nil {
+			t.Fatalf("recv server_hello: %v", err)
+		}
+	})
 }
