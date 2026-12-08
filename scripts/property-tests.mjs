@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, win32 } from "node:path";
 import {
   apply,
   applySpace,
@@ -38,6 +38,32 @@ async function property(name, fn) {
   passedProperties++;
   console.log(`PASS  ${name}`);
 }
+
+await property("Cwd normalization preserves drive-relative semantics", () => {
+  for (const input of ["", "   ", ".", "my-project", "missing/../my-project", "  my-project  ", process.cwd()]) {
+    assert.equal(sidecar.normalizeCwd(input), resolve(input.trim()));
+  }
+  const base = String.raw`D:\work`;
+  const resolveWindows = (...parts) => win32.resolve(base, ...parts);
+  for (const [input, expected] of [
+    ["", base],
+    ["   ", base],
+    ["D:", base],
+    ["D:.", base],
+    ["D:my-project", String.raw`D:\work\my-project`],
+    [String.raw`D:..\my-project`, String.raw`D:\my-project`],
+    ["my-project", String.raw`D:\work\my-project`],
+    [String.raw`\my-project`, String.raw`D:\my-project`],
+    ["/my-project", String.raw`D:\my-project`],
+    ["D:/my-project", String.raw`D:\my-project`],
+    ["D:/", "D:\\"],
+    ["  D:my-project  ", String.raw`D:\work\my-project`],
+    [String.raw`\\server\share\my-project`, String.raw`\\server\share\my-project`],
+    [String.raw`\\?\D:\my-project`, String.raw`\\?\D:\my-project`],
+  ]) {
+    assert.equal(sidecar.normalizeCwd(input, resolveWindows), expected, JSON.stringify(input));
+  }
+});
 
 // ---------------------------------------------------------------------------
 // 1. Bugfix 507447e & de4915b: splitSkillPrefix

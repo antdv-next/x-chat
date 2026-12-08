@@ -1525,6 +1525,144 @@ func TestSpacePromptDirectoryBoundaries(t *testing.T) {
 	}
 }
 
+func TestSpaceCwdMigrationUsesConsistentSnapshot(t *testing.T) {
+	for _, legacyCwd := range []string{"my-project", "missing/../my-project"} {
+		t.Run(legacyCwd, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			project, err := filepath.Abs("my-project")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(project, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			h, api := newTestSpaceHost(t)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.presets = []preset{{ID: "claude-code", Name: "Claude Code", Command: exe, Probe: exe}}
+			sp, err := api.CreateSpace(SpaceInput{
+				Name: "目录迁移", Cwd: project, LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.spaces.update(sp.ID, func(s *Space) { s.Cwd = legacyCwd })
+			calls := captureSpacePrompts(t, h)
+			h.invokeSpaceBotWithRelease(context.Background(), sp.ID, sp.ActiveSessionID, "bot-lead", "migration-run", "lead", "检查目录", nil, 0, "", "", 0, currentSpaceCancelGen, "migration-chain", nil)
+			stored, _ := h.spaces.get(sp.ID)
+			if stored.Cwd != project {
+				t.Errorf("stored cwd = %q, want %q", stored.Cwd, project)
+			}
+			var openCwd, prompt string
+			for len(calls) > 0 {
+				call := <-calls
+				if cwd, ok := call["cwd"].(string); ok {
+					openCwd = cwd
+				}
+				if blocks, ok := call["blocks"].([]any); ok {
+					for _, raw := range blocks {
+						block, _ := raw.(map[string]any)
+						text, _ := block["text"].(string)
+						prompt += text
+					}
+				}
+			}
+			if openCwd != project {
+				t.Errorf("agent cwd = %q, want %q", openCwd, project)
+			}
+			if !strings.Contains(prompt, "当前执行工作目录（已绑定项目目录）: "+project+"\n") {
+				t.Error("first prompt does not describe the normalized working directory")
+			}
+			roster, err := os.ReadFile(filepath.Join(sp.Dir, "ROSTER.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(roster), "绑定工作目录（项目目录）：`"+project+"`") {
+				t.Error("ROSTER does not describe the normalized working directory")
+			}
+			state := h.spaces.memberState(sp.ID, sp.ActiveSessionID, "bot-lead")
+			if state.SessionCwd != project {
+				t.Errorf("session cwd = %q, want %q", state.SessionCwd, project)
+			}
+		})
+	}
+}
+
+func TestSpaceMissingBoundCwdDoesNotOpenAgent(t *testing.T) {
+	for _, invoke := range []bool{false, true} {
+		t.Run(fmt.Sprintf("invoke=%t", invoke), func(t *testing.T) {
+			h, api := newTestSpaceHost(t)
+			exe, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.presets = []preset{{ID: "claude-code", Name: "Claude Code", Command: exe, Probe: exe}}
+			sp, err := api.CreateSpace(SpaceInput{
+				Name: "目录失效", LeadBotID: "bot-lead", MemberBotIDs: []string{"bot-lead"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			missing := filepath.Join(t.TempDir(), "missing-project")
+			sp, _ = h.spaces.update(sp.ID, func(s *Space) { s.Cwd = missing })
+			calls := captureSpacePrompts(t, h)
+			if invoke {
+				h.invokeSpaceBotWithRelease(context.Background(), sp.ID, sp.ActiveSessionID, "bot-lead", "missing-run", "lead", "检查目录", nil, 0, "", "", 0, currentSpaceCancelGen, "missing-chain", nil)
+				found := false
+				for _, event := range h.spaces.transcript(spaceRunKey(sp.ID, sp.ActiveSessionID)) {
+					text, _ := event["text"].(string)
+					if strings.Contains(text, "请重新选择") {
+						found = true
+					}
+				}
+				if !found {
+					t.Error("missing directory did not produce a reselect notice")
+				}
+			} else {
+				bot, _ := h.botByID("bot-lead")
+				if _, _, _, err := h.connectSpaceSession(context.Background(), sp, sp.ActiveSessionID, bot); err == nil || !strings.Contains(err.Error(), "请重新选择") {
+					t.Errorf("connect error = %v, want directory reselect error", err)
+				}
+			}
+			if len(calls) != 0 {
+				t.Errorf("invalid bound cwd sent %d sidecar requests", len(calls))
+			}
+			stored, _ := h.spaces.get(sp.ID)
+			if stored.Cwd != missing {
+				t.Errorf("invalid bound cwd was overwritten: %q", stored.Cwd)
+			}
+		})
+	}
+}
+
+func TestCanResumeSpaceSessionCanonicalCwd(t *testing.T) {
+	t.Chdir(t.TempDir())
+	project, err := filepath.Abs("my-project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, sessionID, sessionCwd, target string
+		want                                bool
+	}{
+		{"relative", "session", "my-project", project, true},
+		{"clean", "session", "missing/../my-project", project, true},
+		{"different", "session", "other-project", project, false},
+		{"no id", "", project, project, false},
+		{"no previous cwd", "session", "", project, false},
+		{"no target", "session", project, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ms := SpaceMemberState{AcpSessionID: tc.sessionID, SessionCwd: tc.sessionCwd}
+			if got := canResumeSpaceSession(ms, tc.target); got != tc.want {
+				t.Errorf("canResumeSpaceSession = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSpaceLegacySessionResumeGuardAndInternalCwdReject(t *testing.T) {
 	h, api := newTestSpaceHost(t)
 	exe, err := os.Executable()

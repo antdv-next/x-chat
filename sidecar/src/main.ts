@@ -470,28 +470,8 @@ function isExistingDir(dir: string): boolean {
   }
 }
 
-/**
- * Windows accepts a drive-relative path ("D:dev\\work") by resolving it
- * against the current directory of that drive, so a host-side isDir() check
- * passes while every ACP agent refuses the value in session/new ("cwd must be
- * an absolute path"). Make whatever we were handed absolute before it reaches
- * an agent, so a cwd persisted by an older build still connects.
- */
-function normalizeCwd(raw: string): string {
-  const cwd = raw.trim();
-  if (!cwd || process.platform !== "win32") return cwd;
-  if (isAbsolute(cwd)) return cwd;
-  const drive = /^([a-zA-Z]:)(?![\\/])/.exec(cwd);
-  if (drive) {
-    const repaired = `${drive[1]}\\${cwd.slice(drive[1].length)}`;
-    if (isExistingDir(repaired)) {
-      log("warn", `cwd ${cwd} is drive-relative; using ${repaired}`);
-      return repaired;
-    }
-  }
-  const resolved = resolve(cwd);
-  log("warn", `cwd ${cwd} is not absolute; using ${resolved}`);
-  return resolved;
+export function normalizeCwd(raw: string, resolvePath: typeof resolve = resolve): string {
+  return resolvePath(raw.trim());
 }
 
 /**

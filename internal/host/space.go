@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -1297,41 +1296,44 @@ func spaceDefaultWorkspaceDir(sp Space) string {
 // space's dedicated workspace subdirectory otherwise.
 func effectiveSpaceWorkDir(sp Space) string {
 	if cwd := strings.TrimSpace(sp.Cwd); cwd != "" {
-		if runtime.GOOS == "windows" {
-			cwd = repairDriveRelative(cwd)
-		}
 		return cwd
 	}
 	return spaceDefaultWorkspaceDir(sp)
 }
 
-// resolveSpaceWorkspaceDir returns the concrete on-disk working directory for a
-// space's ACP sessions and workspace panel. When no external Cwd is bound (or
-// it is missing), it falls back to <sp.Dir>/workspace (created when ensure is
-// true), keeping internal space metadata files out of the working directory.
-func (h *Host) resolveSpaceWorkspaceDir(sp Space, ensure bool) string {
-	if cwd := strings.TrimSpace(sp.Cwd); cwd != "" && isDir(cwd) {
-		// Heal a cwd stored in a non-absolute form (e.g. a drive-relative
-		// "D:dev\work" from an older build): agents reject it in
-		// session/new, so every member of the space would fail to connect.
-		if fixed, err := canonicalDir(cwd); err == nil && fixed != cwd && isDir(fixed) {
-			h.spaces.update(sp.ID, func(s *Space) { s.Cwd = fixed })
-			return fixed
-		}
-		return cwd
+// Keep the caller's prompt snapshot aligned with the validated agent directory.
+func (h *Host) resolveSpaceWorkspaceDir(sp *Space, ensure bool) (string, error) {
+	cwd, err := canonicalDir(sp.Cwd)
+	if err != nil {
+		return "", fmt.Errorf("绑定的工作目录无效，请重新选择：%w", err)
 	}
-	if ws := spaceDefaultWorkspaceDir(sp); ws != "" {
+	if cwd != "" {
+		if !isDir(cwd) {
+			return "", fmt.Errorf("绑定的工作目录不存在或无法访问，请重新选择：%s", cwd)
+		}
+		if cwd != sp.Cwd {
+			previous := sp.Cwd
+			h.spaces.update(sp.ID, func(s *Space) {
+				if s.Cwd == previous {
+					s.Cwd = cwd
+				}
+			})
+			sp.Cwd = cwd
+		}
+		return cwd, nil
+	}
+	if ws := spaceDefaultWorkspaceDir(*sp); ws != "" {
 		if ensure {
 			_ = os.MkdirAll(ws, 0o755)
 		}
 		if isDir(ws) {
-			return ws
+			return ws, nil
 		}
 	}
 	if sp.Dir != "" && isDir(sp.Dir) {
-		return sp.Dir
+		return sp.Dir, nil
 	}
-	return h.scratchDir()
+	return h.scratchDir(), nil
 }
 
 func (h *Host) renderSpaceRoster(sp Space) string {
@@ -3566,17 +3568,19 @@ func (h *Host) connectSpaceSession(ctx context.Context, sp Space, sessionID stri
 		return false, "", spaceResolvedConfig{}, fmt.Errorf("没有找到 %s 的命令行（%s）", a.Name, a.Probe)
 	}
 
+	sessionCwd, err := h.resolveSpaceWorkspaceDir(&sp, true)
+	if err != nil {
+		return false, "", spaceResolvedConfig{}, err
+	}
 	sc, scErr := h.sidecar()
 	var openRes struct {
 		AcpSessionID  string `json:"acpSessionId"`
 		Resumed       bool   `json:"resumed"`
 		ConfigOptions []any  `json:"configOptions"`
 	}
-	sessionCwd := ""
 	if scErr == nil {
 		openCtx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 		defer cancel()
-		sessionCwd = h.resolveSpaceWorkspaceDir(sp, true)
 		ms := h.spaces.memberState(sp.ID, sessionID, bot.ID)
 		params := map[string]any{
 			"key":       spaceSessionKey(sp.ID, sessionID, bot.ID),
@@ -3920,6 +3924,11 @@ func (h *Host) invokeSpaceBotWithRelease(
 		agentName = a.Name
 	}
 
+	if _, err := h.resolveSpaceWorkspaceDir(&sp, true); err != nil {
+		h.emitSpace(runKey, Event{"type": "notice", "level": "error", "text": err.Error(), "t": now()})
+		h.recordBatchFailure(spaceID, sessionID, batchID, runID, err.Error())
+		return
+	}
 	sf, err := h.ensureSpaceFiles(sp)
 	if err != nil {
 		h.emitSpace(runKey, Event{"type": "notice", "level": "error", "text": err.Error(), "t": now()})

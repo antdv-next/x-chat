@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -325,29 +326,46 @@ func TestConversationGroupBySettingPersists(t *testing.T) {
 	}
 }
 
-func TestRepairDriveRelative(t *testing.T) {
-	cases := map[string]string{
-		// A drive-relative path is what Windows opens against the current
-		// directory of that drive, and what every agent refuses in
-		// session/new ("cwd must be an absolute path").
-		`D:dev\work\my-project`: `D:\dev\work\my-project`,
-		`D:dev/work`:               `D:\dev/work`,
-		`c:Users`:                  `c:\Users`,
-		`D:`:                       `D:\`,
-		// Already absolute (or not a drive path): untouched.
-		`D:\dev\work`: `D:\dev\work`,
-		`D:/dev/work`: `D:/dev/work`,
-		`\\server\s`:  `\\server\s`,
-		`/usr/local`:  `/usr/local`,
-		`dev\work`:    `dev\work`,
-		`Ddev\work`:   `Ddev\work`,
-		`1:dev\work`:  `1:dev\work`,
-		`D:\dev\ `:    `D:\dev\ `,
+func TestCanonicalDirWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows path semantics")
 	}
-	for in, want := range cases {
-		if got := repairDriveRelative(in); got != want {
-			t.Errorf("repairDriveRelative(%q) = %q, want %q", in, got, want)
+	t.Chdir(t.TempDir())
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	volume := filepath.VolumeName(cwd)
+	project := filepath.Join(cwd, "my-project")
+	for _, tc := range []struct{ input, want string }{
+		{volume, cwd},
+		{volume + ".", cwd},
+		{volume + "my-project", project},
+		{volume + `..\my-project`, filepath.Join(filepath.Dir(cwd), "my-project")},
+		{"my-project", project},
+		{project[len(volume):], project},
+		{filepath.ToSlash(project[len(volume):]), project},
+		{project, project},
+		{filepath.ToSlash(project), project},
+		{volume + `\`, volume + `\`},
+		{`\\server\share\my-project`, `\\server\share\my-project`},
+		{`\\?\` + project, `\\?\` + project},
+	} {
+		if got, err := canonicalDir(tc.input); err != nil || got != tc.want {
+			t.Errorf("canonicalDir(%q) = %q, %v; want %q", tc.input, got, err, tc.want)
 		}
+	}
+	for _, input := range []string{volume, volume + "."} {
+		listing, err := listDir(input)
+		if err != nil || listing.Path != cwd {
+			t.Errorf("listDir(%q) = %q, %v; want %q", input, listing.Path, err, cwd)
+		}
+	}
+	if !canResumeSpaceSession(SpaceMemberState{AcpSessionID: "session", SessionCwd: volume + "."}, cwd) {
+		t.Error("drive-relative session should resume in the same directory")
+	}
+	if canResumeSpaceSession(SpaceMemberState{AcpSessionID: "session", SessionCwd: volume + "."}, volume+`\`) {
+		t.Error("drive-relative session must not resume at the drive root")
 	}
 }
 
@@ -369,13 +387,15 @@ func TestCanonicalDir(t *testing.T) {
 	if got, err := canonicalDir("   "); err != nil || got != "" {
 		t.Fatalf("canonicalDir(empty) = %q, %v; want empty without error", got, err)
 	}
-	// Relative input is made absolute instead of being handed to an agent.
-	rel, err := canonicalDir(filepath.Base(dir))
-	if err != nil {
-		t.Fatalf("canonicalDir(relative): %v", err)
-	}
-	if !filepath.IsAbs(rel) {
-		t.Fatalf("canonicalDir(relative) = %q, want an absolute path", rel)
+	t.Chdir(dir)
+	for _, input := range []string{".", "my-project", "missing/../my-project"} {
+		want, err := filepath.Abs(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := canonicalDir(input); err != nil || got != want {
+			t.Errorf("canonicalDir(%q) = %q, %v; want %q", input, got, err, want)
+		}
 	}
 }
 

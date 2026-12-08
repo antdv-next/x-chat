@@ -18,7 +18,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -662,9 +661,9 @@ func (h *Host) open(ctx context.Context, m Meta) (LiveState, string, error) {
 		Modes         *Modes        `json:"modes"`
 		ConfigOptions []any         `json:"configOptions"`
 	}
-	sessionCwd := m.Cwd
-	if fixed, err := canonicalDir(m.Cwd); err == nil {
-		sessionCwd = fixed
+	sessionCwd, err := canonicalDir(m.Cwd)
+	if err != nil {
+		return LiveState{}, "", err
 	}
 	if sessionCwd == "" || !isDir(sessionCwd) {
 		sessionCwd = h.scratchDir()
@@ -1154,39 +1153,13 @@ func expandHome(p string) string {
 	return p
 }
 
-// repairDriveRelative turns a Windows drive-relative path ("D:dev\work",
-// which Windows resolves against the current directory of that drive) into a
-// drive-absolute one ("D:\dev\work"). Agents require an absolute cwd, so a
-// value like the former fails every session/new with "cwd must be an absolute
-// path". It is a no-op for drive-absolute paths ("D:\dev", "D:/") and for
-// paths without a drive.
-func repairDriveRelative(p string) string {
-	if len(p) < 2 || p[1] != ':' {
-		return p
-	}
-	if c := p[0]; (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
-		return p
-	}
-	if len(p) == 2 || (p[2] != '\\' && p[2] != '/') {
-		return p[:2] + `\` + p[2:]
-	}
-	return p
-}
-
-// canonicalDir normalizes a working directory into an absolute, cleaned path.
-// Everything the host stores as a conversation or space cwd goes through it, so
-// a pasted, typed, or previously persisted relative form ("D:dev\work",
-// "./project") can never reach an agent, which rejects a non-absolute cwd.
-// An empty path stays empty ("no working directory").
+// Empty means unbound; relative paths retain the operating system's resolution semantics.
 func canonicalDir(p string) (string, error) {
 	p = strings.TrimSpace(p)
 	if p == "" {
 		return "", nil
 	}
 	p = expandHome(p)
-	if runtime.GOOS == "windows" {
-		p = repairDriveRelative(p)
-	}
 	if !filepath.IsAbs(p) {
 		abs, err := filepath.Abs(p)
 		if err != nil {
@@ -1206,13 +1179,9 @@ func listDir(path string) (DirListing, error) {
 	if path == "" {
 		path, _ = os.UserHomeDir()
 	}
-	// Hand the picker back an absolute path only: a drive-relative "D:dev"
-	// (or a bare relative path) opens here on Windows but is refused by every
-	// agent's session/new, so an older build could persist it from the picker.
-	if fixed, err := canonicalDir(path); err == nil {
-		path = fixed
-	} else {
-		path = filepath.Clean(path)
+	path, err := canonicalDir(path)
+	if err != nil {
+		return DirListing{}, err
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {

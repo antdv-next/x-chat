@@ -847,7 +847,7 @@ lines.on("line", (line) => {
     return;
   }
   if (msg.method === "session/new") {
-    writeFileSync(process.env.FAKE_RECORD, JSON.stringify(msg.params));
+    writeFileSync(process.env.FAKE_RECORD, JSON.stringify({ ...msg.params, processCwd: process.cwd() }));
     send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "fake-session" } });
     return;
   }
@@ -859,6 +859,7 @@ lines.on("line", (line) => {
 	}
 
 	cmd := exec.Command(nodePath, sidecarPath)
+	cmd.Dir = dir
 	cmd.Env = os.Environ()
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -903,7 +904,7 @@ lines.on("line", (line) => {
 				"id": "fake", "command": nodePath, "args": []string{fakePath},
 				"env": map[string]string{"FAKE_RECORD": recordPath},
 			},
-			"cwd": dir,
+			"cwd": ".",
 		},
 	})
 	if _, err := stdin.Write(append(open, '\n')); err != nil {
@@ -919,6 +920,8 @@ lines.on("line", (line) => {
 		}
 	}
 	var params struct {
+		Cwd        string `json:"cwd"`
+		ProcessCwd string `json:"processCwd"`
 		MCPServers []struct {
 			Name    string   `json:"name"`
 			Command string   `json:"command"`
@@ -942,6 +945,16 @@ lines.on("line", (line) => {
 			t.Fatalf("fake agent never recorded session/new: %v", err)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+	wantCwd, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, cwd := range []string{params.Cwd, params.ProcessCwd} {
+		realCwd, err := filepath.EvalSymlinks(cwd)
+		if !filepath.IsAbs(cwd) || err != nil || realCwd != wantCwd {
+			t.Errorf("agent cwd = %q (resolved %q, %v), want absolute %q", cwd, realCwd, err, wantCwd)
+		}
 	}
 	if len(params.MCPServers) != 1 {
 		t.Fatalf("mcpServers = %+v, want one space server", params.MCPServers)
