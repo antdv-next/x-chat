@@ -157,7 +157,7 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 		h.spaceMu.Unlock()
 		return spaceWakeResult{}.fail("你在批量派发中执行；请把结论写进回复，超管会收到汇总")
 	}
-	if run.cancelGen != rt.cancelGen || run.cancelled {
+	if rt.closing || run.cancelGen != rt.cancelGen || run.cancelled {
 		h.spaceMu.Unlock()
 		return spaceWakeResult{}.fail("本轮协作已被取消，移交未生效")
 	}
@@ -218,6 +218,14 @@ func (h *Host) requestSpaceWake(req spaceWakeRequest) spaceWakeResult {
 	h.spaceMu.Unlock()
 
 	if immediate {
+		if run.isLead && sp.ApproveDispatch {
+			if !h.proposeSpaceDispatch(rt, run, []SpaceDispatchEntry{{
+				RunID: "run-" + newID(), BotID: target.ID, BotName: target.Name, Task: ho.reason,
+			}}) {
+				return spaceWakeResult{}.fail("本轮协作已被取消，移交未生效")
+			}
+			return spaceWakeResult{OK: true, Queued: true, Message: "已提议派发，等待确认 @" + target.Name}
+		}
 		output := stripSpaceDispatchBlocks(run.textBuf.String())
 		h.launchSpaceHandoff(run, ho, target, output, run.endErr, "")
 		return spaceWakeResult{OK: true, Queued: true, Message: "已移交 @" + target.Name}

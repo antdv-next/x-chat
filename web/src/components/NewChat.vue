@@ -2,9 +2,9 @@
 import { CopyOutlined, DeleteOutlined, MenuUnfoldOutlined, WarningOutlined } from "@antdv-next/icons";
 import { Checkbox, Input, Modal, Popover, Select, Switch, Tooltip, message } from "antdv-next";
 import { computed, nextTick, onMounted, ref, watch } from "vue";
-import { flattenModels } from "../modelOptions";
 import {
-  getChatPreferredModel,
+  chatModelWarning,
+  resolveChatModel,
   hasTrafficLights,
   isMac,
   listWorktrees,
@@ -14,13 +14,15 @@ import {
   start,
   store,
 } from "../store";
-import type { Block, WorktreeInfo } from "../types";
+import type { Block, ChatModelPref, WorktreeInfo } from "../types";
 import Composer from "./Composer.vue";
 import FolderPicker from "./FolderPicker.vue";
 import WindowControls from "./WindowControls.vue";
 
 const selected = ref<string>("");
-const chosenModel = ref<{ configId: string; value: string } | null>(null);
+const explicitModel = ref<ChatModelPref | null>(null);
+const chosenModel = computed(() => resolveChatModel(selected.value, explicitModel.value));
+const modelWarning = computed(() => chatModelWarning(selected.value, explicitModel.value || store.settings?.chatModels?.[selected.value]));
 const chosenThought = ref<{ configId: string; value: string } | null>(null);
 const cwd = ref<string>("");
 const draft = ref("");
@@ -57,29 +59,13 @@ const existingWorktrees = ref<WorktreeInfo[]>([]);
 const wtPopoverOpen = ref(false);
 const wtBranchInputRef = ref<{ focus?: () => void; input?: HTMLInputElement } | null>(null);
 
-function syncChosenModel(id: string) {
-  if (!id) {
-    chosenModel.value = null;
-    return;
-  }
-  const cached = store.cachedModels[id];
-  const pref = getChatPreferredModel(id);
-  if (pref) {
-    const models = flattenModels(cached);
-    if (!models.length || models.some((m) => m.value === pref.value)) {
-      chosenModel.value = { configId: cached?.id || pref.configId, value: pref.value };
-      return;
-    }
-  }
-  chosenModel.value = cached?.currentValue != null ? { configId: cached.id, value: String(cached.currentValue) } : null;
-}
-
-watch(selected, (id) => {
-  syncChosenModel(id);
-});
+// Reset synchronously so a same-tick model pick survives the provider change.
+watch(selected, () => {
+  explicitModel.value = null;
+}, { flush: "sync" });
 
 function onPickModel(cid: string, val: string) {
-  chosenModel.value = { configId: cid, value: val };
+  explicitModel.value = { configId: cid, value: val };
   if (selected.value) {
     setChatPreferredModel(selected.value, cid, val);
   }
@@ -286,7 +272,7 @@ async function send(blocks: Block[]) {
       current.value.id,
       cwd.value,
       blocks,
-      chosenModel.value,
+      explicitModel.value,
       worktreeEnabled.value
         ? {
             enabled: true,
@@ -663,6 +649,10 @@ const noAgent = computed(() => agents.value.length === 0);
           </template>
         </template>
       </Composer>
+
+      <p v-if="modelWarning" role="status" class="m-0 text-[12px] text-warn leading-[1.65]">
+        {{ modelWarning }}。发送前将验证所选模型，无法应用时不会发送消息。
+      </p>
 
       <div
         v-if="noAgent || (current && !current.available)"

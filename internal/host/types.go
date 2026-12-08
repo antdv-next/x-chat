@@ -18,12 +18,18 @@ type Settings struct {
 	NotifyTurnDone      bool                     `json:"notifyTurnDone"`                // notify when a conversation turn finishes
 	NotifySound         bool                     `json:"notifySound"`                   // play sound with desktop notifications
 	DefaultAgent        string                   `json:"defaultAgent"`                  // agent of new conversations
+	ChatModels          map[string]ChatModelPref `json:"chatModels,omitempty"`
 	RecentDirs          []string                 `json:"recentDirs"`
 	NodePath            string                   `json:"nodePath,omitempty"`
 	Agents              map[string]AgentOverride `json:"agents"`
 	CustomAgents        []CustomAgent            `json:"customAgents"`
 	Bots                []Bot                    `json:"bots"`
 	Remote              RemoteSettings           `json:"remote,omitempty"`
+}
+
+type ChatModelPref struct {
+	ConfigID string `json:"configId"`
+	Value    string `json:"value"`
 }
 
 // RemoteSettings configures zero-server E2EE remote control on this host.
@@ -548,9 +554,11 @@ type Meta struct {
 
 // Conversation is a conversation with its transcript and live state.
 type Conversation struct {
-	Meta   Meta      `json:"meta"`
-	Events []Event   `json:"events"`
-	Live   LiveState `json:"live"`
+	Meta     Meta      `json:"meta"`
+	Events   []Event   `json:"events"`
+	Live     LiveState `json:"live"`
+	Epoch    string    `json:"epoch"`
+	Revision uint64    `json:"revision"`
 }
 
 // LiveState is what the connected agent session offers right now.
@@ -628,25 +636,27 @@ type SpaceSessionDone struct {
 
 // Push is what the host tells the pages, as the "push" event.
 type Push struct {
-	Kind           string               `json:"kind"` // events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_done | space_session_removed | space_removed | editor_open | editor_sync | remote_status
-	ConversationID string               `json:"conversationId,omitempty"`
-	SpaceID        string               `json:"spaceId,omitempty"`
-	SessionID      string               `json:"sessionId,omitempty"`
-	Events         []Event              `json:"events,omitempty"`
-	Live           *LiveState           `json:"live,omitempty"`
-	Meta           *Meta                `json:"meta,omitempty"`
+	Kind                   string                 `json:"kind"` // events | live | meta | removed | focus | settings | agent_update | term_out | term_exit | space_events | space_meta | space_live | space_done | space_session_removed | space_removed | editor_open | editor_sync | remote_status
+	ConversationID         string                 `json:"conversationId,omitempty"`
+	Epoch                  string                 `json:"epoch,omitempty"`
+	Revision               uint64                 `json:"revision,omitempty"`
+	SpaceID                string                 `json:"spaceId,omitempty"`
+	SessionID              string                 `json:"sessionId,omitempty"`
+	Events                 []Event                `json:"events,omitempty"`
+	Live                   *LiveState             `json:"live,omitempty"`
+	Meta                   *Meta                  `json:"meta,omitempty"`
 	Space                  *Space                 `json:"space,omitempty"`
 	SpaceMembers           []SpaceMemberLive      `json:"spaceMembers,omitempty"`
 	SpacePendingDispatches []SpacePendingDispatch `json:"spacePendingDispatches,omitempty"`
 	SpaceQueuedTasks       []SpaceQueuedTask      `json:"spaceQueuedTasks,omitempty"`
 	SpaceDone              *SpaceSessionDone      `json:"spaceDone,omitempty"`
-	Settings       *Settings            `json:"settings,omitempty"`
-	AgentUpdate    *AgentUpdateProgress `json:"agentUpdate,omitempty"`
-	TermOut        *TermOut             `json:"termOut,omitempty"`
-	TermExit       *TermExit            `json:"termExit,omitempty"`
-	EditorOpen     *EditorOpenRequest   `json:"editorOpen,omitempty"`
-	EditorSync     *EditorSyncEvent     `json:"editorSync,omitempty"`
-	RemoteStatus   *RemoteStatus        `json:"remoteStatus,omitempty"`
+	Settings               *Settings              `json:"settings,omitempty"`
+	AgentUpdate            *AgentUpdateProgress   `json:"agentUpdate,omitempty"`
+	TermOut                *TermOut               `json:"termOut,omitempty"`
+	TermExit               *TermExit              `json:"termExit,omitempty"`
+	EditorOpen             *EditorOpenRequest     `json:"editorOpen,omitempty"`
+	EditorSync             *EditorSyncEvent       `json:"editorSync,omitempty"`
+	RemoteStatus           *RemoteStatus          `json:"remoteStatus,omitempty"`
 }
 
 // EditorOpenRequest asks the detached desktop editor window to open or focus a file tab.

@@ -44,6 +44,19 @@ describe("model and thought option alignment helpers", () => {
     );
   });
 
+  it("replaces refreshed catalogs rather than keeping removed configured models", () => {
+    const refreshed: ConfigOption = {
+      ...groupedModelOpt,
+      currentValue: "replacement",
+      options: [{ value: "replacement", name: "Replacement" }],
+    };
+    const merged = mergeCachedConfigOption(groupedModelOpt, refreshed, true);
+    expect(flattenModels(merged).map((m) => m.value)).toEqual(["replacement"]);
+    expect(flattenModels(merged).some((m) => m.value === groupedModelOpt.currentValue)).toBe(false);
+    expect(flattenModels(null)).toEqual([]);
+    expect(flattenModels({ ...refreshed, options: [] })).toEqual([]);
+  });
+
   it("finds and flattens thought_level options with Chat-aligned fallbacks", () => {
     const thoughtOpt: ConfigOption = {
       id: "reasoning_effort",

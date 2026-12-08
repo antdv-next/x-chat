@@ -67,6 +67,24 @@ func setupTestGitRepo(t *testing.T) (*Host, string) {
 	return h, repoDir
 }
 
+func TestWorktreeChatModelDefaults(t *testing.T) {
+	h, repoDir := setupTestGitRepo(t)
+	h.settings.ChatModels = map[string]ChatModelPref{"codebuddy": {ConfigID: "model", Value: "worktree-model"}}
+	created, err := h.createWithWorktree(context.Background(), "codebuddy", repoDir, "main", "wt/model-default", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attached, err := h.attachWorktree(context.Background(), "codebuddy", created.Cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range []Meta{created, attached} {
+		if m.ModelConfigID != "model" || m.ModelValue != "worktree-model" {
+			t.Fatalf("worktree chat lost default model: %+v", m)
+		}
+	}
+}
+
 func TestWorktreeRejectsMainRepoAndSharedCleanup(t *testing.T) {
 	host, repoDir := setupTestGitRepo(t)
 	ctx := context.Background()

@@ -1,0 +1,585 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { computed, createRenderer, nextTick, ssrContextKey, type Component } from "vue";
+import { answerText } from "./transcript";
+import type { AgentInfo, Bootstrap, ChatModelPref, ConfigOption, Conversation, HostEvent, LiveState, Meta, Push, Settings, SpaceDetail, SpaceResumeResult } from "./types";
+
+const mocks = vi.hoisted(() => ({
+  listener: null as unknown as (p: Push) => void,
+  reconnect: null as unknown as () => void,
+  unsubscribe: vi.fn(),
+  api: {
+    bootstrap: vi.fn(), agents: vi.fn(), open: vi.fn(), openSpace: vi.fn(), resumeSpaceStream: vi.fn(), sendSpace: vi.fn(),
+    remoteStatus: vi.fn(), create: vi.fn(), createWorktree: vi.fn(), attachWorktree: vi.fn(), connect: vi.fn(), send: vi.fn(),
+    setConfig: vi.fn(), setMode: vi.fn(), saveSettings: vi.fn(), probeModels: vi.fn(), refreshModels: vi.fn(),
+  },
+}));
+vi.mock("./api", () => ({
+  api: mocks.api, inApp: true,
+  subscribe: (listener: (p: Push) => void, reconnect: () => void) => {
+    mocks.listener = listener; mocks.reconnect = reconnect; return mocks.unsubscribe;
+  },
+}));
+vi.mock("./remote/hosts", () => ({
+  connectSavedHost: vi.fn(), disconnectRemote: vi.fn(), isRemoteActive: () => false,
+  remoteState: { deepLinkHostId: "", deepLinkConvId: "", hosts: [] }, setLocalHostContext: vi.fn(),
+}));
+vi.mock("./workspaceEditor", () => ({
+  editorDisplayMode: { value: "docked" }, workspaceEditor: {}, isDetachedEditorWindow: false,
+  emitEditorFileSaved: vi.fn(), handleIncomingEditorOpen: vi.fn(), openEditorFile: vi.fn(),
+  reloadActiveCleanTabLocal: vi.fn(), setEditorDisplayModeLocal: vi.fn(), syncEditorCwdLocal: vi.fn(),
+  syncEditorDeleteLocal: vi.fn(), syncEditorRenameLocal: vi.fn(),
+}));
+vi.mock("./notify", () => ({
+  initNotifications: vi.fn(), notifyNeedYou: vi.fn(), notifySpaceNeedYou: vi.fn(),
+  notifySpaceRunDone: vi.fn(), notifyTurnDone: vi.fn(), sendTestNotification: vi.fn(),
+}));
+vi.mock("antdv-next", () => ({
+  Button: {}, Dropdown: {}, Input: {}, Modal: {}, Switch: {}, Tag: {}, Tooltip: {}, Checkbox: {}, Popover: {}, Select: {},
+  message: { error: vi.fn(), success: vi.fn(), warning: vi.fn(), info: vi.fn() },
+}));
+vi.mock("./components/Composer.vue", () => ({ default: {} }));
+vi.mock("./components/FolderPicker.vue", () => ({ default: {} }));
+vi.mock("./components/WindowControls.vue", () => ({ default: {} }));
+vi.mock("./components/RemoteSettingsPane.vue", () => ({ default: {} }));
+vi.mock("./components/ProviderIcon.vue", () => ({ default: {} }));
+import { notifyTurnDone } from "./notify";
+import { message } from "antdv-next";
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+const agent: AgentInfo = { id: "agent", name: "Agent", command: "agent", args: [], description: "", probe: "agent", available: true };
+const settings = (): Settings => ({ theme: "system", sendKey: "enter", autoAllow: false, notifyNeedYou: true, notifyTurnDone: true, notifySound: false, defaultAgent: "agent", recentDirs: [], agents: {}, customAgents: [] });
+const meta = (id = "chat"): Meta => ({ id, agentId: "agent", agentName: "Agent", cwd: "/project", title: "Chat", createdAt: 0, updatedAt: 0, status: "idle" });
+const live = (status: LiveState["status"] = "running"): LiveState => ({ status, configOptions: [], agentInfo: null, capabilities: { loadSession: false, image: false, audio: false, embeddedContext: false }, modes: null, commands: [], resumed: false });
+const user: HostEvent = { type: "user_message", id: "u1", blocks: [{ type: "text", text: "hi" }] };
+const delta = (text: string): HostEvent => ({ type: "message_delta", text });
+const end: HostEvent = { type: "turn_end", stopReason: "end_turn" };
+const snapshot = (revision = 1, events: HostEvent[] = [user, delta("first")], epoch = "host"): Conversation => ({ meta: meta(), live: live(), events, epoch, revision });
+function push(revision: number, events: HostEvent[], epoch = "host", conversationId = "chat") {
+  mocks.listener({ kind: "events", conversationId, epoch, revision, events });
+}
+const resumeResult = (): SpaceResumeResult => ({ latestSeq: 0, items: [], shards: [], complete: true, nextAfterSeq: 0 });
+function detail(id: string, sid = `${id}-session`): SpaceDetail {
+  const session = { id: sid, name: sid, createdAt: 0, updatedAt: 0 };
+  return { space: { id, name: id, memberBotIds: [], sessions: [session], activeSessionId: sid, createdAt: 0, updatedAt: 0, status: "idle" }, session, sessions: [session], members: [], storageState: "v2", latestSeq: 0, hasMore: false, nextBeforeSeq: 0 };
+}
+const option = (): ConfigOption => ({ id: "model", name: "Model", category: "model", type: "select", currentValue: "default", options: ["default", "local", "fixed", "explicit", "updated"].map((value) => ({ value, name: value })) });
+const pref = (value: string): ChatModelPref => ({ configId: "model", value });
+const storage = new Map<string, string>();
+let mod: typeof import("./store");
+const unmounts: (() => void)[] = [];
+// A headless Vue renderer runs real SFC setup/watchers without a browser or DOM dependency.
+const renderer = createRenderer<object, object>({
+  patchProp() {}, insert() {}, remove() {}, createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
+  setText() {}, setElementText() {}, parentNode: () => null, nextSibling: () => null,
+});
+function mountSetup<T>(component: Component, props: Record<string, unknown> = {}): T {
+  const app = renderer.createApp({ ...component, render: () => null }, props);
+  app.provide(ssrContextKey, {});
+  const vm = app.mount({});
+  unmounts.push(() => app.unmount());
+  return (vm.$ as unknown as { setupState: T }).setupState;
+}
+
+beforeAll(async () => {
+  vi.stubGlobal("localStorage", { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) });
+  vi.stubGlobal("window", { innerWidth: 1200, matchMedia: () => ({ matches: false, addEventListener() {} }) });
+  vi.stubGlobal("document", { documentElement: { dataset: {}, style: {} } });
+  mod = await import("./store");
+});
+beforeEach(async () => {
+  vi.useFakeTimers();
+  vi.resetAllMocks();
+  storage.clear();
+  mocks.api.bootstrap.mockResolvedValue({ settings: settings(), agents: [agent], conversations: [], spaces: [] } as unknown as Bootstrap);
+  mocks.api.agents.mockResolvedValue([agent]);
+  mocks.api.remoteStatus.mockResolvedValue({});
+  mocks.api.open.mockResolvedValue(snapshot());
+  mocks.api.openSpace.mockImplementation(async (id: string, sid?: string) => detail(id, sid || undefined));
+  mocks.api.resumeSpaceStream.mockImplementation(async () => resumeResult());
+  mocks.api.create.mockResolvedValue(meta());
+  mocks.api.createWorktree.mockResolvedValue(meta());
+  mocks.api.attachWorktree.mockResolvedValue(meta());
+  mocks.api.connect.mockResolvedValue({ ...live("ready"), configOptions: [option()] });
+  mocks.api.saveSettings.mockImplementation(async (s: Settings) => JSON.parse(JSON.stringify(s)));
+  mocks.api.probeModels.mockResolvedValue([option()]);
+  mocks.api.refreshModels.mockResolvedValue([option()]);
+  await mod.switchToRemoteHost(null);
+  mod.store.cachedModels = {};
+  mod.store.cachedThoughts = {};
+  mod.store.probeErrors = {};
+  mod.store.metas.chat = meta();
+});
+afterEach(() => {
+  for (const unmount of unmounts.splice(0)) unmount();
+  mod.dispose();
+  vi.useRealTimers();
+});
+
+describe("Open/push reconciliation", () => {
+  it("buffers the first load and preserves independently pushed live and meta", async () => {
+    const open = deferred<Conversation>();
+    mocks.api.open.mockReturnValueOnce(open.promise);
+    const pending = mod.select("chat");
+    await nextTick();
+    push(2, [delta("second"), end]);
+    mocks.listener({ kind: "live", conversationId: "chat", live: live("ready") });
+    mocks.listener({ kind: "meta", conversationId: "chat", meta: { ...meta(), title: "New title" } });
+    open.resolve(snapshot());
+    await pending;
+    const turn = mod.store.transcripts.chat.turns[0];
+    expect(answerText(turn)).toBe("firstsecond");
+    expect(turn.end?.stopReason).toBe("end_turn");
+    expect(mod.store.lives.chat.status).toBe("ready");
+    expect(mod.store.metas.chat.title).toBe("New title");
+    expect(notifyTurnDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("discards buffered batches already covered by the snapshot watermark", async () => {
+    const open = deferred<Conversation>();
+    mocks.api.open.mockReturnValueOnce(open.promise);
+    const pending = mod.select("chat");
+    push(2, [delta("same"), delta("same")]);
+    push(3, [end]);
+    push(3, [end]);
+    // Snapshot compaction changes event count but not the append watermark.
+    open.resolve(snapshot(3, [user, delta("samesame"), end]));
+    await pending;
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("samesame");
+    push(2, [delta("same"), delta("same")]);
+    push(3, [end]);
+    expect(notifyTurnDone).toHaveBeenCalledTimes(1);
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("samesame");
+  });
+
+  it("orders and deduplicates batches during load and in steady state without text dedup", async () => {
+    const open = deferred<Conversation>();
+    mocks.api.open.mockReturnValueOnce(open.promise);
+    const pending = mod.select("chat");
+    push(3, [delta("third")]);
+    push(2, [delta("second")]);
+    push(2, [delta("second")]);
+    open.resolve(snapshot());
+    await pending;
+    push(5, [delta("repeat")]);
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("firstsecondthird");
+    push(4, [delta("repeat")]);
+    push(5, [delta("repeat")]);
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("firstsecondthirdrepeatrepeat");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(mocks.api.open).toHaveBeenCalledTimes(1);
+  });
+
+  it("never skips a persistent gap; retries Open until an authoritative snapshot fills it", async () => {
+    await mod.select("chat");
+    push(3, [delta("third"), end]);
+    mocks.api.open.mockResolvedValueOnce(snapshot());
+    await vi.advanceTimersByTimeAsync(500);
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("first");
+    mocks.api.open.mockResolvedValueOnce(snapshot(2, [user, delta("firstsecond")]));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("firstsecondthird");
+    expect(notifyTurnDone).toHaveBeenCalledTimes(1);
+    expect(mocks.api.open).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps recent live/meta during resync as well as initial Open", async () => {
+    await mod.select("chat");
+    push(3, [delta("third")]);
+    const open = deferred<Conversation>();
+    mocks.api.open.mockReturnValueOnce(open.promise);
+    await vi.advanceTimersByTimeAsync(500);
+    mocks.listener({ kind: "live", conversationId: "chat", live: live("ready") });
+    open.resolve({ ...snapshot(2, [user, delta("firstsecond")]), meta: { ...meta(), title: "Snapshot title" } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mod.store.lives.chat.status).toBe("ready");
+    expect(mod.store.metas.chat.title).toBe("Snapshot title");
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("firstsecondthird");
+  });
+
+  it("resets revision on epoch changes and rejects delayed old-epoch frames", async () => {
+    mocks.api.open.mockResolvedValueOnce(snapshot(100));
+    await mod.select("chat");
+    push(1, [user, delta("restart")], "restarted");
+    mocks.api.open.mockResolvedValueOnce(snapshot(1, [user, delta("restart")], "restarted"));
+    await vi.advanceTimersByTimeAsync(500);
+    push(101, [delta("old")], "host");
+    push(2, [delta("new")], "restarted");
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("restartnew");
+  });
+
+  it("does not let an old snapshot revert an epoch observed while Open was pending", async () => {
+    const open = deferred<Conversation>();
+    mocks.api.open.mockReturnValueOnce(open.promise);
+    const pending = mod.select("chat");
+    await nextTick();
+    push(1, [user, delta("restart")], "new");
+    open.resolve(snapshot(99));
+    await pending;
+    mocks.api.open.mockResolvedValueOnce(snapshot(1, [user, delta("restart")], "new"));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("restart");
+  });
+
+  it("recovers via Open when a previously unseen old epoch arrives after a new snapshot", async () => {
+    mocks.api.open.mockResolvedValueOnce(snapshot(1, [user, delta("new")], "new"));
+    await mod.select("chat");
+    push(100, [delta("old")], "previous");
+    mocks.api.open.mockResolvedValueOnce(snapshot(1, [user, delta("new")], "new"));
+    await vi.advanceTimersByTimeAsync(500);
+    push(2, [delta(" accepted")], "new");
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("new accepted");
+  });
+
+  it("recovers from a failed gap resync without replaying notification effects", async () => {
+    await mod.select("chat");
+    push(3, [delta("third"), end]);
+    mocks.api.open.mockRejectedValueOnce(new Error("offline"));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("first");
+    mocks.api.open.mockResolvedValueOnce(snapshot(3, [user, delta("firstsecondthird"), end]));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("firstsecondthird");
+    expect(notifyTurnDone).toHaveBeenCalledTimes(1);
+  });
+
+  it("invalidates old Bootstrap responses and keeps newer settings pushes during reconnect", async () => {
+    const old = deferred<Bootstrap>();
+    mocks.api.bootstrap.mockReturnValueOnce(old.promise);
+    const switching = mod.switchToRemoteHost(null);
+    await nextTick();
+    await mod.switchToRemoteHost(null);
+    old.resolve({ settings: { ...settings(), chatModels: { agent: pref("fixed") } }, agents: [], conversations: [meta("old")] } as unknown as Bootstrap);
+    await switching;
+    expect(mod.store.metas.old).toBeUndefined();
+    expect(mod.store.settings?.chatModels).toBeUndefined();
+    const fresh = deferred<Bootstrap>();
+    mocks.api.bootstrap.mockReturnValueOnce(fresh.promise);
+    mocks.reconnect();
+    mocks.listener({ kind: "settings", settings: { ...settings(), chatModels: { agent: pref("updated") } } });
+    fresh.resolve({ settings: settings(), agents: [agent], conversations: [] } as unknown as Bootstrap);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mod.store.settings?.chatModels?.agent.value).toBe("updated");
+  });
+
+  it("isolates old loads, subscriptions and finally blocks across hosts with the same IDs", async () => {
+    const old = deferred<Conversation>();
+    mocks.api.open.mockReturnValueOnce(old.promise);
+    const first = mod.select("chat");
+    await nextTick();
+    const oldListener = mocks.listener;
+    const oldReconnect = mocks.reconnect;
+    await mod.switchToRemoteHost(null);
+    const fresh = deferred<Conversation>();
+    mocks.api.open.mockReturnValueOnce(fresh.promise);
+    mod.store.metas.chat = meta();
+    const second = mod.select("chat");
+    await nextTick();
+    oldListener({ kind: "meta", conversationId: "chat", meta: { ...meta(), title: "Old host" } });
+    oldReconnect();
+    old.resolve(snapshot());
+    await first;
+    expect(mod.store.loading.chat).toBe(true);
+    expect(mod.store.transcripts.chat).toBeUndefined();
+    expect(mod.store.metas.chat.title).toBe("Chat");
+    fresh.resolve(snapshot(1, [user, delta("new host")], "new"));
+    await second;
+    expect(answerText(mod.store.transcripts.chat.turns[0])).toBe("new host");
+    expect(mod.store.loading.chat).toBe(false);
+  });
+});
+
+describe("Space load selection and lifetime", () => {
+  it("does not commit the cached selection after an old resume completes", async () => {
+    const resume = deferred<SpaceResumeResult>();
+    const entered = deferred<void>();
+    mocks.api.resumeSpaceStream.mockImplementation(async (id: string) => {
+      if (id === "A") { entered.resolve(); return resume.promise; }
+      return resumeResult();
+    });
+    const pending = mod.selectSpaceSession("A", "A-session");
+    await entered.promise;
+    await mod.selectSpaceSession("B", "B-session");
+    resume.resolve(resumeResult());
+    await pending;
+    expect(mod.store.activeSpaceId).toBe("B");
+    expect(mod.store.activeSpaceSessionId).toBe("B-session");
+    expect(mod.activeSpaceSession.value?.id).toBe("B-session");
+    await mod.sendSpace("B", mod.store.activeSpaceSessionId!, [{ type: "text", text: "test" }]);
+    expect(mocks.api.sendSpace).toHaveBeenLastCalledWith("B", "B-session", [{ type: "text", text: "test" }]);
+  });
+
+  it("rechecks selection after a warm resume, including switches within the same space", async () => {
+    await mod.selectSpaceSession("A", "old");
+    mod.store.spaceTranscriptSessions.old.state.latestSeq = 1;
+    const resume = deferred<void>();
+    const entered = deferred<void>();
+    vi.spyOn(mod.store.spaceTranscriptSessions.old, "resume").mockImplementationOnce(() => { entered.resolve(); return resume.promise; });
+    const first = mod.selectSpaceSession("A", "old");
+    await entered.promise;
+    const open = deferred<SpaceDetail>();
+    const newRequest = deferred<void>();
+    mocks.api.openSpace.mockImplementationOnce(() => { newRequest.resolve(); return open.promise; });
+    const second = mod.selectSpaceSession("A", "new");
+    resume.resolve();
+    await first;
+    await newRequest.promise;
+    expect(mod.store.activeSpaceSessionId).toBe("new");
+    expect(mod.store.spaceLoading.A).toBe(true);
+    open.resolve(detail("A", "new"));
+    await second;
+    expect(mod.store.activeSpaceSessionId).toBe("new");
+  });
+
+  it("captures selection for implicit loads triggered by session removal", async () => {
+    await mod.selectSpaceSession("A", "old");
+    mod.store.spaces.A.activeSessionId = "replacement";
+    const open = deferred<SpaceDetail>();
+    const entered = deferred<void>();
+    mocks.api.openSpace.mockImplementation(async (id: string, sid: string) => {
+      if (sid === "replacement") { entered.resolve(); return open.promise; }
+      return detail(id, sid);
+    });
+    mocks.listener({ kind: "space_session_removed", spaceId: "A", sessionId: "old" });
+    await entered.promise;
+    await mod.selectSpaceSession("B", "B-session");
+    open.resolve(detail("A", "replacement"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mod.store.activeSpaceId).toBe("B");
+    expect(mod.store.activeSpaceSessionId).toBe("B-session");
+  });
+
+  it("disposes old sessions and separates same-space load chains on host switch", async () => {
+    const resume = deferred<SpaceResumeResult>();
+    const entered = deferred<void>();
+    mocks.api.resumeSpaceStream.mockImplementationOnce(() => { entered.resolve(); return resume.promise; });
+    const old = mod.selectSpaceSession("A", "A-session");
+    await entered.promise;
+    const session = mod.store.spaceTranscriptSessions["A-session"];
+    const dispose = vi.spyOn(session, "dispose");
+    await mod.switchToRemoteHost(null);
+    expect(dispose).toHaveBeenCalledOnce();
+    const open = deferred<SpaceDetail>();
+    mocks.api.openSpace.mockReturnValueOnce(open.promise);
+    const fresh = mod.selectSpaceSession("A", "new-session");
+    await nextTick();
+    resume.resolve(resumeResult());
+    await old;
+    expect(mod.store.spaceLoading.A).toBe(true);
+    expect(mod.store.spaceTranscripts["A-session"]).toBeUndefined();
+    open.resolve(detail("A", "new-session"));
+    await fresh;
+    expect(mod.store.activeSpaceSessionId).toBe("new-session");
+    expect(mod.store.spaceLoading.A).toBe(false);
+  });
+
+  it("invalidates delayed Open and push callbacks on dispose", async () => {
+    const open = deferred<SpaceDetail>();
+    mocks.api.openSpace.mockReturnValueOnce(open.promise);
+    const pending = mod.selectSpaceSession("A", "A-session");
+    await nextTick();
+    const oldListener = mocks.listener;
+    mod.dispose();
+    oldListener({ kind: "space_meta", spaceId: "A", space: detail("A").space });
+    open.resolve(detail("A"));
+    await pending;
+    expect(mod.store.spaceTranscriptSessions).toEqual({});
+    expect(mod.store.spaceTranscripts).toEqual({});
+    expect(mod.store.spaces.A).toBeUndefined();
+  });
+});
+
+describe("new Chat model defaults", () => {
+  it("saves fixed defaults, prioritizes explicit > fixed > local > agent, and clears to local", async () => {
+    mod.store.cachedModels.agent = option();
+    expect(mod.resolveChatModel("agent")).toEqual(pref("default"));
+    mod.setChatPreferredModel("agent", "model", "local");
+    expect(mod.resolveChatModel("agent")).toEqual(pref("local"));
+    await mod.saveSettings({ chatModels: { agent: pref("fixed") } });
+    expect(mocks.api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ chatModels: { agent: pref("fixed") } }));
+    expect(mod.resolveChatModel("agent")).toEqual(pref("fixed"));
+    expect(mod.resolveChatModel("agent", pref("explicit"))).toEqual(pref("explicit"));
+    mod.setChatPreferredModel("agent", "model", "explicit");
+    expect(mod.store.settings?.chatModels?.agent).toEqual(pref("fixed"));
+    await mod.saveSettings({ chatModels: {} });
+    expect(mod.resolveChatModel("agent")).toEqual(pref("explicit"));
+  });
+
+  it("reacts to settings pushes without overriding an explicit selection", () => {
+    mod.store.cachedModels.agent = option();
+    const untouched = computed(() => mod.resolveChatModel("agent"));
+    const explicit = computed(() => mod.resolveChatModel("agent", pref("explicit")));
+    mocks.listener({ kind: "settings", settings: { ...settings(), chatModels: { agent: pref("updated") } } });
+    expect(untouched.value).toEqual(pref("updated"));
+    expect(explicit.value).toEqual(pref("explicit"));
+  });
+
+  it("runs NewChat watchers so settings updates apply until an explicit pick", async () => {
+    mod.store.cachedModels.agent = option();
+    const { default: NewChat } = await import("./components/NewChat.vue");
+    const vm = mountSetup<{ selected: string; chosenModel: ChatModelPref; onPickModel: (id: string, value: string) => void }>(NewChat);
+    await nextTick();
+    expect(vm.chosenModel.value).toBe("default");
+    await mod.saveSettings({ chatModels: { agent: pref("fixed") } });
+    expect(vm.chosenModel.value).toBe("fixed");
+    vm.onPickModel("model", "explicit");
+    await mod.saveSettings({ chatModels: { agent: pref("updated") } });
+    expect(vm.chosenModel.value).toBe("explicit");
+    expect(mod.store.settings?.chatModels?.agent.value).toBe("updated");
+    vm.selected = "other";
+    vm.selected = "agent";
+    vm.onPickModel("model", "local");
+    await nextTick();
+    expect(vm.chosenModel.value).toBe("local");
+  });
+
+  it("edits Settings locally, probes only an opened agent, and supports save/cancel/clear", async () => {
+    const { default: SettingsDialog } = await import("./components/SettingsDialog.vue");
+    type Editor = { local: Settings; pickChatModel: (id: string, cid: string, value: string) => void; clearChatModel: (id: string) => void; openChatModels: (id: string, open: boolean) => void; save: () => Promise<void> };
+    const vm = mountSetup<Editor>(SettingsDialog, { open: true });
+    expect(mocks.api.probeModels).not.toHaveBeenCalled();
+    vm.openChatModels("agent", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(mocks.api.probeModels).toHaveBeenCalledTimes(1);
+    expect(mocks.api.probeModels).toHaveBeenCalledWith("agent", expect.any(String));
+    vm.pickChatModel("agent", "model", "fixed");
+    expect(mod.store.settings?.chatModels).toBeUndefined();
+    // Closing without save discards the draft; a new editor starts from host settings.
+    const cancelled = mountSetup<Editor>(SettingsDialog, { open: true });
+    expect(cancelled.local.chatModels).toEqual({});
+    await vm.save();
+    expect(mod.store.settings?.chatModels?.agent).toEqual(pref("fixed"));
+    mod.setChatPreferredModel("agent", "model", "local");
+    vm.clearChatModel("agent");
+    expect(mod.store.settings?.chatModels?.agent).toEqual(pref("fixed"));
+    await vm.save();
+    expect(mod.store.settings?.chatModels).toEqual({});
+    expect(mod.resolveChatModel("agent")).toEqual(pref("local"));
+  });
+
+  it("warns about missing/unavailable models and cannot save an unverified new default", async () => {
+    const { default: SettingsDialog } = await import("./components/SettingsDialog.vue");
+    const vm = mountSetup<{ pickChatModel: (id: string, cid: string, value: string) => void; save: () => Promise<void> }>(SettingsDialog, { open: true });
+    vm.pickChatModel("agent", "model", "missing");
+    await vm.save();
+    expect(mocks.api.saveSettings).not.toHaveBeenCalled();
+    expect(message.error).toHaveBeenCalledWith(expect.stringContaining("模型列表不可用"));
+    mod.store.cachedModels.agent = option();
+    expect(mod.chatModelWarning("agent", pref("missing"))).toContain("已不在");
+    expect(mod.chatModelWarning("agent", { configId: "removed", value: "fixed" })).toContain("已不在");
+    mocks.api.refreshModels.mockResolvedValueOnce([]);
+    await expect(mod.refreshModels("agent")).rejects.toThrow("未返回");
+    expect(mod.store.cachedModels.agent).toBeUndefined();
+    expect(mod.store.probeErrors.agent).toContain("未返回");
+  });
+
+  it("keeps locked picker probing opt-in and reports unavailable selected models and refresh failures", async () => {
+    const { default: ProviderPicker } = await import("./components/ProviderPicker.vue");
+    const vm = mountSetup<{ currentModelLabel: string; emptyText: string; onOpenChange: (open: boolean) => void; refreshCurrent: () => Promise<void> }>(ProviderPicker, {
+      modelValue: "agent", selectedModelValue: "missing", locked: true,
+    });
+    vm.onOpenChange(true);
+    expect(mocks.api.probeModels).not.toHaveBeenCalled();
+    expect(vm.currentModelLabel).toBe("missing（待验证）");
+    mod.store.cachedModels.agent = option();
+    expect(vm.currentModelLabel).toBe("missing（不可用）");
+    mocks.api.refreshModels.mockResolvedValueOnce([]);
+    await vm.refreshCurrent();
+    expect(message.success).not.toHaveBeenCalled();
+    expect(message.error).toHaveBeenCalledWith(expect.stringContaining("未返回"));
+    expect(vm.emptyText).toContain("模型列表不可用");
+  });
+
+  it.each(["create", "createWorktree", "attachWorktree"] as const)("applies fixed defaults on %s without changing host defaults for a temporary override", async (method) => {
+    await mod.saveSettings({ chatModels: { agent: pref("fixed") } });
+    const worktree = method === "create" ? null : { enabled: true, existingPath: method === "attachWorktree" ? "/worktree" : undefined };
+    await mod.start("agent", "/project", [{ type: "text", text: "hello" }], pref("explicit"), worktree);
+    expect(mocks.api[method]).toHaveBeenCalled();
+    expect(mocks.api.setConfig).toHaveBeenCalledWith("chat", "model", "explicit");
+    expect(mocks.api.send).toHaveBeenCalledTimes(1);
+    expect(mod.store.settings?.chatModels?.agent).toEqual(pref("fixed"));
+  });
+
+  it.each(["create", "createWorktree", "attachWorktree"] as const)("uses the saved fixed model without an explicit pick on %s", async (method) => {
+    await mod.saveSettings({ chatModels: { agent: pref("fixed") } });
+    mod.setChatPreferredModel("agent", "model", "local");
+    const worktree = method === "create" ? null : { enabled: true, existingPath: method === "attachWorktree" ? "/worktree" : undefined };
+    await mod.start("agent", "/project", [{ type: "text", text: "hello" }], null, worktree);
+    expect(mocks.api[method]).toHaveBeenCalled();
+    expect(mocks.api.setConfig).toHaveBeenCalledWith("chat", "model", "fixed");
+    expect(mocks.api.send).toHaveBeenCalledOnce();
+  });
+
+  it("does not retrofit settings defaults onto existing conversations", async () => {
+    await mod.saveSettings({ chatModels: { agent: pref("fixed") } });
+    mocks.api.open.mockResolvedValueOnce({ ...snapshot(), meta: { ...meta(), modelConfigId: "model", modelValue: "local" } });
+    await mod.select("chat");
+    expect(mod.store.metas.chat.modelValue).toBe("local");
+    expect(mocks.api.setConfig).not.toHaveBeenCalled();
+    expect(mocks.api.connect).not.toHaveBeenCalled();
+  });
+
+  it.each(["explicit", "fixed"])("never sends after a %s model apply error", async (source) => {
+    if (source === "fixed") await mod.saveSettings({ chatModels: { agent: pref("fixed") } });
+    mocks.api.setConfig.mockRejectedValueOnce(new Error("model rejected"));
+    await expect(mod.start("agent", "/project", [{ type: "text", text: "hello" }], source === "explicit" ? pref("explicit") : null)).rejects.toThrow("消息未发送");
+    expect(mocks.api.send).not.toHaveBeenCalled();
+    expect(mod.store.lives.chat.error).toContain("model rejected");
+    expect(mod.store.drafts.chat).toBe("hello");
+    expect(mod.isStarting("chat")).toBe(false);
+  });
+
+  it("blocks missing configured models and pre-connect failure rather than falling through to Send", async () => {
+    await mod.saveSettings({ chatModels: { agent: pref("missing") } });
+    await expect(mod.start("agent", "/project", [{ type: "text", text: "hello" }])).rejects.toThrow("不在 Agent");
+    expect(mocks.api.setConfig).not.toHaveBeenCalled();
+    expect(mocks.api.send).not.toHaveBeenCalled();
+    mocks.api.connect.mockRejectedValueOnce(new Error("connection failed"));
+    await expect(mod.start("agent", "/project", [{ type: "text", text: "hello" }])).rejects.toThrow("connection failed");
+    expect(mocks.api.send).not.toHaveBeenCalled();
+  });
+
+  it("does not accept old probe results or let their finally clear a new probe", async () => {
+    const old = deferred<ConfigOption[]>();
+    mocks.api.probeModels.mockReturnValueOnce(old.promise);
+    const first = mod.probeModels("agent");
+    await mod.switchToRemoteHost(null);
+    const fresh = deferred<ConfigOption[]>();
+    mocks.api.probeModels.mockReturnValueOnce(fresh.promise);
+    const second = mod.probeModels("agent");
+    old.resolve([option()]);
+    await first;
+    expect(mod.store.probingModels.agent).toBe(true);
+    expect(mod.store.cachedModels.agent).toBeUndefined();
+    fresh.resolve([{ ...option(), currentValue: "updated" }]);
+    await second;
+    expect(mod.store.probingModels.agent).toBe(false);
+    expect(mod.store.cachedModels.agent.currentValue).toBe("updated");
+  });
+
+  it("does not send or save old host responses into a new host", async () => {
+    const connect = deferred<LiveState>();
+    const entered = deferred<void>();
+    mocks.api.connect.mockImplementationOnce(() => { entered.resolve(); return connect.promise; });
+    const starting = mod.start("agent", "/project", [{ type: "text", text: "hello" }], pref("fixed"));
+    const rejection = expect(starting).rejects.toThrow("主机已切换");
+    await entered.promise;
+    const save = deferred<Settings>();
+    mocks.api.saveSettings.mockReturnValueOnce(save.promise);
+    const saving = mod.saveSettings({ chatModels: { agent: pref("fixed") } });
+    const saveRejection = expect(saving).rejects.toThrow("主机已切换");
+    await mod.switchToRemoteHost(null);
+    connect.resolve({ ...live("ready"), configOptions: [option()] });
+    save.resolve({ ...settings(), chatModels: { agent: pref("fixed") } });
+    await rejection;
+    await saveRejection;
+    expect(mocks.api.setConfig).not.toHaveBeenCalled();
+    expect(mocks.api.send).not.toHaveBeenCalled();
+    expect(mod.store.settings?.chatModels).toBeUndefined();
+  });
+});

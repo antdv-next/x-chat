@@ -15,9 +15,10 @@ import { Button, Dropdown, Input, Modal, Switch, Tag, Tooltip, message } from "a
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api } from "../api";
 import { sendTestNotification } from "../notify";
-import { onAgentUpdate, refreshAgents, saveSettings, store } from "../store";
+import { chatModelWarning, onAgentUpdate, probeModels, refreshAgents, saveSettings, store } from "../store";
 import type { AgentUpdateChannel, AgentUpdateReport, AgentUpdateResult, CustomAgent, Settings } from "../types";
 import ProviderIcon from "./ProviderIcon.vue";
+import ProviderPicker from "./ProviderPicker.vue";
 import RemoteSettingsPane from "./RemoteSettingsPane.vue";
 
 const props = defineProps<{ open: boolean }>();
@@ -50,6 +51,7 @@ watch(
   (open) => {
     if (open && store.settings) {
       local.value = JSON.parse(JSON.stringify(store.settings)) as Settings;
+      local.value.chatModels = local.value.chatModels ?? {};
       local.value.customAgents = local.value.customAgents ?? [];
       local.value.recentDirs = local.value.recentDirs ?? [];
       local.value.themeBackground = local.value.themeBackground === "solid" ? "solid" : "acrylic";
@@ -610,6 +612,11 @@ async function save() {
   if (!local.value) return;
   saving.value = true;
   try {
+    for (const [id, model] of Object.entries(local.value.chatModels ?? {})) {
+      if (JSON.stringify(model) === JSON.stringify(store.settings?.chatModels?.[id])) continue;
+      const warning = chatModelWarning(id, model);
+      if (warning) throw new Error(`${store.agents.find((a) => a.id === id)?.name || id}：${warning}`);
+    }
     await saveSettings({ ...local.value, bots: store.settings?.bots ?? [] });
     store.themePreview = null;
     message.success("已保存");
@@ -635,6 +642,20 @@ const overrideOf = (id: string) => local.value?.agents?.[id] ?? {};
 function setOverride(id: string, patch: Record<string, unknown>) {
   if (!local.value) return;
   local.value.agents = { ...(local.value.agents ?? {}), [id]: { ...(local.value.agents?.[id] ?? {}), ...patch } };
+}
+
+function pickChatModel(id: string, configId: string, value: string) {
+  if (!local.value) return;
+  local.value.chatModels = { ...local.value.chatModels, [id]: { configId, value } };
+}
+
+function clearChatModel(id: string) {
+  if (local.value?.chatModels) delete local.value.chatModels[id];
+}
+
+function openChatModels(id: string, open: boolean) {
+  // Locked pickers need an explicit probe; never spawn all agents on settings open.
+  if (open) void probeModels(id, store.currentCwd);
 }
 
 function toggleCmdEditor(id: string) {
@@ -811,6 +832,32 @@ const activeNav = computed(() => {
                   :checked="!overrideOf(a.id).disabled"
                   @change="(v: unknown) => setOverride(a.id, { disabled: !v })"
                 />
+              </div>
+
+              <div class="mt-2 flex flex-wrap items-center gap-2">
+                <span class="text-[12px] text-ink-2">新聊天默认模型</span>
+                <ProviderPicker
+                  :model-value="a.id"
+                  :model-option="store.cachedModels[a.id]"
+                  :selected-model-value="local?.chatModels?.[a.id]?.value ?? ''"
+                  placeholder="未固定（沿用聊天偏好）"
+                  :disabled="!a.available"
+                  :cwd="store.currentCwd"
+                  locked
+                  @open-change="(open) => openChatModels(a.id, open)"
+                  @pick-model="(configId, value) => pickChatModel(a.id, configId, value)"
+                />
+                <Button v-if="local?.chatModels?.[a.id]" size="small" type="text" @click="clearChatModel(a.id)">
+                  清除固定默认
+                </Button>
+              </div>
+              <div v-if="store.probingModels[a.id]" role="status" class="mt-1 text-[11.5px] text-ink-3">正在获取模型列表…</div>
+              <div
+                v-else-if="chatModelWarning(a.id, local?.chatModels?.[a.id]) || store.probeErrors[a.id]"
+                role="status"
+                class="mt-1 text-[11.5px] text-warn leading-[1.5]"
+              >
+                {{ chatModelWarning(a.id, local?.chatModels?.[a.id]) || store.probeErrors[a.id] }}
               </div>
 
               <div v-if="!a.custom && (editingCmd[a.id] || overrideOf(a.id).command)" class="mt-2">

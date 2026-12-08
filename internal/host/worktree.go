@@ -279,6 +279,7 @@ func (h *Host) createWithWorktree(ctx context.Context, agentID, repoDir, baseBra
 		UpdatedAt:      t,
 		Status:         "idle",
 	}
+	h.applyChatModelDefault(&m)
 	h.store.create(m)
 	// Remember the source repository (not the ephemeral worktree path) in RecentDirs.
 	h.rememberDir(mainRepo, a.ID)
@@ -331,6 +332,7 @@ func (h *Host) attachWorktree(ctx context.Context, agentID, wtPath string) (Meta
 		UpdatedAt:      t,
 		Status:         "idle",
 	}
+	h.applyChatModelDefault(&m)
 	h.store.create(m)
 	h.rememberDir(mainRepo, a.ID)
 	h.pushMeta(m)

@@ -252,7 +252,8 @@ func (a *API) Open(id string) (Conversation, error) {
 	}
 	st := a.h.liveState(id)
 	m.Status = st.Status
-	return Conversation{Meta: m, Events: a.h.store.transcript(id), Live: st}, nil
+	events, revision := a.h.store.transcriptSnapshot(id)
+	return Conversation{Meta: m, Events: events, Live: st, Epoch: a.h.store.epoch, Revision: revision}, nil
 }
 
 // Connect makes sure the conversation has a live agent session.
@@ -595,6 +596,15 @@ func (a *API) Delete(id string) error {
 // SaveSettings stores the settings and returns them as stored.
 func (a *API) SaveSettings(s Settings) (Settings, error) {
 	h := a.h
+	chatModels := make(map[string]ChatModelPref, len(s.ChatModels))
+	for agentID, model := range s.ChatModels {
+		model.ConfigID = strings.TrimSpace(model.ConfigID)
+		model.Value = strings.TrimSpace(model.Value)
+		if agentID != "" && model.Value != "" {
+			chatModels[agentID] = model
+		}
+	}
+	s.ChatModels = chatModels
 	if s.Agents == nil {
 		s.Agents = map[string]AgentOverride{}
 	}

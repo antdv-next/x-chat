@@ -26,6 +26,7 @@ import { initNotifications, notifyNeedYou, notifySpaceNeedYou, notifySpaceRunDon
 import {
   findModelOption,
   findThoughtOption,
+  flattenModels,
   flattenThoughtOptions,
   mergeCachedConfigOption,
 } from "./modelOptions";
@@ -43,7 +44,9 @@ import type {
   AgentUpdateProgress,
   Block,
   Bootstrap,
+  ChatModelPref,
   ConfigOption,
+  HostEvent,
   LiveState,
   Meta,
   Push,
@@ -186,9 +189,28 @@ export const store = reactive({
   remoteStandby: false,
 });
 
-export interface ChatModelPref {
-  configId: string;
-  value: string;
+export function resolveChatModel(agentId: string, explicit?: ChatModelPref | null): ChatModelPref | null {
+  if (explicit?.value) return explicit;
+  const fixed = store.settings?.chatModels?.[agentId];
+  if (fixed?.value) return fixed;
+  const cached = store.cachedModels[agentId];
+  const pref = getChatPreferredModel(agentId);
+  if (pref && (!flattenModels(cached).length || flattenModels(cached).some((m) => m.value === pref.value))) {
+    return { configId: cached?.id || pref.configId, value: pref.value };
+  }
+  return cached?.currentValue ? { configId: cached.id, value: String(cached.currentValue) } : null;
+}
+
+export function chatModelWarning(agentId: string, model?: ChatModelPref | null): string {
+  if (!model?.value) return "";
+  if (store.probingModels[agentId]) return "正在获取模型列表…";
+  if (store.probeErrors[agentId]) return `模型列表不可用：${store.probeErrors[agentId]}`;
+  const option = store.cachedModels[agentId];
+  if (!flattenModels(option).length) return `模型列表不可用，尚未验证 ${model.value}；请获取或刷新模型列表`;
+  if (option?.id !== model.configId || !flattenModels(option).some((m) => m.value === model.value)) {
+    return `配置的模型 ${model.value} 已不在可用列表中，请重新选择或清除固定默认`;
+  }
+  return "";
 }
 
 const CHAT_MODELS_STORAGE_KEY = "x-chat.chatModels";
@@ -240,8 +262,12 @@ export function setChatPreferredEffort(value: string) {
 }
 
 function captureModels(agentId: string | undefined, configOptions: ConfigOption[] | undefined, updateDefault = false) {
-  if (!agentId || !configOptions?.length) return;
+  if (!agentId) return;
   const opt = findModelOption(configOptions);
+  if (updateDefault && !opt?.options?.length) {
+    delete store.cachedModels[agentId];
+    try { localStorage.setItem("x-chat.agentModels", JSON.stringify(store.cachedModels)); } catch { /* quota */ }
+  }
   if (opt?.options?.length) {
     store.cachedModels[agentId] = mergeCachedConfigOption(store.cachedModels[agentId], opt, updateDefault);
     try {
@@ -690,11 +716,84 @@ function notifyCtxFor(conversationId: string) {
   };
 }
 
+// Revision identifies append batches, since Open can compact individual events.
+interface ChatStream {
+  epoch: string | null;
+  retiredEpochs: Set<string>;
+  revision: number | null;
+  pending: Map<number, HostEvent[]>;
+  liveVersion: number;
+  metaVersion: number;
+  load?: Promise<void>;
+  retryTimer?: ReturnType<typeof setTimeout>;
+}
+let hostGeneration = 0;
+let settingsVersion = 0;
+const chatStreams = new Map<string, ChatStream>();
+function chatStream(id: string): ChatStream {
+  let stream = chatStreams.get(id);
+  if (!stream) {
+    stream = { epoch: null, retiredEpochs: new Set(), revision: null, pending: new Map(), liveVersion: 0, metaVersion: 0 };
+    chatStreams.set(id, stream);
+  }
+  return stream;
+}
+function setStreamEpoch(stream: ChatStream, epoch: string) {
+  if (stream.epoch === epoch) return;
+  if (stream.epoch !== null) stream.retiredEpochs.add(stream.epoch);
+  stream.epoch = epoch;
+  stream.retiredEpochs.delete(epoch);
+  stream.revision = null;
+  stream.pending.clear();
+}
+function scheduleChatSync(id: string, stream: ChatStream) {
+  const needed = stream.revision === null || stream.pending.size > 0;
+  if (!needed && stream.retryTimer !== undefined) {
+    clearTimeout(stream.retryTimer);
+    stream.retryTimer = undefined;
+  }
+  if (!needed || stream.load || stream.retryTimer !== undefined || !store.transcripts[id]) return;
+  const generation = hostGeneration;
+  stream.retryTimer = setTimeout(() => {
+    stream.retryTimer = undefined;
+    if (generation === hostGeneration && chatStreams.get(id) === stream) void load(id).catch(() => {});
+  }, 500);
+}
+function drainChatStream(id: string, stream: ChatStream) {
+  const tr = store.transcripts[id];
+  if (tr && !stream.load && stream.revision !== null) {
+    while (stream.revision !== null && stream.pending.has(stream.revision + 1)) {
+      const revision: number = stream.revision + 1;
+      apply(tr, stream.pending.get(revision)!);
+      stream.pending.delete(revision);
+      stream.revision = revision;
+    }
+  }
+  scheduleChatSync(id, stream);
+}
+function acceptChatPush(p: Extract<Push, { kind: "events" }>): boolean {
+  const stream = chatStream(p.conversationId);
+  if (stream.retiredEpochs.has(p.epoch)) return false;
+  setStreamEpoch(stream, p.epoch);
+  if ((stream.revision !== null && p.revision <= stream.revision) || stream.pending.has(p.revision)) return false;
+  // Unopened chats only need notification deduplication; Open will include these persisted events.
+  stream.pending.set(p.revision, store.transcripts[p.conversationId] || stream.load ? p.events : []);
+  drainChatStream(p.conversationId, stream);
+  return true;
+}
+function forgetChatStream(id: string) {
+  const stream = chatStreams.get(id);
+  if (stream?.retryTimer !== undefined) clearTimeout(stream.retryTimer);
+  chatStreams.delete(id);
+  delete store.loading[id];
+}
+
 function onPush(p: Push) {
   switch (p.kind) {
     case "events": {
-      const tr = store.transcripts[p.conversationId];
-      if (tr) apply(tr, p.events);
+      if (!acceptChatPush(p)) return;
+      // Only real, previously unseen pushes notify. Snapshot replay/draining
+      // above only reduces transcripts and never emits notifications.
       // Requests auto-resolved within the same batch (the sidecar answers them
       // before flushing) must not fire "需要你的确认" toasts.
       const settled = new Set(
@@ -720,6 +819,7 @@ function onPush(p: Push) {
       return;
     }
     case "live": {
+      chatStream(p.conversationId).liveVersion++;
       const prev = store.lives[p.conversationId]?.status;
       store.lives[p.conversationId] = p.live;
       captureModels(store.metas[p.conversationId]?.agentId, p.live.configOptions);
@@ -742,9 +842,11 @@ function onPush(p: Push) {
       return;
     }
     case "meta":
+      chatStream(p.conversationId).metaVersion++;
       store.metas[p.conversationId] = p.meta;
       return;
     case "removed":
+      forgetChatStream(p.conversationId);
       delete store.metas[p.conversationId];
       delete store.transcripts[p.conversationId];
       delete store.lives[p.conversationId];
@@ -775,6 +877,7 @@ function onPush(p: Push) {
       }
       return;
     case "settings":
+      settingsVersion++;
       store.settings = p.settings;
       return;
     case "agent_update":
@@ -918,30 +1021,40 @@ function onPush(p: Push) {
   }
 }
 
+let reloadGeneration = 0;
 async function reload() {
+  const generation = hostGeneration;
+  const request = ++reloadGeneration;
+  const settingsAtStart = settingsVersion;
+  const versions = new Map([...chatStreams].map(([id, stream]) => [id, stream.metaVersion]));
   const boot = await api.bootstrap();
+  if (generation !== hostGeneration || request !== reloadGeneration) return;
   store.boot = boot;
-  store.settings = boot.settings;
+  if (settingsVersion === settingsAtStart) store.settings = boot.settings;
   store.agents = boot.agents ?? [];
   const metas: Record<string, Meta> = {};
   for (const m of boot.conversations ?? []) metas[m.id] = m;
+  for (const [id, stream] of chatStreams) {
+    if (stream.metaVersion !== (versions.get(id) ?? 0) && store.metas[id]) metas[id] = store.metas[id];
+  }
   store.metas = metas;
   const spaces: Record<string, Space> = {};
   for (const sp of boot.spaces ?? []) spaces[sp.id] = sp;
   store.spaces = spaces;
-  // Transcripts may have moved on while the stream was down: reload the open one.
-  const open = store.activeId;
-  store.transcripts = {};
-  if (open && metas[open]) await load(open);
-  else store.activeId = null;
+  // Every warm transcript may have missed batches, not only the active one.
+  const ids = new Set(Object.keys(store.transcripts));
+  if (store.activeId) ids.add(store.activeId);
+  await Promise.all([...ids].filter((id) => metas[id]).map((id) => load(id)));
+  if (generation !== hostGeneration || request !== reloadGeneration) return;
+  if (store.activeId && !metas[store.activeId]) store.activeId = null;
   const openSpace = store.activeSpaceId;
-  // Keep paged space sessions warm across reconnects. Resume from their cursor
-  // instead of discarding caches and downloading the whole transcript.
+  // Keep paged space sessions warm across reconnects.
   if (openSpace && spaces[openSpace]) await resumeSpace(openSpace);
   else store.activeSpaceId = null;
 }
 
 async function migrateLegacyArchives() {
+  const generation = hostGeneration;
   const raw = localStorage.getItem("x-chat.archivedIds");
   if (!raw) return;
   try {
@@ -949,7 +1062,9 @@ async function migrateLegacyArchives() {
     if (Array.isArray(ids)) {
       for (const id of ids) {
         if (typeof id === "string" && store.metas[id] && !store.metas[id].archived) {
-          store.metas[id] = await api.archive(id, true);
+          const meta = await api.archive(id, true);
+          if (generation !== hostGeneration) return;
+          store.metas[id] = meta;
         }
       }
     }
@@ -960,8 +1075,10 @@ async function migrateLegacyArchives() {
 }
 
 const PUSH_UNSUB_KEY = Symbol.for("x-chat.pushUnsub");
+let subscriptionGeneration = 0;
 
 function clearPushSubscription() {
+  subscriptionGeneration++;
   const g = globalThis as Record<PropertyKey, unknown>;
   const prev = g[PUSH_UNSUB_KEY];
   if (typeof prev === "function") {
@@ -975,13 +1092,31 @@ function clearPushSubscription() {
 }
 
 export function dispose() {
+  hostGeneration++;
+  spaceSelectionGeneration++;
   clearPushSubscription();
+  for (const id of chatStreams.keys()) forgetChatStream(id);
+  for (const session of Object.values(store.spaceTranscriptSessions)) session.dispose();
+  for (const id of Object.keys(spaceLoadChains)) delete spaceLoadChains[id];
+  spaceSessionOrder.length = 0;
+  store.spaceTranscriptSessions = {};
+  store.spaceTranscripts = {};
+  store.spaceLoading = {};
+  store.loading = {};
+  store.probingModels = {};
+  startingIds.clear();
+  steerPending.clear();
+  manualStop.clear();
+  draining.clear();
 }
 
 export async function initEditorWindow() {
-  clearPushSubscription();
+  dispose();
+  const generation = hostGeneration;
+  const subscription = subscriptionGeneration;
   const unsub = subscribe(
     (p) => {
+      if (generation !== hostGeneration || subscription !== subscriptionGeneration) return;
       if (p.kind === "settings") {
         store.settings = p.settings;
       } else if (p.kind === "editor_open" || p.kind === "editor_sync") {
@@ -993,19 +1128,22 @@ export async function initEditorWindow() {
   (globalThis as Record<PropertyKey, unknown>)[PUSH_UNSUB_KEY] = unsub;
   try {
     const boot = await api.bootstrap();
+    if (generation !== hostGeneration) return;
     store.boot = boot;
     store.settings = boot.settings;
     store.ready = true;
     const pending = await api.editorTakePending();
+    if (generation !== hostGeneration) return;
     for (const req of pending) {
       handleIncomingEditorOpen(req);
     }
   } catch (e) {
-    store.bootError = e instanceof Error ? e.message : String(e);
+    if (generation === hostGeneration) store.bootError = e instanceof Error ? e.message : String(e);
   }
 }
 
 function resetHostStateForSwitch() {
+  dispose();
   store.ready = false;
   store.bootError = "";
   store.remoteStandby = false;
@@ -1039,10 +1177,18 @@ function resetHostStateForSwitch() {
 
 async function bootCurrentTransport(targetConvId = "") {
   clearPushSubscription();
-  const unsub = subscribe(onPush, () => void reload().catch(() => {}));
+  const generation = hostGeneration;
+  const subscription = subscriptionGeneration;
+  const current = () => generation === hostGeneration && subscription === subscriptionGeneration;
+  const unsub = subscribe(
+    (p) => { if (current()) onPush(p); },
+    () => { if (current()) void reload().catch(() => {}); },
+  );
   (globalThis as Record<PropertyKey, unknown>)[PUSH_UNSUB_KEY] = unsub;
   await reload();
+  if (!current()) return;
   await migrateLegacyArchives();
+  if (!current()) return;
   if (targetConvId && store.metas[targetConvId]) {
     store.navMode = "chat";
     await select(targetConvId);
@@ -1050,9 +1196,10 @@ async function bootCurrentTransport(targetConvId = "") {
     const last = localStorage.getItem("x-chat.active");
     if (last && store.metas[last] && !store.metas[last].botId) await select(last);
   }
+  if (!current()) return;
   store.ready = true;
   store.remoteStandby = false;
-  if (store.agents.length === 0) setTimeout(() => void refreshAgents(), 1500);
+  if (store.agents.length === 0) setTimeout(() => { if (current()) void refreshAgents(); }, 1500);
   if (!isRemoteActive()) {
     setLocalHostContext({
       hasLocalHost: true,
@@ -1064,8 +1211,11 @@ async function bootCurrentTransport(targetConvId = "") {
 
 export async function refreshRemoteStatus() {
   if (isRemoteActive()) return;
+  const generation = hostGeneration;
   try {
-    store.remoteStatus = await api.remoteStatus();
+    const status = await api.remoteStatus();
+    if (generation !== hostGeneration) return;
+    store.remoteStatus = status;
     if (store.remoteStatus?.deviceName) {
       setLocalHostContext({ deviceName: store.remoteStatus.deviceName });
     }
@@ -1076,14 +1226,17 @@ export async function refreshRemoteStatus() {
 
 export async function switchToRemoteHost(deviceId: string | null, targetConvId = "") {
   resetHostStateForSwitch();
+  const generation = hostGeneration;
   try {
     if (deviceId) {
       await connectSavedHost(deviceId);
     } else {
       disconnectRemote();
     }
+    if (generation !== hostGeneration) return;
     await bootCurrentTransport(targetConvId);
   } catch (e) {
+    if (generation !== hostGeneration) return;
     if (!inApp && !deviceId) {
       setLocalHostContext({ hasLocalHost: false });
       store.remoteStandby = true;
@@ -1101,15 +1254,18 @@ export async function switchToRemoteHost(deviceId: string | null, targetConvId =
 
 export async function completeRemotePairing() {
   resetHostStateForSwitch();
+  const generation = hostGeneration;
   try {
     await bootCurrentTransport();
   } catch (e) {
+    if (generation !== hostGeneration) return;
     store.remoteStandby = true;
     store.bootError = e instanceof Error ? e.message : String(e);
   }
 }
 
 export async function init() {
+  const generation = hostGeneration;
   initNotifications();
   const deepHost = remoteState.deepLinkHostId;
   const deepConv = remoteState.deepLinkConvId;
@@ -1122,9 +1278,11 @@ export async function init() {
     if (candidateHost && remoteState.hosts.some((h) => h.deviceId === candidateHost)) {
       try {
         await connectSavedHost(candidateHost);
+        if (generation !== hostGeneration) return;
         await bootCurrentTransport(deepConv);
         return;
       } catch (e) {
+        if (generation !== hostGeneration) return;
         store.remoteStandby = true;
         store.bootError = e instanceof Error ? e.message : String(e);
         return;
@@ -1139,6 +1297,7 @@ export async function init() {
   try {
     await bootCurrentTransport(deepConv);
   } catch (e) {
+    if (generation !== hostGeneration) return;
     if (!inApp) {
       // Static web/PWA deployment with no same-origin Go backend: enter clean remote host picker.
       setLocalHostContext({ hasLocalHost: false });
@@ -1151,13 +1310,13 @@ export async function init() {
 }
 
 if (import.meta.hot) {
-  import.meta.hot.dispose(() => {
-    clearPushSubscription();
-  });
+  import.meta.hot.dispose(dispose);
 }
 
 export async function refreshAgents() {
-  store.agents = await api.agents();
+  const generation = hostGeneration;
+  const agents = await api.agents();
+  if (generation === hostGeneration) store.agents = agents;
 }
 
 export async function probeModels(agentId: string, cwd = "", force = false) {
@@ -1165,15 +1324,18 @@ export async function probeModels(agentId: string, cwd = "", force = false) {
   if (!force && store.cachedModels[agentId]?.options?.length) return;
   const agent = agentById(agentId);
   if (!agent?.available) return;
+  const generation = hostGeneration;
   store.probingModels[agentId] = true;
   delete store.probeErrors[agentId];
   try {
     const opts = await api.probeModels(agentId, cwd);
+    if (generation !== hostGeneration) return;
     captureModels(agentId, opts, true);
+    if (!store.cachedModels[agentId]) store.probeErrors[agentId] = "Agent 暂未返回可用模型列表";
   } catch (e) {
-    store.probeErrors[agentId] = e instanceof Error ? e.message : String(e);
+    if (generation === hostGeneration) store.probeErrors[agentId] = e instanceof Error ? e.message : String(e);
   } finally {
-    store.probingModels[agentId] = false;
+    if (generation === hostGeneration) store.probingModels[agentId] = false;
   }
 }
 
@@ -1181,12 +1343,15 @@ export async function probeModels(agentId: string, cwd = "", force = false) {
 export async function refreshModels(agentId: string, cwd = "") {
   if (!agentId || store.probingModels[agentId]) return;
   const agent = agentById(agentId);
-  if (!agent?.available) return;
+  if (!agent?.available) throw new Error("Agent 不可用，请先安装并启用");
+  const generation = hostGeneration;
   store.probingModels[agentId] = true;
   delete store.probeErrors[agentId];
   try {
     const opts = await api.refreshModels(agentId, cwd);
+    if (generation !== hostGeneration) throw new Error("主机已切换，请重新获取模型列表");
     captureModels(agentId, opts, true);
+    if (!store.cachedModels[agentId]) throw new Error("Agent 暂未返回可用模型列表");
     // Also update the active conversation's live model option so refreshing inside an existing chat takes effect immediately.
     const freshModel = store.cachedModels[agentId];
     const activeId = store.activeId;
@@ -1202,25 +1367,59 @@ export async function refreshModels(agentId: string, cwd = "") {
         store.lives[activeId].configOptions = [...liveOpts, { ...freshModel }];
       }
     }
+  } catch (e) {
+    if (generation === hostGeneration) store.probeErrors[agentId] = e instanceof Error ? e.message : String(e);
+    throw e;
   } finally {
-    store.probingModels[agentId] = false;
+    if (generation === hostGeneration) store.probingModels[agentId] = false;
   }
 }
 
-async function load(id: string) {
-  if (store.loading[id]) return;
+function load(id: string): Promise<void> {
+  const stream = chatStream(id);
+  if (stream.load) return stream.load;
+  const generation = hostGeneration;
+  const epoch = stream.epoch;
+  const liveVersion = stream.liveVersion;
+  const metaVersion = stream.metaVersion;
+  const current = () => generation === hostGeneration && chatStreams.get(id) === stream;
   store.loading[id] = true;
-  try {
+  // Defer the request until its load token is installed; pushes are buffered
+  // even when the first Open has not produced a transcript yet.
+  const task = Promise.resolve().then(async () => {
+    if (!current()) return;
     const conv = await api.open(id);
+    if (!current()) return;
+    if (stream.epoch !== epoch && stream.epoch !== conv.epoch) return;
+    // Open is authoritative when no newer epoch was observed since this
+    // request started (even if a delayed frame briefly suggested an old epoch).
+    setStreamEpoch(stream, conv.epoch);
+    if (stream.revision !== null && conv.revision < stream.revision) return;
     const tr = emptyTranscript();
     apply(tr, conv.events ?? []);
+    stream.revision = conv.revision;
+    for (const revision of stream.pending.keys()) {
+      if (revision <= conv.revision) stream.pending.delete(revision);
+    }
     store.transcripts[id] = tr;
-    store.lives[id] = conv.live;
-    store.metas[id] = conv.meta;
-    captureModels(conv.meta.agentId, conv.live.configOptions);
-  } finally {
+    if (stream.liveVersion === liveVersion) store.lives[id] = conv.live;
+    if (stream.metaVersion === metaVersion) store.metas[id] = conv.meta;
+    captureModels(store.metas[id]?.agentId, store.lives[id]?.configOptions);
+  }).catch((error) => {
+    if (current()) throw error;
+  }).finally(() => {
+    if (!current() || stream.load !== task) return;
+    stream.load = undefined;
     store.loading[id] = false;
-  }
+    drainChatStream(id, stream);
+    // An epoch changed during the first Open, before a transcript existed.
+    if (!store.transcripts[id] && stream.pending.size) {
+      store.transcripts[id] = emptyTranscript();
+      scheduleChatSync(id, stream);
+    }
+  });
+  stream.load = task;
+  return task;
 }
 
 // --------------------------------------------------------------- actions
@@ -1228,6 +1427,7 @@ async function load(id: string) {
 let lastChatId: string | null = localStorage.getItem("x-chat.activeChat") || null;
 
 export async function select(id: string | null) {
+  const generation = hostGeneration;
   store.activeId = id;
   if (id) {
     closeSidebarOnMobile();
@@ -1237,6 +1437,7 @@ export async function select(id: string | null) {
     localStorage.removeItem("x-chat.active");
   }
   if (id && !store.transcripts[id]) await load(id);
+  if (generation !== hostGeneration || store.activeId !== id) return;
   const m = id ? store.metas[id] : null;
   if (m) {
     if (m.botId) {
@@ -1361,16 +1562,23 @@ export async function start(
   agentId: string,
   cwd: string,
   blocks: Block[],
-  initialModel?: { configId: string; value: string } | null,
+  initialModel?: ChatModelPref | null,
   worktree?: WorktreeLaunchOptions | null,
   initialThought?: { configId?: string; value: string } | null,
 ) {
+  const generation = hostGeneration;
+  const assertHost = () => { if (generation !== hostGeneration) throw new Error("主机已切换，已取消发送"); };
+  const fixed = store.settings?.chatModels?.[agentId];
+  const preferred = resolveChatModel(agentId, initialModel);
   const meta =
     worktree?.enabled && (worktree.existingPath || cwd)
       ? worktree.existingPath
         ? await api.attachWorktree(agentId, worktree.existingPath)
         : await api.createWorktree(agentId, cwd, worktree.baseBranch ?? "", worktree.branchName ?? "", Boolean(worktree.detach))
       : await api.create(agentId, cwd);
+  assertHost();
+  const model = initialModel || fixed || (meta.modelValue ? { configId: meta.modelConfigId || "model", value: meta.modelValue } : preferred);
+  const requireModel = Boolean(initialModel?.value || fixed?.value || meta.modelValue);
   startingIds.add(meta.id);
   try {
     if (!store.metas[meta.id]) store.metas[meta.id] = meta;
@@ -1380,15 +1588,24 @@ export async function start(
       store.lives[meta.id] = { ...idleLive(), status: "connecting" };
     }
     await select(meta.id);
-    if (blocks.length || (initialModel?.configId && initialModel.value) || initialThought?.value) {
+    assertHost();
+    if (blocks.length || model?.value || initialThought?.value) {
       try {
         const live = await api.connect(meta.id);
+        assertHost();
         if (store.lives[meta.id]?.status !== "running") {
           store.lives[meta.id] = live;
           captureModels(meta.agentId, live.configOptions);
         }
-        if (initialModel?.configId && initialModel.value) {
-          await api.setConfig(meta.id, initialModel.configId, initialModel.value).catch(() => {});
+        if (model?.value) {
+          const option = (live.configOptions ?? []).find((o) => o.id === model.configId);
+          if (requireModel && !flattenModels(option).some((m) => m.value === model.value)) {
+            throw new Error(`模型 ${model.value} 不在 Agent 返回的可用模型列表中，请重新选择或清除固定默认`);
+          }
+          if (String(option?.currentValue ?? "") !== model.value) {
+            await api.setConfig(meta.id, model.configId, model.value);
+            assertHost();
+          }
         }
         const liveThought = findThoughtOption(live.configOptions);
         const desiredEffort = initialThought?.value || getChatPreferredEffort();
@@ -1400,6 +1617,7 @@ export async function start(
         ) {
           await api.setConfig(meta.id, initialThought?.configId || liveThought.id, desiredEffort).catch(() => {});
         }
+        assertHost();
         if (!isPiAgent(agentId)) {
           const target = resolvePermissionTarget(currentPermissionMode(), live);
           if (target?.kind === "mode") {
@@ -1408,14 +1626,25 @@ export async function start(
             await api.setConfig(meta.id, target.configId, target.value).catch(() => {});
           }
         }
-      } catch {
-        /* fall back to agent defaults if pre-connect fails */
+      } catch (e) {
+        assertHost();
+        if (requireModel) throw new Error(`无法应用模型 ${model?.value}，消息未发送：${e instanceof Error ? e.message : String(e)}`);
+        // Legacy local preferences remain best-effort; explicit/fixed defaults
+        // must never silently send with another model.
       }
     }
+    assertHost();
     if (blocks.length) await send(meta.id, blocks);
     return meta;
+  } catch (e) {
+    if (generation === hostGeneration) {
+      store.lives[meta.id] = { ...(store.lives[meta.id] ?? idleLive()), status: "error", error: e instanceof Error ? e.message : String(e) };
+      store.drafts[meta.id] = blocks.filter((b) => b.type === "text").map((b) => b.text).join("\n");
+      store.draftAttachments[meta.id] = blocks.filter((b) => b.type !== "text");
+    }
+    throw e;
   } finally {
-    startingIds.delete(meta.id);
+    if (generation === hostGeneration) startingIds.delete(meta.id);
   }
 }
 
@@ -1641,16 +1870,18 @@ function touchSpaceSession(sid: string) {
   spaceSessionOrder.push(sid);
 }
 
-async function loadSpace(id: string, sessionId?: string, selectionGeneration?: number) {
+async function loadSpace(id: string, sessionId?: string, selectionGeneration = spaceSelectionGeneration) {
+  const generation = hostGeneration;
   store.spaceLoading[id] = true;
   const run = (spaceLoadChains[id] ?? Promise.resolve())
     .catch(() => {})
     .then(async () => {
+      if (generation !== hostGeneration) return;
       store.spaceLoading[id] = true;
       try {
         const detail = await api.openSpace(id, sessionId ?? "");
+        if (generation !== hostGeneration) return;
         const sid = detail.session.id;
-        const selected = selectionGeneration === undefined || selectionGeneration === spaceSelectionGeneration;
         const existing = store.spaceTranscriptSessions[sid];
         const warmV2 =
           existing?.spaceId === id &&
@@ -1668,20 +1899,24 @@ async function loadSpace(id: string, sessionId?: string, selectionGeneration?: n
         } else {
           await session.open(detail);
         }
-        // A resumed session can still refresh member state, but stale session
-        // responses must never become the active transcript.
+        if (generation !== hostGeneration || store.spaceTranscriptSessions[sid] !== session) return;
+        // Check after every await, including session.open/resume: selection can
+        // change while the transcript catches up, even within the same space.
         store.spaceMembers[sid] = detail.members ?? [];
         store.spacePendingDispatches[sid] = detail.pendingDispatches ?? [];
         store.spaceQueuedTasks[sid] = detail.queuedTasks ?? [];
-        if (selected) {
+        if (selectionGeneration === spaceSelectionGeneration && store.activeSpaceId === id) {
           store.spaces[id] = detail.space;
           store.activeSpaceSessionId = sid;
         }
         store.spaceTranscripts[sid] = session.state;
         trimSpaceSessionCache();
+      } catch (error) {
+        if (generation === hostGeneration) throw error;
       } finally {
-        if (spaceLoadChains[id] === run) {
+        if (generation === hostGeneration && spaceLoadChains[id] === run) {
           store.spaceLoading[id] = false;
+          delete spaceLoadChains[id];
         }
       }
     });
@@ -1859,9 +2094,14 @@ export async function archiveSpace(id: string, archived: boolean) {
 
 export async function saveSettings(patch: Partial<Settings>) {
   if (!store.settings) return;
+  const generation = hostGeneration;
   const prevAgents = store.settings.agents ?? {};
-  store.settings = await api.saveSettings({ ...store.settings, ...patch });
+  const settings = await api.saveSettings({ ...store.settings, ...patch });
+  if (generation !== hostGeneration) throw new Error("主机已切换，请在当前主机重新保存设置");
+  settingsVersion++;
+  store.settings = settings;
   await refreshAgents();
+  if (generation !== hostGeneration) return;
   const nextAgents = store.settings.agents ?? {};
   const ids = new Set([...Object.keys(prevAgents), ...Object.keys(nextAgents)]);
   let cacheDirty = false;

@@ -11,6 +11,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1068,6 +1070,295 @@ lines.on("line", (line) => {
 	}
 	if status, _, err := post("bad-token", env["XCHAT_SPACE_KEY"]); err != nil || status != 401 {
 		t.Fatalf("bad token not rejected: status=%d err=%v", status, err)
+	}
+}
+
+// TestSidecarOpenInvalidation uses an HTTP barrier, not timing delays, to hold
+// fake ACP initialize/session responses until close (and optionally reopen)
+// has completed. Cancelling a Go call alone cannot cancel the Node operation.
+func TestSidecarOpenInvalidation(t *testing.T) {
+	script := sidecar.Script()
+	if len(script) == 0 {
+		t.Skip("sidecar bundle not built; run pnpm build:sidecar")
+	}
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	for _, tc := range []struct {
+		name   string
+		delay  string
+		close  bool
+		reopen bool
+		reject bool
+	}{
+		{name: "close during new", delay: "session/new", close: true},
+		{name: "close during initialize", delay: "initialize", close: true},
+		{name: "reopen before late new", delay: "session/new", close: true, reopen: true},
+		{name: "reopen before late initialize", delay: "initialize", close: true, reopen: true},
+		{name: "new open supersedes late new", delay: "session/new", reopen: true},
+		{name: "new open supersedes late initialize", delay: "initialize", reopen: true},
+		{name: "close during resume", delay: "session/load", close: true},
+		{name: "reopen same resume before late load", delay: "session/load", close: true, reopen: true},
+		{name: "close during failed resume", delay: "session/load", close: true, reject: true},
+		{name: "failed new releases adapter", delay: "session/new", reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			type agentEvent struct {
+				Method    string         `json:"method"`
+				PID       int            `json:"pid"`
+				SessionID string         `json:"sessionId"`
+				Params    map[string]any `json:"params"`
+				Held      bool           `json:"held"`
+			}
+			events := make(chan agentEvent, 64)
+			gate := make(chan struct{})
+			var gateOnce sync.Once
+			unblock := func() { gateOnce.Do(func() { close(gate) }) }
+			var held atomic.Bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var ev agentEvent
+				if err := json.NewDecoder(r.Body).Decode(&ev); err != nil {
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if ev.Method == "alive" {
+					// The OS closes this socket on process exit, including on
+					// Windows where SIGTERM cannot run a JS signal handler.
+					<-r.Context().Done()
+					ev.Method = "exit"
+					events <- ev
+					return
+				}
+				ev.Held = ev.Method == tc.delay && held.CompareAndSwap(false, true)
+				events <- ev
+				if ev.Held {
+					select {
+					case <-gate:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"reject": tc.reject && (ev.Held || ev.Method == "session/load")})
+			}))
+			defer srv.Close()
+			defer srv.CloseClientConnections() // also reap leaked fakes on regression failures
+			defer unblock()
+
+			dir := t.TempDir()
+			cwd := filepath.Join(dir, "my-project")
+			if err := os.Mkdir(cwd, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			sidecarPath := filepath.Join(dir, "sidecar.mjs")
+			if err := os.WriteFile(sidecarPath, script, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fakePath := filepath.Join(dir, "fake-agent.mjs")
+			fake := `
+import { createInterface } from "node:readline";
+const send = (frame) => process.stdout.write(JSON.stringify(frame) + "\n");
+const report = async (method, sessionId, params) => {
+  const response = await fetch(process.env.FAKE_CONTROL, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ method, pid: process.pid, sessionId, params }),
+  });
+  return response.json();
+};
+// Keep a dedicated socket open so the test can observe actual process death.
+void report("alive").finally(() => process.exit(0));
+let seq = 0;
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on("close", () => process.exit(0));
+lines.on("line", async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id === undefined) return;
+  const sessionId = msg.params?.sessionId ?? String(process.pid) + "-" + (++seq);
+  const action = await report(msg.method, sessionId, msg.params);
+  if (action.reject) {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: "fake session failure" } });
+    return;
+  }
+  let result = {};
+  if (msg.method === "initialize") {
+    result = { protocolVersion: 1, agentCapabilities: { loadSession: true }, authMethods: [] };
+  } else if (msg.method === "session/new" || msg.method === "session/load") {
+    result = { sessionId };
+  } else if (msg.method === "session/prompt") {
+    result = { stopReason: "end_turn" };
+  }
+  send({ jsonrpc: "2.0", id: msg.id, result });
+});
+`
+			if err := os.WriteFile(fakePath, []byte(fake), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			notifications := make(chan string, 64)
+			p, err := startSidecar(nodePath, sidecarPath, os.Environ(), func(method string, _ json.RawMessage) {
+				notifications <- method
+			}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer p.stop()
+			defer unblock() // release the fake before shutdown, even on assertion failure
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			var recorded []agentEvent
+			waitEvent := func(match func(agentEvent) bool) agentEvent {
+				t.Helper()
+				for _, ev := range recorded {
+					if match(ev) {
+						return ev
+					}
+				}
+				for {
+					select {
+					case ev := <-events:
+						recorded = append(recorded, ev)
+						if match(ev) {
+							return ev
+						}
+					case <-ctx.Done():
+						t.Fatalf("missing fake ACP event: %v; recorded=%+v", ctx.Err(), recorded)
+					}
+				}
+			}
+			const key = "space:my-project:session:bot-fe"
+			params := map[string]any{
+				"key": key, "cwd": cwd,
+				"agent": map[string]any{
+					"id": "fake", "command": nodePath, "args": []string{fakePath},
+					"env": map[string]string{"FAKE_CONTROL": srv.URL},
+				},
+			}
+			oldParams := map[string]any{}
+			for k, v := range params {
+				oldParams[k] = v
+			}
+			if tc.delay == "session/load" {
+				oldParams["resumeId"] = "old-session"
+				if tc.reopen {
+					params["resumeId"] = "old-session"
+				}
+			}
+			oldDone := make(chan error, 1)
+			go func() { oldDone <- p.call(ctx, "open", oldParams, nil) }()
+			old := waitEvent(func(ev agentEvent) bool { return ev.Held })
+
+			// A mismatched key yields 403 only while this token is still bound;
+			// revoked/missing tokens yield 401, without needing a host tool call.
+			bridgeStatus := func(ev agentEvent) int {
+				t.Helper()
+				servers, _ := ev.Params["mcpServers"].([]any)
+				if len(servers) != 1 {
+					t.Fatalf("missing MCP bridge: %+v", ev)
+				}
+				server := servers[0].(map[string]any)
+				env := map[string]string{}
+				for _, raw := range server["env"].([]any) {
+					e := raw.(map[string]any)
+					env[e["name"].(string)] = e["value"].(string)
+				}
+				req, err := http.NewRequestWithContext(ctx, "POST", env["XCHAT_MCP_URL"], strings.NewReader(`{"key":"other","to":"bot-qa","reason":"test"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Authorization", "Bearer "+env["XCHAT_MCP_TOKEN"])
+				res, err := http.DefaultClient.Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer res.Body.Close()
+				_, _ = io.Copy(io.Discard, res.Body)
+				return res.StatusCode
+			}
+			if tc.close {
+				if err := p.call(ctx, "close", map[string]any{"key": key}, nil); err != nil {
+					t.Fatal(err)
+				}
+				if tc.delay != "initialize" && bridgeStatus(old) != http.StatusUnauthorized {
+					t.Fatal("close did not revoke the in-flight session's MCP token")
+				}
+			}
+			var reopened struct {
+				SessionID string `json:"acpSessionId"`
+				Resumed   bool   `json:"resumed"`
+			}
+			if tc.reopen {
+				if err := p.call(ctx, "open", params, &reopened); err != nil {
+					t.Fatalf("reopen before late response: %v", err)
+				}
+			}
+			unblock()
+			if err := <-oldDone; err == nil {
+				t.Error("obsolete/failed open unexpectedly succeeded")
+			}
+			prompt := map[string]any{"key": key, "blocks": []map[string]any{{"type": "text", "text": "test"}}}
+			if !tc.reopen {
+				if err := p.call(ctx, "prompt", prompt, nil); err == nil {
+					t.Fatal("late open resurrected a promptable session")
+				}
+			}
+			// Late sessions must never be pumped (not even a synthetic closed).
+			select {
+			case method := <-notifications:
+				t.Fatalf("obsolete open emitted %s", method)
+			default:
+			}
+			waitEvent(func(ev agentEvent) bool { return ev.Method == "exit" && ev.PID == old.PID })
+			if tc.delay != "session/new" {
+				for _, ev := range recorded {
+					if ev.PID == old.PID && ev.Method == "session/new" {
+						t.Fatal("obsolete open started a session or resume fallback")
+					}
+				}
+			}
+			if !tc.reopen {
+				if tc.delay != "initialize" && bridgeStatus(old) != http.StatusUnauthorized {
+					t.Fatal("failed open leaked its MCP token")
+				}
+				if tc.delay == "session/load" && tc.reject {
+					// A current (unlike the obsolete) failed resume must still
+					// fall back to session/new with the same cwd and MCP bridge.
+					params["resumeId"] = "missing-session"
+				}
+				if err := p.call(ctx, "open", params, &reopened); err != nil {
+					t.Fatalf("reopen after cleanup: %v", err)
+				}
+				if reopened.Resumed {
+					t.Fatal("fresh/fallback session reported resumed=true")
+				}
+			}
+			current := waitEvent(func(ev agentEvent) bool {
+				return (ev.Method == "session/new" || ev.Method == "session/load") && !ev.Held && ev.SessionID == reopened.SessionID
+			})
+			if current.PID == old.PID {
+				t.Fatal("reopen reused the obsolete session's process")
+			}
+			if bridgeStatus(current) != http.StatusForbidden {
+				t.Fatal("old open cleanup revoked the new session's MCP token")
+			}
+			if tc.delay == "session/load" && tc.reject {
+				load := waitEvent(func(ev agentEvent) bool { return ev.Method == "session/load" && ev.PID == current.PID })
+				if current.Method != "session/new" || current.Params["cwd"] != load.Params["cwd"] || bridgeStatus(load) != http.StatusForbidden {
+					t.Fatal("current resume fallback lost cwd or MCP bridge")
+				}
+			}
+			if err := p.call(ctx, "prompt", prompt, nil); err != nil {
+				t.Fatalf("current session is not promptable: %v", err)
+			}
+			sent := waitEvent(func(ev agentEvent) bool { return ev.Method == "session/prompt" })
+			if sent.SessionID != reopened.SessionID || sent.PID != current.PID {
+				t.Fatalf("old open replaced the new session/adapter: prompt=%+v current=%+v", sent, current)
+			}
+			// Shutdown also verifies that the current adapter was not lost from
+			// the cache by an older connect finishing after the newer generation.
+			if err := p.call(ctx, "shutdown", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			waitEvent(func(ev agentEvent) bool { return ev.Method == "exit" && ev.PID == current.PID })
+		})
 	}
 }
 

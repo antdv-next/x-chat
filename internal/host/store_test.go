@@ -3,9 +3,104 @@ package host
 import (
 	"encoding/json"
 	"os"
+	"sync"
 	"testing"
 	"time"
 )
+
+type storeMarshalGate struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (g *storeMarshalGate) MarshalJSON() ([]byte, error) {
+	g.once.Do(func() { close(g.entered) })
+	<-g.release
+	return []byte(`"saved"`), nil
+}
+
+func TestStoreFlushPinsPendingHistory(t *testing.T) {
+	dir := t.TempDir()
+	s, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.flush)
+	s.create(Meta{ID: "chat"})
+	s.create(Meta{ID: "other"})
+	s.flush()
+	s.mu.Lock()
+	s.maxEv = 1
+	s.evictEventsLocked()
+	s.mu.Unlock()
+	gate := &storeMarshalGate{entered: make(chan struct{}), release: make(chan struct{})}
+	var once sync.Once
+	release := func() { once.Do(func() { close(gate.release) }) }
+	s.append("chat", Event{"type": "notice", "text": "previous turn", "gate": gate}, Event{"type": "turn_end"})
+	done := make(chan struct{})
+	go func() { s.flush(); close(done) }()
+	defer func() { release(); <-done }()
+	select {
+	case <-gate.entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("flush did not enter encoding")
+	}
+	s.transcript("other")
+	s.mu.Lock()
+	_, cached := s.events["chat"]
+	pinned := s.flushing["chat"]
+	s.mu.Unlock()
+	if !cached || !pinned {
+		t.Fatalf("pending transcript not protected: cached=%v pinned=%v", cached, pinned)
+	}
+	s.append("chat", Event{"type": "user_message", "blocks": []any{map[string]any{"type": "text", "text": "next turn"}}})
+	release()
+	<-done
+	s.flush()
+	reopened, err := openStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := reopened.transcript("chat")
+	if len(events) != 3 || events[0]["text"] != "previous turn" || events[2]["type"] != "user_message" {
+		t.Fatalf("flush lost history: %#v", events)
+	}
+}
+
+func TestStoreSnapshotRevisionSurvivesCompactionAndEviction(t *testing.T) {
+	s, err := openStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.flush)
+	s.create(Meta{ID: "chat"})
+	if got := s.append("chat", Event{"type": "message_delta", "text": "a"}); got != 1 {
+		t.Fatalf("revision = %d", got)
+	}
+	before, revision := s.transcriptSnapshot("chat")
+	s.append("chat", Event{"type": "message_delta", "text": "b"}, Event{"type": "turn_end"})
+	events, after := s.transcriptSnapshot("chat")
+	if revision != 1 || after != 2 || before[0]["text"] != "a" || events[0]["text"] != "ab" {
+		t.Fatalf("snapshot/revision mismatch: before=%v (%d), after=%v (%d)", before, revision, events, after)
+	}
+	s.flush()
+	s.mu.Lock()
+	delete(s.events, "chat")
+	delete(s.streams, "chat")
+	s.mu.Unlock()
+	_, after = s.transcriptSnapshot("chat")
+	if after != 2 {
+		t.Fatalf("eviction reset revision: %d", after)
+	}
+	reopened, err := openStore(s.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.epoch == "" || reopened.epoch == s.epoch {
+		t.Fatal("reopened store must have a new epoch")
+	}
+}
 
 func TestStoreRetriesFailedTranscriptWrite(t *testing.T) {
 	store, err := openStore(t.TempDir())
@@ -33,8 +128,9 @@ func TestStoreRetriesFailedTranscriptWrite(t *testing.T) {
 	store.mu.Lock()
 	transcriptPending, indexPending := store.dirty[id], store.dirty[indexKey]
 	retryScheduled := store.timer != nil
+	stillFlushing := store.flushing[id]
 	store.mu.Unlock()
-	if !transcriptPending || indexPending || !retryScheduled {
+	if !transcriptPending || indexPending || !retryScheduled || stillFlushing {
 		t.Fatalf("after failed write: transcript pending=%v, index pending=%v, retry scheduled=%v", transcriptPending, indexPending, retryScheduled)
 	}
 

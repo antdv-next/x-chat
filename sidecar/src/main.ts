@@ -354,6 +354,7 @@ export function catalog(): AgentPreset[] {
 interface Live {
   key: string;
   agentKey: string;
+  agentEntry: AdapterEntry;
   session: AcpSession;
   autoAllow: boolean;
   buffer: SessionEvent[];
@@ -372,11 +373,26 @@ interface Live {
   lastConfigOptions?: unknown[];
 }
 
-const adapters = new Map<
-  string,
-  { adapter: AcpAgentAdapter; caps: AgentCapabilities; users: number; stderrTail: string[]; baseKey: string }
->();
+interface AdapterEntry {
+  key: string;
+  adapter: AcpAgentAdapter;
+  caps: AgentCapabilities;
+  users: number;
+  stderrTail: string[];
+  baseKey: string;
+}
+
+const adapters = new Map<string, AdapterEntry>();
 const lives = new Map<string, Live>();
+// Unique tokens invalidate in-flight opens even before a live session exists.
+const opening = new Map<string, symbol>();
+const openGeneration = new Map<string, number>();
+
+function invalidateOpen(key: string): void {
+  if (!opening.delete(key)) return;
+  // Isolate overlapping loads of the same ACP session so stale disposal cannot corrupt new routing.
+  openGeneration.set(key, (openGeneration.get(key) ?? 0) + 1);
+}
 
 /** Sentinel pushed into a session's own queue so it arrives after every event of the turn. */
 const TURN_END = "__x_chat_turn_end__";
@@ -524,12 +540,9 @@ export function fixPiAcpCommand(
   log("warn", "pi: no pi executable found on PATH (looked for pi.exe/pi.cmd/pi.bat); pi-acp will fall back to pi.cmd");
 }
 
-async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<{
-  key: string;
-  adapter: AcpAgentAdapter;
-  caps: AgentCapabilities;
-  stderrTail: string[];
-}> {
+async function adapterFor(
+  agent: AgentLaunch, cwd: string, scope = "", checkCurrent = () => {},
+): Promise<AdapterEntry> {
   const baseKey = launchBase(agent, cwd);
   // `scope` isolates one agent process per session. Some CLI agents (CodeBuddy
   // verified) address session/update notifications with a session id different
@@ -538,7 +551,12 @@ async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<
   // sharing a process across sessions wedges every later session.
   const key = `${baseKey}|${scope}#${launchGeneration.get(baseKey) ?? 0}`;
   const cached = adapters.get(key);
-  if (cached && cached.adapter.rawConnection?.isConnected) return { key, ...cached };
+  if (cached && cached.adapter.rawConnection?.isConnected) {
+    // Reserve before yielding to the caller: another open/close may run before
+    // its await resumes, and must not reclaim an adapter already in use.
+    cached.users += 1;
+    return cached;
+  }
   if (cached) adapters.delete(key);
   const stderrTail: string[] = [];
   const cleanEnv: Record<string, string> = { ...(agent.env ?? {}) };
@@ -583,8 +601,12 @@ async function adapterFor(agent: AgentLaunch, cwd: string, scope = ""): Promise<
   );
   try {
     const caps = await adapter.connect();
-    adapters.set(key, { adapter, caps, users: 0, stderrTail, baseKey });
-    return { key, adapter, caps, stderrTail };
+    // A superseded connect must not replace the new open's cached process.
+    // The catch below also disposes this not-yet-counted adapter.
+    checkCurrent();
+    const entry = { key, adapter, caps, users: 1, stderrTail, baseKey };
+    adapters.set(key, entry);
+    return entry;
   } catch (error) {
     await adapter.dispose().catch(() => {});
     return await withStderrContext(error, stderrTail);
@@ -786,27 +808,28 @@ function pump(live: Live): void {
     if (lives.get(live.key) === live) {
       lives.delete(live.key);
       releaseSpaceBridgeToken(live.key);
-      release(live.agentKey);
+      void release(live.agentEntry);
     }
     notify("closed", { key: live.key, ...(failure ? { error: failure } : {}) });
   })();
 }
 
-function release(agentKey: string): void {
-  const entry = adapters.get(agentKey);
-  if (!entry) return;
+async function release(entry: AdapterEntry, immediate = false): Promise<void> {
   entry.users -= 1;
   if (entry.users > 0) return;
+  const reclaim = async () => {
+    if (entry.users > 0) return;
+    // Release the acquired entry, never a replacement with the same cache key.
+    if (adapters.get(entry.key) === entry) {
+      adapters.delete(entry.key);
+      agentTurnTails.delete(entry.key);
+    }
+    await entry.adapter.dispose().catch(() => {});
+  };
+  if (immediate || adapters.get(entry.key) !== entry) return reclaim();
   // Idle agent processes are reclaimed after a grace period, so switching
   // between conversations of one agent doesn't respawn it every time.
-  setTimeout(() => {
-    const current = adapters.get(agentKey);
-    if (current === entry && entry.users <= 0) {
-      adapters.delete(agentKey);
-      agentTurnTails.delete(agentKey);
-      void entry.adapter.dispose().catch(() => {});
-    }
-  }, 5 * 60_000).unref();
+  setTimeout(() => void reclaim(), 5 * 60_000).unref();
 }
 
 function liveOf(params: Record<string, unknown> | undefined): Live {
@@ -902,25 +925,19 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     const refresh = params?.refresh === true;
     if (!agent?.command) throw new AdapterError("unknown", "probe 需要 agent");
     if (refresh) bumpGeneration(agent, cwd);
-    const { key: agentKey, adapter, caps, stderrTail } = await adapterFor(agent, cwd);
-    const entry = adapters.get(agentKey);
-    if (entry) entry.users += 1;
+    const entry = await adapterFor(agent, cwd);
+    const { key: agentKey, adapter, caps, stderrTail } = entry;
     let session: AcpSession | null = null;
     try {
       session = (await adapter.createSession({ cwd })) as AcpSession;
       return describeSession(session, caps, false);
     } catch (error) {
-      if (!adapter.rawConnection?.isConnected) adapters.delete(agentKey);
+      if (!adapter.rawConnection?.isConnected && adapters.get(agentKey) === entry) adapters.delete(agentKey);
       return await withStderrContext(error, stderrTail);
     } finally {
       if (session) await session.dispose().catch(() => {});
-      if (refresh) {
-        // The probe process only existed to read config; reclaim it right away
-        // instead of parking it in the idle cache for five minutes.
-        adapters.delete(agentKey);
-        await adapter.dispose().catch(() => {});
-      }
-      release(agentKey);
+      // A refreshed probe only existed to read config; reclaim it right away.
+      await release(entry, refresh);
     }
   },
 
@@ -930,21 +947,34 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     const cwd = normalizeCwd(String(params?.cwd ?? process.cwd()));
     const resumeId = typeof params?.resumeId === "string" ? params.resumeId : undefined;
     if (!key || !agent?.command) throw new AdapterError("unknown", "open 需要 key 与 agent");
-    // scope=key gives this session its own agent process: see adapterFor's note
-    // on mis-addressed session/update notifications.
-    const { key: agentKey, adapter, caps, stderrTail } = await adapterFor(agent, cwd, key);
-    const existing = lives.get(key);
-    if (existing) {
-      lives.delete(key);
-      await existing.session.dispose().catch(() => {});
-      release(existing.agentKey);
-    }
-
-    let session: AcpSession;
-    let resumed = false;
-    const mcpServers = spaceMcpServers(key);
-    const sessionOptions = mcpServers.length ? { cwd, mcpServers } : { cwd };
+    invalidateOpen(key);
+    const operation = Symbol(key);
+    opening.set(key, operation);
+    const checkCurrent = () => {
+      if (opening.get(key) !== operation) throw new AdapterError("disposed", `会话连接已取消：${key}`);
+    };
+    let entry: AdapterEntry | undefined;
+    let session: AcpSession | undefined;
+    let installed = false;
     try {
+      // Scope by key and opening generation; non-overlapping opens still reuse
+      // the idle process, while invalidated ones cannot affect the new session.
+      const scope = `${key}@${openGeneration.get(key) ?? 0}`;
+      entry = await adapterFor(agent, cwd, scope, checkCurrent);
+      checkCurrent();
+      const { key: agentKey, adapter, caps } = entry;
+      const existing = lives.get(key);
+      if (existing) {
+        lives.delete(key);
+        disarmWatchdog(existing);
+        await existing.session.dispose().catch(() => {});
+        await release(existing.agentEntry);
+        checkCurrent();
+      }
+
+      let resumed = false;
+      const mcpServers = spaceMcpServers(key);
+      const sessionOptions = mcpServers.length ? { cwd, mcpServers } : { cwd };
       if (resumeId && caps.supportsLoad) {
         try {
           session = (await adapter.createSession({
@@ -953,6 +983,8 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
           })) as AcpSession;
           resumed = true;
         } catch (error) {
+          // A closed/superseded resume must not start a fresh session either.
+          checkCurrent();
           const detail =
             error && typeof error === "object"
               ? JSON.stringify({
@@ -967,32 +999,47 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       } else {
         session = (await adapter.createSession(sessionOptions)) as AcpSession;
       }
+      checkCurrent();
+      const live: Live = {
+        key,
+        agentKey,
+        agentEntry: entry,
+        session,
+        autoAllow: params?.autoAllow === true,
+        buffer: [],
+        timer: null,
+        pendingPermissions: new Set(),
+        promptSeq: 0,
+        cancelTimer: null,
+        watchdog: null,
+        turnActive: false,
+      };
+      // Seed from the session's own options so the "applied before the error"
+      // check compares against what the agent really reports, not an empty set.
+      const described = describeSession(session, caps, resumed);
+      live.lastConfigOptions = described.configOptions;
+      lives.set(key, live);
+      installed = true; // the live now owns this adapter reservation
+      pump(live);
+      return described;
     } catch (error) {
-      if (!adapter.rawConnection?.isConnected) adapters.delete(agentKey);
-      return await withStderrContext(error, stderrTail);
+      checkCurrent();
+      if (entry) {
+        if (!entry.adapter.rawConnection?.isConnected && adapters.get(entry.key) === entry) adapters.delete(entry.key);
+        return await withStderrContext(error, entry.stderrTail);
+      }
+      throw error;
+    } finally {
+      if (!installed) {
+        if (session) await session.dispose().catch(() => {});
+        if (entry) await release(entry, true);
+      }
+      if (opening.get(key) === operation) {
+        opening.delete(key);
+        // Never revoke the token belonging to a newer open of this key.
+        if (!installed && !lives.has(key)) releaseSpaceBridgeToken(key);
+      }
     }
-    const entry = adapters.get(agentKey);
-    if (entry) entry.users += 1;
-    const live: Live = {
-      key,
-      agentKey,
-      session,
-      autoAllow: params?.autoAllow === true,
-      buffer: [],
-      timer: null,
-      pendingPermissions: new Set(),
-      promptSeq: 0,
-      cancelTimer: null,
-      watchdog: null,
-      turnActive: false,
-    };
-    // Seed from the session's own options so the "applied before the error"
-    // check compares against what the agent really reports, not an empty set.
-    const described = describeSession(session, caps, resumed);
-    live.lastConfigOptions = described.configOptions;
-    lives.set(key, live);
-    pump(live);
-    return described;
   },
 
   async prompt(params) {
@@ -1004,7 +1051,7 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       live.cancelTimer = null;
     }
     const seq = ++live.promptSeq;
-    const rawConn = adapters.get(live.agentKey)?.adapter.rawConnection;
+    const rawConn = live.agentEntry.adapter.rawConnection;
     // The request itself is only SENT once this turn's slot on the shared agent
     // process is acquired — creating the promise inside the lock is the point.
     // The silence watchdog starts on send too, not while queued on the lock.
@@ -1139,6 +1186,7 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
 
   async close(params) {
     const key = String(params?.key ?? "");
+    invalidateOpen(key);
     const live = lives.get(key);
     if (!live) {
       releaseSpaceBridgeToken(key);
@@ -1148,7 +1196,7 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     releaseSpaceBridgeToken(key);
     disarmWatchdog(live);
     await live.session.dispose().catch(() => {});
-    release(live.agentKey);
+    await release(live.agentEntry);
     return { ok: true };
   },
 
@@ -1187,20 +1235,14 @@ function forceCancel(live: Live, reason?: string): void {
     // A forced cancel means the agent ignored session/cancel and is likely wedged.
     // Bump the launch generation and dispose immediately if no other session shares it,
     // so the next turn spawns a fresh process instead of reusing the hung one.
-    const entry = adapters.get(live.agentKey);
-    if (entry) {
-      entry.users -= 1;
-      bumpGenerationBase(entry.baseKey);
-      if (entry.users <= 0) {
-        adapters.delete(live.agentKey);
-        agentTurnTails.delete(live.agentKey);
-        void entry.adapter.dispose().catch(() => {});
-      }
-    }
+    const entry = live.agentEntry;
+    bumpGenerationBase(entry.baseKey);
+    void release(entry, true);
   }
 }
 
 async function disposeAll(): Promise<void> {
+  opening.clear();
   for (const live of lives.values()) {
     if (live.cancelTimer) clearTimeout(live.cancelTimer);
     disarmWatchdog(live);

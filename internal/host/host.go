@@ -66,9 +66,11 @@ type Host struct {
 	nodeVersion string
 	nodeErr     string
 
-	liveMu sync.Mutex
-	lives  map[string]*live
+	liveMu  sync.Mutex
+	lives   map[string]*live
+	sending map[string]bool
 
+	spaceDeleteMu sync.Mutex
 	spaceMu       sync.Mutex
 	spaceRuntimes map[string]*spaceRuntime
 	// Space bot invocations run in the background and touch the data dir
@@ -484,8 +486,9 @@ func (h *Host) pushLive(id string) {
 }
 
 func (h *Host) emit(id string, events ...Event) {
-	h.store.append(id, events...)
-	h.opts.Push(Push{Kind: "events", ConversationID: id, Events: events})
+	if revision := h.store.append(id, events...); revision != 0 {
+		h.opts.Push(Push{Kind: "events", ConversationID: id, Events: events, Epoch: h.store.epoch, Revision: revision})
+	}
 }
 
 func (h *Host) scratchDir() string {
@@ -524,12 +527,23 @@ func (h *Host) createOpts(agentID, cwd string, remember bool, mutate func(*Meta)
 	if mutate != nil {
 		mutate(&m)
 	}
+	h.applyChatModelDefault(&m)
 	h.store.create(m)
 	if remember {
 		h.rememberDir(cwd, a.ID)
 	}
 	h.pushMeta(m)
 	return m, nil
+}
+
+func (h *Host) applyChatModelDefault(m *Meta) {
+	if m.BotID != "" || m.ModelValue != "" {
+		return
+	}
+	if pref := h.getSettings().ChatModels[m.AgentID]; pref.Value != "" {
+		m.ModelConfigID = pref.ConfigID
+		m.ModelValue = pref.Value
+	}
 }
 
 func (h *Host) rememberDir(dir, agentID string) {
@@ -696,6 +710,7 @@ func (h *Host) open(ctx context.Context, m Meta) (LiveState, string, error) {
 				"key": m.ID, "configId": modelCfgID, "value": m.ModelValue,
 			}, nil); err != nil {
 				logf("restore model for %s: %v", m.ID, err)
+				h.emit(m.ID, Event{"type": "notice", "level": "warn", "text": fmt.Sprintf("无法应用所选模型 %s，请检查 Agent 的模型配置：%v", m.ModelValue, err), "t": now()})
 			} else {
 				for _, raw := range res.ConfigOptions {
 					if opt, ok := raw.(map[string]any); ok && opt["id"] == modelCfgID {
@@ -833,9 +848,22 @@ func (h *Host) send(ctx context.Context, id string, blocks []Block) error {
 	if len(blocks) == 0 {
 		return errors.New("消息不能为空")
 	}
-	if h.liveState(id).Status == "running" {
+	h.liveMu.Lock()
+	current := h.lives[id]
+	if h.sending[id] || (current != nil && current.state.Status == "running") {
+		h.liveMu.Unlock()
 		return errors.New("上一轮还没结束，先停止它或等它完成")
 	}
+	if h.sending == nil {
+		h.sending = make(map[string]bool)
+	}
+	h.sending[id] = true
+	h.liveMu.Unlock()
+	defer func() {
+		h.liveMu.Lock()
+		delete(h.sending, id)
+		h.liveMu.Unlock()
+	}()
 	blocks = stripHandoffBlocks(blocks)
 	if len(blocks) == 0 {
 		return errors.New("消息不能为空")
@@ -1088,8 +1116,7 @@ func (h *Host) sessionClosed(id, reason string) {
 		if reason != "" {
 			msg += "：" + reason
 		}
-		h.store.append(id, Event{"type": "turn_end", "stopReason": "error", "error": msg, "t": now()})
-		h.opts.Push(Push{Kind: "events", ConversationID: id, Events: []Event{{"type": "turn_end", "stopReason": "error", "error": msg, "t": now()}}})
+		h.emit(id, Event{"type": "turn_end", "stopReason": "error", "error": msg, "t": now()})
 	}
 	h.releaseBotRun(id)
 	h.pushLive(id)

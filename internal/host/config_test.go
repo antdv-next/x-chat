@@ -1,9 +1,110 @@
 package host
 
 import (
+	"context"
 	"errors"
+	"os"
 	"testing"
 )
+
+func TestChatModelDefaultsPersistAndStayScoped(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	settings := h.getSettings()
+	settings.ChatModels = map[string]ChatModelPref{
+		"claude-code": {ConfigID: "model", Value: "chat-model"},
+		"codex":       {ConfigID: "session-model", Value: "other-model"},
+	}
+	if _, err := api.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	h.settings = loadSettings(h.opts.DataDir)
+	chat, err := h.create("claude-code", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chat.ModelConfigID != "model" || chat.ModelValue != "chat-model" {
+		t.Fatalf("new chat did not inherit saved default: %+v", chat)
+	}
+	other, err := h.create("codex", "")
+	if err != nil || other.ModelValue != "other-model" {
+		t.Fatalf("agent-specific default: %+v, %v", other, err)
+	}
+	sp := Space{LeaderMode: "agent", LeaderAgentID: "claude-code", MemberBotIDs: []string{"bot-lead"}}
+	for _, actorID := range []string{spaceLeaderBotID, "bot-lead"} {
+		actor, _, _, ok := h.resolveSpaceActor(sp, actorID)
+		if !ok || actor.ModelValue != "" {
+			t.Fatalf("chat default leaked into space actor: %+v", actor)
+		}
+	}
+	for _, value := range []string{"", "bot-model"} {
+		bot, err := h.createOpts("claude-code", "", false, func(m *Meta) {
+			m.BotID = "bot-lead"
+			m.ModelValue = value
+		})
+		if err != nil || bot.ModelValue != value {
+			t.Fatalf("chat default leaked into bot: %+v, %v", bot, err)
+		}
+	}
+	explicit, err := h.createOpts("claude-code", "", false, func(m *Meta) {
+		m.ModelConfigID, m.ModelValue = "model", "explicit-model"
+	})
+	if err != nil || explicit.ModelValue != "explicit-model" {
+		t.Fatalf("explicit model was overwritten: %+v, %v", explicit, err)
+	}
+	settings = h.getSettings()
+	settings.ChatModels = map[string]ChatModelPref{"claude-code": {ConfigID: "model", Value: "new-default"}}
+	if _, err := api.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	stored, _ := h.store.meta(chat.ID)
+	if stored.ModelValue != "chat-model" {
+		t.Fatal("changing defaults rewrote a historical chat")
+	}
+	h.store.flush()
+	reopened, err := openStore(h.opts.DataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, _ = reopened.meta(chat.ID)
+	if stored.ModelValue != "chat-model" || loadSettings(h.opts.DataDir).ChatModels["claude-code"].Value != "new-default" {
+		t.Fatal("restart did not preserve independent conversation and settings models")
+	}
+	settings.ChatModels = nil
+	if _, err := api.SaveSettings(settings); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := h.create("claude-code", "")
+	if err != nil || cleared.ModelValue != "" || len(loadSettings(h.opts.DataDir).ChatModels) != 0 {
+		t.Fatalf("cleared default still applied: %+v, %v", cleared, err)
+	}
+}
+
+func TestChatDefaultAppliedBeforePrompt(t *testing.T) {
+	h, _ := newTestSpaceHost(t)
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.settings.CustomAgents = []CustomAgent{{ID: "model-test", Name: "Model Test", Command: bin}}
+	h.settings.ChatModels = map[string]ChatModelPref{"model-test": {ConfigID: "model", Value: "selected-model"}}
+	calls := captureSpacePrompts(t, h)
+	m, err := h.create("model-test", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := h.send(context.Background(), m.ID, []Block{{"type": "text", "text": "hello"}}); err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 3 {
+		t.Fatalf("wanted open, setConfig, prompt; got %d calls", len(calls))
+	}
+	<-calls
+	config := <-calls
+	prompt := <-calls
+	if config["configId"] != "model" || config["value"] != "selected-model" || prompt["blocks"] == nil {
+		t.Fatalf("default not applied before prompt: config=%v prompt=%v", config, prompt)
+	}
+}
 
 func TestConfigSwitchApplied(t *testing.T) {
 	opts := func(current any) []any {

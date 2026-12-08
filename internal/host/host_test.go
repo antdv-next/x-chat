@@ -1,16 +1,141 @@
 package host
 
 import (
+	"context"
 	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/antdv-next/x-chat/internal/sidecar"
 )
+
+func TestConcurrentSendHasOneTurnOwner(t *testing.T) {
+	h, _ := newTestSpaceHost(t)
+	h.store.create(Meta{ID: "chat", AgentID: "claude-code", Title: "新对话"})
+	h.lives["chat"] = &live{state: LiveState{Status: "ready"}, acpSessionID: "session", pending: map[string]bool{}}
+	calls := captureSpacePrompts(t, h)
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	defer unblock()
+	h.opts.Push = func(p Push) {
+		for _, ev := range p.Events {
+			if p.Kind == "events" && ev["type"] == "user_message" {
+				entered <- struct{}{}
+				<-release
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() { first <- h.send(ctx, "chat", []Block{{"type": "text", "text": "first"}}) }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first send did not enter")
+	}
+	second := make(chan error, 1)
+	go func() { second <- h.send(ctx, "chat", []Block{{"type": "text", "text": "second"}}) }()
+	select {
+	case err := <-second:
+		if err == nil {
+			t.Fatal("concurrent send was accepted")
+		}
+	case <-ctx.Done():
+		t.Fatal("concurrent send was not rejected immediately")
+	}
+	unblock()
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if len(calls) != 1 || len(h.store.transcript("chat")) != 1 {
+		t.Fatalf("expected one prompt/message, got %d/%d", len(calls), len(h.store.transcript("chat")))
+	}
+	h.liveMu.Lock()
+	claimed := h.sending["chat"]
+	h.liveMu.Unlock()
+	if claimed {
+		t.Fatal("send claim was not released")
+	}
+}
+
+func TestSendClaimsAreConversationScoped(t *testing.T) {
+	h, _ := newTestSpaceHost(t)
+	for _, id := range []string{"first", "second"} {
+		h.store.create(Meta{ID: id, AgentID: "claude-code"})
+		h.lives[id] = &live{state: LiveState{Status: "ready"}, acpSessionID: id, pending: map[string]bool{}}
+	}
+	captureSpacePrompts(t, h)
+	entered, release := make(chan struct{}), make(chan struct{})
+	h.opts.Push = func(p Push) {
+		if p.Kind == "events" && p.ConversationID == "first" && len(p.Events) > 0 && p.Events[0]["type"] == "user_message" {
+			close(entered)
+			<-release
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- h.send(ctx, "first", []Block{{"type": "text", "text": "one"}}) }()
+	defer func() { close(release); <-done }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("first conversation did not start")
+	}
+	other := make(chan error, 1)
+	go func() { other <- h.send(ctx, "second", []Block{{"type": "text", "text": "two"}}) }()
+	select {
+	case err := <-other:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("one conversation blocked another")
+	}
+}
+
+func TestSendReleasesClaimAfterConnectFailure(t *testing.T) {
+	h, _ := newTestSpaceHost(t)
+	h.store.create(Meta{ID: "chat", AgentID: "missing"})
+	for i := 0; i < 2; i++ {
+		if err := h.send(context.Background(), "chat", []Block{{"type": "text", "text": "retry"}}); err != nil {
+			t.Fatalf("send %d retained the previous claim: %v", i, err)
+		}
+	}
+	if got := len(h.store.transcript("chat")); got != 4 {
+		t.Fatalf("expected two attempts and two error endings, got %d events", got)
+	}
+}
+
+func TestConversationSnapshotAndPushShareRevision(t *testing.T) {
+	h, api := newTestSpaceHost(t)
+	h.store.create(Meta{ID: "chat"})
+	var pushes []Push
+	h.opts.Push = func(p Push) {
+		if p.Kind == "events" {
+			pushes = append(pushes, p)
+		}
+	}
+	h.emit("chat", Event{"type": "message_delta", "text": "first"})
+	conv, err := api.Open("chat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.lives["chat"] = &live{state: LiveState{Status: "running"}}
+	h.sessionClosed("chat", "closed")
+	if conv.Epoch == "" || conv.Revision != 1 || len(pushes) != 2 || pushes[0].Epoch != conv.Epoch || pushes[1].Epoch != conv.Epoch || pushes[1].Revision != 2 {
+		t.Fatalf("inconsistent cursor: snapshot=%+v pushes=%+v", conv, pushes)
+	}
+}
 
 func TestCompactFoldsStreaming(t *testing.T) {
 	var ev []Event

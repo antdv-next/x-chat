@@ -25,6 +25,7 @@ const props = defineProps<{
   modelValue: string;
   modelOption?: ConfigOption | null;
   selectedModelValue?: string;
+  placeholder?: string;
   liveStatus?: string;
   disabled?: boolean;
   locked?: boolean;
@@ -40,6 +41,7 @@ const emit = defineEmits<{
   "pick-model": [configId: string, value: string];
   "switch-agent": [agentId: string, configId: string, value: string];
   manage: [];
+  "open-change": [open: boolean];
 }>();
 
 const open = ref(false);
@@ -65,7 +67,7 @@ function toggleFav(key: string) {
   localStorage.setItem("x-chat.favModels", JSON.stringify(favKeys.value));
 }
 
-const agents = computed(() => store.agents.filter((a) => !a.disabled));
+const agents = computed(() => store.agents.filter((a) => !a.disabled || (props.locked && a.id === props.modelValue)));
 const currentAgent = computed(() => agents.value.find((a) => a.id === props.modelValue) ?? agents.value[0] ?? null);
 
 function optionForAgent(agentId: string): ConfigOption | null {
@@ -76,16 +78,17 @@ function optionForAgent(agentId: string): ConfigOption | null {
 const activeModelOpt = computed(() => optionForAgent(props.modelValue));
 
 const activeModelValue = computed(() => {
-  if (props.selectedModelValue) return props.selectedModelValue;
+  if (props.selectedModelValue !== undefined) return props.selectedModelValue;
   return activeModelOpt.value?.currentValue != null ? String(activeModelOpt.value.currentValue) : "";
 });
 
 const currentModelLabel = computed(() => {
   const opt = activeModelOpt.value;
-  if (!opt) return currentAgent.value?.name ?? "选择 Agent";
   const cur = activeModelValue.value;
+  if (!cur && props.placeholder) return props.placeholder;
+  if (!opt) return cur ? `${cur}（待验证）` : currentAgent.value?.name ?? "选择 Agent";
   const found = flattenModels(opt).find((m) => m.value === cur);
-  return found?.label ?? (currentAgent.value?.name || "选择 Agent");
+  return found?.label ?? (cur ? `${cur}（不可用）` : currentAgent.value?.name || "选择 Agent");
 });
 
 const currentCredit = computed(() => {
@@ -168,7 +171,9 @@ const visibleRows = computed(() => {
 const emptyText = computed(() => {
   if (activeRail.value === "fav") return "还没有收藏的模型，点击行右侧星标收藏";
   if (query.value.trim()) return "没有匹配的模型";
-  if (props.locked && !props.modelOption) {
+  if (props.locked && !flattenModels(activeModelOpt.value).length) {
+    if (store.probingModels[props.modelValue]) return "正在获取可用模型…";
+    if (store.probeErrors[props.modelValue]) return `模型列表不可用：${store.probeErrors[props.modelValue]}`;
     if (props.liveStatus === "error") return "会话连接失败，点击上方重试后即可加载模型列表";
     if (props.liveStatus === "connecting") return "正在连接 Agent 并获取可用模型…";
     return `${currentAgent.value?.name ?? "当前 Agent"} 暂未返回可切换的模型列表`;
@@ -197,6 +202,7 @@ function onOpenChange(v: boolean) {
     return;
   }
   open.value = v;
+  emit("open-change", v);
   if (v) {
     query.value = "";
     activeRail.value = props.locked ? props.modelValue : currentAgent.value?.id ?? "all";

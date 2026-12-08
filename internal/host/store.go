@@ -28,6 +28,9 @@ type store struct {
 	evOrder   []string        // LRU order for loaded transcripts (oldest first)
 	maxEv     int             // max clean transcripts retained in memory
 	dirty     map[string]bool
+	flushing  map[string]bool
+	epoch     string
+	revisions map[string]uint64
 	/** Conversations deleted here, so a merge with the file doesn't bring them back. */
 	gone            map[string]bool
 	timer           *time.Timer
@@ -53,6 +56,9 @@ func openStore(dir string) (*store, error) {
 		streaming: map[string]bool{},
 		maxEv:     defaultMaxLoadedTranscript,
 		dirty:     map[string]bool{},
+		flushing:  map[string]bool{},
+		epoch:     newID(),
+		revisions: map[string]uint64{},
 		gone:      map[string]bool{},
 	}
 	b, err := os.ReadFile(filepath.Join(dir, "index.json"))
@@ -197,6 +203,7 @@ func (s *store) remove(id string) {
 	delete(s.events, id)
 	delete(s.streams, id)
 	delete(s.streaming, id)
+	delete(s.revisions, id)
 	s.dropEventOrderLocked(id)
 	delete(s.dirty, id)
 	s.gone[id] = true
@@ -233,7 +240,7 @@ func (s *store) evictEventsLocked() {
 		if _, ok := s.events[id]; !ok {
 			continue
 		}
-		if len(s.events) > limit && !s.dirty[id] && !s.streaming[id] {
+		if len(s.events) > limit && !s.dirty[id] && !s.streaming[id] && !s.flushing[id] {
 			delete(s.events, id)
 			delete(s.streams, id)
 			continue
@@ -283,9 +290,14 @@ func (s *store) materializeForFlushLocked(id string) []Event {
 }
 
 func (s *store) transcript(id string) []Event {
+	events, _ := s.transcriptSnapshot(id)
+	return events
+}
+
+func (s *store) transcriptSnapshot(id string) ([]Event, uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]Event(nil), s.materializeLocked(id)...)
+	return append([]Event(nil), s.materializeLocked(id)...), s.revisions[id]
 }
 
 func (s *store) loadLocked(id string) []Event {
@@ -314,11 +326,11 @@ func (s *store) loadWithTouchLocked(id string, touch bool) []Event {
 
 // append adds events to a transcript, folding streaming noise into the
 // entries it updates in amortized O(1) per delta (see streamCompactState).
-func (s *store) append(id string, events ...Event) {
+func (s *store) append(id string, events ...Event) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.metas[id]; !ok {
-		return
+	if _, ok := s.metas[id]; !ok || len(events) == 0 {
+		return 0
 	}
 	ev := s.loadLocked(id)
 	st := s.streamStateLocked(id)
@@ -331,8 +343,10 @@ func (s *store) append(id string, events ...Event) {
 		}
 	}
 	s.events[id] = ev
+	s.revisions[id]++
 	s.dirty[id] = true
 	s.schedule(flushDelay)
+	return s.revisions[id]
 }
 
 func (s *store) schedule(delay time.Duration) {
@@ -374,6 +388,7 @@ func (s *store) flushPending(generation uint64) {
 		}
 		ev := s.materializeForFlushLocked(id)
 		snaps[id] = flushSnapshot{events: append([]Event(nil), ev...)}
+		s.flushing[id] = true
 	}
 	if needIndex {
 		// Merge any unseen entries written by another instance under lock,
@@ -415,19 +430,19 @@ func (s *store) flushPending(generation uint64) {
 			failures = append(failures, fmt.Errorf("write %s: %w", path, err))
 		}
 	}
-	if len(failed) == 0 {
-		s.mu.Lock()
-		s.evictEventsLocked()
-		s.mu.Unlock()
-		return
-	}
 	s.mu.Lock()
 	for id := range failed {
 		s.dirty[id] = true
 	}
-	s.schedule(flushRetryDelay)
+	clear(s.flushing)
+	s.evictEventsLocked()
+	if len(failed) > 0 {
+		s.schedule(flushRetryDelay)
+	}
 	s.mu.Unlock()
-	logf("保存会话失败，将重试: %v", errors.Join(failures...))
+	if len(failed) > 0 {
+		logf("保存会话失败，将重试: %v", errors.Join(failures...))
+	}
 }
 
 func (s *store) mergeDiskIndexLocked() {
@@ -777,6 +792,7 @@ func loadSettings(dir string) Settings {
 		NotifyTurnDone:      true,
 		NotifySound:         true,
 		Agents:              map[string]AgentOverride{},
+		ChatModels:          map[string]ChatModelPref{},
 		Bots:                []Bot{},
 	}
 	if b, err := os.ReadFile(filepath.Join(dir, "settings.json")); err == nil {
@@ -787,6 +803,9 @@ func loadSettings(dir string) Settings {
 	}
 	if s.Bots == nil {
 		s.Bots = []Bot{}
+	}
+	if s.ChatModels == nil {
+		s.ChatModels = map[string]ChatModelPref{}
 	}
 	if s.Theme == "" {
 		s.Theme = "system"

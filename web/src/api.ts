@@ -227,30 +227,44 @@ export function subscribe(listener: (p: Push) => void, onReconnect: () => void):
   let closed = false;
   let retry = 500;
   let opened = false;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
   const connect = () => {
-    source = new EventSource("api/push", { withCredentials: true });
-    source.onopen = () => {
-      if (opened) onReconnect();
+    if (closed) return;
+    const current = new EventSource("api/push", { withCredentials: true });
+    source = current;
+    const active = () => !closed && source === current;
+    current.onopen = () => {
+      if (!active()) return;
+      const reconnect = opened;
       opened = true;
       retry = 500;
+      if (reconnect) onReconnect();
     };
-    source.onmessage = (e) => {
+    current.onmessage = (e) => {
+      if (!active()) return;
       try {
         listener(JSON.parse(e.data) as Push);
       } catch {
         /* a malformed frame is skipped */
       }
     };
-    source.onerror = () => {
-      source?.close();
-      if (closed) return;
-      setTimeout(connect, retry);
+    current.onerror = () => {
+      if (!active()) return;
+      source = null;
+      current.close();
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        connect();
+      }, retry);
       retry = Math.min(retry * 2, 8000);
     };
   };
   connect();
   return () => {
     closed = true;
+    if (retryTimer !== null) clearTimeout(retryTimer);
+    retryTimer = null;
     source?.close();
+    source = null;
   };
 }

@@ -348,6 +348,11 @@ export interface BotFiles {
   memoryPath: string;
 }
 
+export interface ChatModelPref {
+  configId: string;
+  value: string;
+}
+
 export interface Settings {
   theme: "system" | "light" | "dark";
   themeBackground?: "acrylic" | "solid";
@@ -359,6 +364,7 @@ export interface Settings {
   notifyTurnDone: boolean;
   notifySound: boolean;
   defaultAgent: string;
+  chatModels?: Record<string, ChatModelPref>;
   recentDirs: string[] | null;
   nodePath?: string;
   agents: Record<string, AgentOverride>;
@@ -638,6 +644,9 @@ export type HostEvent = { t?: number } & (
 );
 
 export interface Conversation {
+  /** Host-store lifetime and append-batch watermark; not persisted. */
+  epoch: string;
+  revision: number;
   meta: Meta;
   events: HostEvent[] | null;
   live: LiveState;
@@ -793,7 +802,7 @@ export interface SpaceSessionDone {
 }
 
 export type Push =
-  | { kind: "events"; conversationId: string; events: HostEvent[] }
+  | { kind: "events"; conversationId: string; epoch: string; revision: number; events: HostEvent[] }
   | { kind: "live"; conversationId: string; live: LiveState }
   | { kind: "meta"; conversationId: string; meta: Meta }
   | { kind: "removed"; conversationId: string }
