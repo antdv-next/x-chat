@@ -930,6 +930,8 @@ function resetHostStateForSwitch() {
   store.bootError = "";
   store.remoteStandby = false;
   store.boot = null;
+  store.settings = null;
+  store.agents = [];
   store.metas = {};
   store.transcripts = {};
   store.lives = {};
@@ -946,6 +948,9 @@ function resetHostStateForSwitch() {
   store.activeId = null;
   store.activeSpaceId = null;
   store.activeSpaceSessionId = null;
+  store.spaceDialogOpen = false;
+  store.spaceDialogEditId = null;
+  store.spaceInspectBotId = null;
   store.turnOutcome = {};
   store.spaceOutcome = {};
 }

@@ -68,4 +68,26 @@ describe("single-chat transcript reducer", () => {
     expect(perms[0].resolved).toEqual({ optionId: "allow", auto: undefined });
     expect(perms[1].resolved).toEqual({ optionId: null });
   });
+
+  it("closes a permission request that arrives after its turn already ended", () => {
+    const tr = emptyTranscript();
+    apply(tr, [
+      { type: "user_message", id: "u1", blocks: [{ type: "text", text: "go" }], t: 5000 },
+      { type: "turn_end", stopReason: "end_turn", t: 5100 },
+    ]);
+    // A late straggler frame is folded into the ended turn by currentTurn; it
+    // can never be answered, so it must not stay pending.
+    apply(tr, [
+      {
+        type: "permission_request",
+        requestId: "late",
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+        t: 5200,
+      },
+    ]);
+
+    expect(tr.turns).toHaveLength(1);
+    const perm = tr.turns[0].segments.find((s) => s.kind === "permission");
+    expect(perm?.resolved).toEqual({ optionId: null });
+  });
 });

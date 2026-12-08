@@ -186,6 +186,14 @@ function finalizeSegments(container: SegmentContainer, stopReason: string, t: nu
   }
 }
 
+// A late/duplicate frame can land on a turn that already ended (see currentTurn),
+// so a permission request appended there can never be answered — close it the
+// same way turn_end does instead of leaving it unresolved but invisible.
+function closeUnansweredPermission(container: SegmentContainer): void {
+  const last = container.segments[container.segments.length - 1];
+  if (last?.kind === "permission" && !last.resolved) last.resolved = { optionId: null };
+}
+
 function currentTurn(tr: Transcript, t: number): Turn {
   let turn = tr.turns[tr.turns.length - 1];
   if (!turn) {
@@ -250,9 +258,12 @@ function applyOne(tr: Transcript, e: HostEvent): void {
     case "plan":
       upsertPlan(currentTurn(tr, t), e.entries, t);
       return;
-    case "permission_request":
-      appendPermission(currentTurn(tr, t), e, t);
+    case "permission_request": {
+      const turn = currentTurn(tr, t);
+      appendPermission(turn, e, t);
+      if (turn.end) closeUnansweredPermission(turn);
       return;
+    }
     case "permission_resolved": {
       for (let i = tr.turns.length - 1; i >= 0; i--) {
         const segs = tr.turns[i].segments;

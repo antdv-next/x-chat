@@ -264,7 +264,7 @@ function answerPreview(turn: Turn, maxLen: number): string | undefined {
 
 const scrollerItemCache = new WeakMap<
   Turn,
-  { index: number; endT: number; segLen: number; item: MessageScrollerItem }
+  { index: number; endT: number; segLen: number; textLen: number; item: MessageScrollerItem }
 >();
 
 const scrollerItems = computed<MessageScrollerItem[]>(() =>
@@ -272,9 +272,19 @@ const scrollerItems = computed<MessageScrollerItem[]>(() =>
     const raw = toRaw(t);
     const endT = t.end?.t;
     const segLen = t.segments.length;
+    let textLen = 0;
     if (endT !== undefined) {
+      // Ended turns still accept late frames for up to 2s (see transcript
+      // currentTurn), so text length is part of the cache key.
+      for (const seg of t.segments) if (seg.kind === "text") textLen += seg.text.length;
       const cached = scrollerItemCache.get(raw);
-      if (cached && cached.index === i && cached.endT === endT && cached.segLen === segLen) {
+      if (
+        cached &&
+        cached.index === i &&
+        cached.endT === endT &&
+        cached.segLen === segLen &&
+        cached.textLen === textLen
+      ) {
         return cached.item;
       }
     }
@@ -285,7 +295,7 @@ const scrollerItems = computed<MessageScrollerItem[]>(() =>
       description: answerPreview(t, 56),
     };
     if (endT !== undefined) {
-      scrollerItemCache.set(raw, { index: i, endT, segLen, item });
+      scrollerItemCache.set(raw, { index: i, endT, segLen, textLen, item });
     }
     return item;
   }),
