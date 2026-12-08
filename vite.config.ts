@@ -113,7 +113,7 @@ function iconifySubsetPlugin(): Plugin {
       if (normFile === normFileIcons) {
         invalidate(RESOLVED_CATPPUCCIN);
       }
-      if (normFile.endsWith(".vue") || normFile.endsWith(".ts")) {
+      if (normFile.endsWith(".vue") || normFile.endsWith(".ts") || normFile.endsWith(".tsx")) {
         invalidate(RESOLVED_LUCIDE);
       }
     },
