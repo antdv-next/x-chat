@@ -59,6 +59,7 @@ watch(
         tab.value = store.settingsTab;
         store.settingsTab = "";
       }
+      store.settingsActiveTab = tab.value;
       store.themePreview = null;
       editingCmd.value = {};
       void refreshAgents();
@@ -85,6 +86,7 @@ function pickThemeBackground(bg: "acrylic" | "solid") {
 }
 
 watch(tab, (next) => {
+  store.settingsActiveTab = next;
   if (props.open && next === "updates" && !updateReport.value && !inspectingUpdates.value) {
     void inspectUpdates();
   }

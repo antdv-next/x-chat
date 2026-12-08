@@ -600,3 +600,69 @@ kbd,
     min-height: 36px;
   }
 }
+
+/* Global floating remote-pairing approval layer (bottom-right desktop, bottom full-width mobile) */
+.xc-pair-toast-layer {
+  position: fixed;
+  inset: auto 0 0 auto;
+  z-index: 1500;
+  margin: 0;
+  padding: 16px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  width: min(384px, 100vw);
+  max-height: 100dvh;
+  overflow-y: auto;
+  pointer-events: none;
+}
+
+.xc-pair-toast-layer[popover] {
+  opacity: 0;
+  transition-property: opacity, display, overlay;
+  transition-duration: 0.2s;
+  transition-timing-function: var(--ease);
+  transition-behavior: allow-discrete;
+}
+
+.xc-pair-toast-layer[popover]:popover-open {
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+}
+
+.xc-pair-card-enter-active,
+.xc-pair-card-leave-active {
+  transition-property: opacity, transform;
+  transition-duration: 0.22s;
+  transition-timing-function: var(--ease);
+}
+
+.xc-pair-card-move {
+  transition: transform 0.22s var(--ease);
+}
+
+.xc-pair-card-enter-from,
+.xc-pair-card-leave-to {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .xc-pair-card-enter-from {
+    transform: translateY(10px) scale(0.97);
+  }
+
+  .xc-pair-card-leave-to {
+    transform: translateY(6px) scale(0.98);
+  }
+}
+
+@media (max-width: 640px) {
+  .xc-pair-toast-layer {
+    inset: auto 0 0 0;
+    padding: 12px 12px max(12px, env(safe-area-inset-bottom, 0px));
+    width: auto;
+  }
+}

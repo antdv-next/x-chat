@@ -18,7 +18,7 @@ import {
 } from "@antdv-next/icons";
 import { Button, Input, Segmented, Select, Switch, Tag, message } from "antdv-next";
 import QRCode from "qrcode";
-import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { api, inApp } from "../api";
 import {
   activeRemoteHost,
@@ -28,6 +28,7 @@ import {
   remoteState,
   removeSavedRemoteHost,
 } from "../remote/hosts";
+import { formatPairRemaining, formatPairSource, pairRemainingRatio } from "../remote/pairFormat";
 import { refreshRemoteStatus, saveSettings, store, switchToRemoteHost } from "../store";
 import type {
   RemoteAccessMode,
@@ -42,6 +43,9 @@ const props = defineProps<{ local: Settings }>();
 const InputPassword = Input.Password;
 
 const busyPair = ref(false);
+const busyPairActionId = ref<string | null>(null);
+const busyPairAction = ref<"approve" | "reject" | null>(null);
+const pendingSectionEl = ref<HTMLElement | null>(null);
 const busyTunnel = ref(false);
 const busyToggle = ref(false);
 const probingHosts = ref(false);
@@ -147,6 +151,22 @@ const pairRemainSec = computed(() => {
   if (!activePair.value) return 0;
   return Math.max(0, Math.ceil((activePair.value.expiresAt - nowMs.value) / 1000));
 });
+
+// When a new pairing request arrives while the user is scrolled down in this pane
+// (e.g. near Step 2 QR code), scroll the inline approval card smoothly into view.
+watch(
+  () => (status.value?.pendingPairs ?? []).map((p) => p.id).join(","),
+  (nextIds, prevIds) => {
+    if (!nextIds || nextIds === prevIds) return;
+    void nextTick(() => {
+      const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+      pendingSectionEl.value?.scrollIntoView({
+        behavior: reduced ? "auto" : "smooth",
+        block: "nearest",
+      });
+    });
+  },
+);
 
 watch(
   () => activePair.value?.shareUrl || activePair.value?.payload || "",
@@ -314,22 +334,34 @@ async function cancelPair() {
 }
 
 async function approvePair(id: string) {
+  if (busyPairActionId.value) return;
+  busyPairActionId.value = id;
+  busyPairAction.value = "approve";
   try {
     await api.remoteApprovePair(id);
     message.success("已批准该设备远程访问");
     await refreshRemoteStatus();
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    busyPairActionId.value = null;
+    busyPairAction.value = null;
   }
 }
 
 async function rejectPair(id: string) {
+  if (busyPairActionId.value) return;
+  busyPairActionId.value = id;
+  busyPairAction.value = "reject";
   try {
     await api.remoteRejectPair(id);
     message.info("已拒绝配对请求");
     await refreshRemoteStatus();
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
+  } finally {
+    busyPairActionId.value = null;
+    busyPairAction.value = null;
   }
 }
 
@@ -611,29 +643,69 @@ function formatTime(ms?: number): string {
       <!-- Pending pairing approvals -->
       <section
         v-if="status?.pendingPairs?.length"
-        class="rounded-[12px] border border-solid border-line bg-warn-soft p-3.5 flex flex-col gap-2"
+        ref="pendingSectionEl"
+        class="rounded-[12px] border border-solid border-[color-mix(in_srgb,var(--warn)_28%,transparent)] bg-warn-soft p-3.5 flex flex-col gap-2.5"
       >
-        <div class="text-[12.5px] font-semibold text-ink">待确认的配对请求</div>
+        <div class="flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-1.5 text-[12.5px] font-semibold text-ink">
+            <SafetyCertificateOutlined class="text-warn text-[14px]" />
+            <span>待确认的配对请求 ({{ status.pendingPairs.length }})</span>
+          </div>
+          <span class="text-[11px] text-ink-3">请与对方设备显示的指纹核对一致后再批准</span>
+        </div>
         <div
           v-for="p in status.pendingPairs"
           :key="p.id"
-          class="rounded-[9px] bg-modal border border-solid border-line px-3 py-2 flex items-center justify-between gap-3"
+          class="relative overflow-hidden rounded-[10px] bg-modal border border-solid border-line-strong flex flex-col"
         >
-          <div class="min-w-0">
-            <div class="text-[12.5px] font-medium text-ink truncate">{{ p.name }}</div>
-            <div class="mt-1 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[6px] bg-warn-soft font-mono text-[12px] font-semibold tracking-[0.06em] text-ink">
-              指纹 {{ p.fingerprint }}
+          <div class="px-3 py-2.5 flex items-center justify-between gap-3 flex-wrap">
+            <div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <DesktopOutlined class="text-[12.5px] text-ink-3 flex-none" />
+                <span class="text-[12.5px] font-medium text-ink truncate" :title="p.name">{{ p.name }}</span>
+              </div>
+              <div class="mt-1.5 flex items-center gap-2 flex-wrap">
+                <span class="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-[7px] bg-warn-soft border border-solid border-[color-mix(in_srgb,var(--warn)_24%,transparent)] font-mono text-[12.5px] font-semibold tracking-[0.08em] text-ink selectable">
+                  {{ p.fingerprint }}
+                </span>
+                <span class="text-[11px] text-ink-3 flex items-center gap-1.5">
+                  <span class="font-mono tabular-nums text-warn">{{ formatPairRemaining(p.createdAt, nowMs) }}</span>
+                  <span>后超时</span>
+                  <template v-if="formatPairSource(p.remoteAddr)">
+                    <span class="opacity-40" aria-hidden="true">·</span>
+                    <span>{{ formatPairSource(p.remoteAddr) }}</span>
+                  </template>
+                </span>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 flex-none">
+              <Button
+                size="small"
+                danger
+                :loading="busyPairActionId === p.id && busyPairAction === 'reject'"
+                :disabled="busyPairActionId === p.id"
+                @click="rejectPair(p.id)"
+              >
+                <template #icon><CloseOutlined /></template>
+                拒绝
+              </Button>
+              <Button
+                size="small"
+                type="primary"
+                :loading="busyPairActionId === p.id && busyPairAction === 'approve'"
+                :disabled="busyPairActionId === p.id"
+                @click="approvePair(p.id)"
+              >
+                <template #icon><CheckOutlined /></template>
+                批准接入
+              </Button>
             </div>
           </div>
-          <div class="flex items-center gap-1.5 flex-none">
-            <Button size="small" type="primary" @click="approvePair(p.id)">
-              <template #icon><CheckOutlined /></template>
-              批准
-            </Button>
-            <Button size="small" danger @click="rejectPair(p.id)">
-              <template #icon><CloseOutlined /></template>
-              拒绝
-            </Button>
+          <div class="h-[2px] w-full bg-line overflow-hidden" aria-hidden="true">
+            <div
+              class="h-full bg-warn transition-[width] duration-1000 linear"
+              :style="{ width: `${Math.round(pairRemainingRatio(p.createdAt, nowMs) * 100)}%` }"
+            />
           </div>
         </div>
       </section>

@@ -1,7 +1,5 @@
 <script setup lang="ts">
 import {
-  CheckOutlined,
-  CloseOutlined,
   DesktopOutlined,
   EditOutlined,
   LaptopOutlined,
@@ -16,6 +14,7 @@ import { defineSkeletonAsyncComponent } from "./asyncComponent";
 import AppSidebar from "./components/AppSidebar.vue";
 import ChatView from "./components/ChatView.vue";
 import NewChat from "./components/NewChat.vue";
+import RemotePairToast from "./components/RemotePairToast.vue";
 import { api, inApp } from "./api";
 import { openEditRemoteHost, remoteState } from "./remote/hosts";
 import {
@@ -30,7 +29,6 @@ import {
   openWorkspaceFile,
   openWorkspaceSearch,
   resolveWorkspaceRelPath,
-  refreshRemoteStatus,
   store,
   switchToRemoteHost,
   themeBackground,
@@ -61,26 +59,6 @@ watch(() => store.spaceDialogOpen, (open) => { if (open) spaceDialogMounted.valu
 watch(() => store.workspaceOpen, (open) => { if (open) workspaceMounted.value = true; });
 watch(() => remoteState.pairModalOpen, (open) => { if (open) pairModalMounted.value = true; });
 watch(() => remoteState.editingHostId, (id) => { if (id) editHostModalMounted.value = true; });
-
-async function approvePendingPair(id: string) {
-  try {
-    await api.remoteApprovePair(id);
-    message.success("已批准远程设备配对");
-    await refreshRemoteStatus();
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e));
-  }
-}
-
-async function rejectPendingPair(id: string) {
-  try {
-    await api.remoteRejectPair(id);
-    message.info("已拒绝配对请求");
-    await refreshRemoteStatus();
-  } catch (e) {
-    message.error(e instanceof Error ? e.message : String(e));
-  }
-}
 
 const theme = computed(() => antdThemeFor(isDark.value, themeBackground.value === "solid"));
 const textAreaConfig = { changeOnComposing: true };
@@ -435,39 +413,7 @@ onBeforeUnmount(() => {
               <PairHostModal v-if="pairModalMounted" v-model:open="remoteState.pairModalOpen" />
               <EditHostModal v-if="editHostModalMounted" />
 
-              <!-- Global floating approval card for incoming remote pairing requests -->
-              <div
-                v-if="!remoteState.activeHostId && (store.remoteStatus?.pendingPairs?.length ?? 0) > 0"
-                class="fixed top-3 right-3 z-[1500] w-[320px] flex flex-col gap-2"
-              >
-                <div
-                  v-for="p in store.remoteStatus?.pendingPairs ?? []"
-                  :key="p.id"
-                  class="rounded-[12px] bg-modal glass border border-solid border-line-strong shadow-pop p-3 flex flex-col gap-2"
-                >
-                  <div class="flex items-center gap-2 text-[12.5px] font-semibold text-ink">
-                    <SafetyCertificateOutlined class="text-warn" />
-                    <span>新的远程设备请求配对</span>
-                  </div>
-                  <div class="text-[12px] text-ink-2">
-                    <div class="font-medium text-ink truncate">{{ p.name }}</div>
-                    <div class="mt-1.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[7px] bg-warn-soft font-mono text-[12.5px] font-semibold tracking-[0.06em] text-ink">
-                      指纹 {{ p.fingerprint }}
-                    </div>
-                    <div class="text-[11px] text-ink-3 mt-1">请与手机端显示的指纹核对一致后再批准</div>
-                  </div>
-                  <div class="flex items-center justify-end gap-1.5">
-                    <Button size="small" danger @click="rejectPendingPair(p.id)">
-                      <template #icon><CloseOutlined /></template>
-                      拒绝
-                    </Button>
-                    <Button size="small" type="primary" @click="approvePendingPair(p.id)">
-                      <template #icon><CheckOutlined /></template>
-                      批准接入
-                    </Button>
-                  </div>
-                </div>
-              </div>
+              <RemotePairToast />
             </template>
 
             <div

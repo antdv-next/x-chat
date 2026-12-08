@@ -147,6 +147,8 @@ export const store = reactive({
   workspaceChangeTarget: null as { turnId: string; filePath?: string; seq: number } | null,
   settingsOpen: false,
   settingsTab: "agents" as string,
+  /** Currently active tab inside SettingsDialog (used to suppress overlapping global toasts). */
+  settingsActiveTab: "agents" as string,
   botsOpen: false,
   botsInitialMode: "list" as "list" | "create",
   botsInitialBotId: null as string | null,
