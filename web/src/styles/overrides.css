@@ -859,8 +859,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  color: var(--ok);
-  opacity: 0.72;
+  color: color-mix(in srgb, var(--ok) 72%, transparent);
   transition: opacity 0.14s var(--ease);
 }
 .xc-convs:not(.is-selecting) .antd-conversations-item:hover .st-pill,

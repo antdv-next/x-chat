@@ -797,27 +797,30 @@ function statusNodeFor(m: Meta) {
   const status = store.lives[m.id]?.status ?? m.status;
   const outcome = store.turnOutcome[m.id];
 
+  // Key each status variant so Vue unmounts the old pill rather than patching
+  // the same <span> in place across .st-pill -> .st-done-ic transitions, which
+  // leaves stale pill background pixels in WKWebView when shrinking.
   // 1. Need you: waiting for user confirmation (highest priority)
   if ((m.pending ?? 0) > 0) {
-    return h("span", { class: "st-pill need", title: "需要你的确认" }, [
+    return h("span", { key: "need", class: "st-pill need", title: "需要你的确认" }, [
       h("i", { class: "st-dot" }),
       "待确认",
     ]);
   }
   // 2. Running / connecting
   if (status === "running" || status === "connecting") {
-    return h("span", { class: "st-pill run", title: status === "connecting" ? "连接中" : "运行中" }, [
+    return h("span", { key: "run", class: "st-pill run", title: status === "connecting" ? "连接中" : "运行中" }, [
       h("i", { class: "st-spin" }),
       status === "connecting" ? "连接中" : "运行中",
     ]);
   }
   // 3. Error
   if (status === "error" || outcome === "error") {
-    return h("span", { class: "st-pill err", title: "执行出错" }, "失败");
+    return h("span", { key: "err", class: "st-pill err", title: "执行出错" }, "失败");
   }
   // 4. Newly completed in background (unseen success)
   if (outcome === "unseen") {
-    return h("span", { class: "st-pill ok", title: "任务已完成" }, [
+    return h("span", { key: "unseen", class: "st-pill ok", title: "任务已完成" }, [
       h("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2.4", "stroke-linecap": "round", "stroke-linejoin": "round", class: "st-check" }, [
         h("polyline", { points: "20 6 9 17 4 12" }),
       ]),
@@ -826,7 +829,7 @@ function statusNodeFor(m: Meta) {
   }
   // 5. Completed / ready conversation with replies (subtle quiet check)
   if (outcome === "done" || Boolean(m.preview)) {
-    return h("span", { class: "st-done-ic", title: "已完成" }, [
+    return h("span", { key: "done", class: "st-done-ic", title: "已完成" }, [
       h("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2.2", "stroke-linecap": "round", "stroke-linejoin": "round", class: "st-check" }, [
         h("polyline", { points: "20 6 9 17 4 12" }),
       ]),

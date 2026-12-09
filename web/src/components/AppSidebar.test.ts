@@ -222,6 +222,33 @@ describe("sidebar polish", () => {
     expect(noProj.children[0].props.icon).toBe("lucide:folder");
     expect(proj.children[0].props.icon).toBe("lucide:folder");
   });
+
+  it("assigns distinct keys to status badge variants so Vue unmounts pills on transition", () => {
+    const vm = mountSidebar();
+    const statusOf = (m: Meta) => {
+      const vnode = vm.renderConvLabel({ key: m.id, label: m.title, "data-meta": m } as unknown as ConversationItemType);
+      const row = vnode.children.find((c: any) => c?.props?.class === "conv-row");
+      return row.children[2];
+    };
+
+    const m = meta("s1", { title: "Chat", preview: "Reply" });
+    store.metas[m.id] = m;
+
+    const need = statusOf({ ...m, pending: 1 });
+    store.lives[m.id] = { status: "running" } as any;
+    const run = statusOf(m);
+    store.lives[m.id] = { status: "error" } as any;
+    const err = statusOf(m);
+    store.lives[m.id] = { status: "ready" } as any;
+    store.turnOutcome[m.id] = "unseen";
+    const unseen = statusOf(m);
+    store.turnOutcome[m.id] = "done";
+    const done = statusOf(m);
+
+    const keys = [need, run, err, unseen, done].map((n) => n?.key);
+    expect(keys).toEqual(["need", "run", "err", "unseen", "done"]);
+    expect(new Set(keys).size).toBe(5);
+  });
 });
 
 describe.each<Panel>(["project", "bot"])("%s preview visibility", (panel) => {
