@@ -47,24 +47,6 @@
   font-weight: 540 !important;
 }
 
-.xc-avatar-dropdown .ant-dropdown-menu {
-  --avatar-menu-radius: 16px;
-  --avatar-menu-padding: 4px;
-  border-radius: var(--avatar-menu-radius);
-  padding: var(--avatar-menu-padding);
-}
-
-.xc-avatar-dropdown .ant-dropdown-menu .ant-dropdown-menu-item {
-  border-radius: calc(var(--avatar-menu-radius) - var(--avatar-menu-padding) - 1px);
-}
-
-.xc-avatar-dropdown .ant-dropdown-menu .ant-dropdown-menu-title-content .ant-dropdown-menu-item-extra {
-  display: flex;
-  align-items: center;
-  margin-inline-start: 0;
-  padding-inline-start: 6px;
-}
-
 /* Reserve scrollbar & rail space on MessageScroller viewport so expanding/collapsing never shifts layout.
    WebKit/WKWebView ignores scrollbar-gutter:stable when ::-webkit-scrollbar is customized, so force overflow-y:scroll
    (track & thumb stay transparent until hover via base.css) and lock rail padding when rail is enabled. */

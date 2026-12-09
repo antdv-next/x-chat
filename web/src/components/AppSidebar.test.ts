@@ -31,7 +31,7 @@ vi.mock("../store", async () => {
     newConversation: vi.fn(), newConversationInDir: vi.fn(), newSpaceSession: vi.fn(), openBotChat: vi.fn(),
     openBots: vi.fn(), openSpaceDialog: vi.fn(), pin: vi.fn(), pinSpace: vi.fn(), remove: vi.fn(),
     removeWorktree: vi.fn(), rename: vi.fn(), saveSettings: vi.fn(), selectSpace: vi.fn(), selectSpaceSession: vi.fn(),
-    setArchived: vi.fn(), setUserAvatar: vi.fn(), spaceOutcomeOf: vi.fn(), switchToRemoteHost: vi.fn(),
+    setArchived: vi.fn(), spaceOutcomeOf: vi.fn(), switchToRemoteHost: vi.fn(),
   };
 });
 vi.mock("../api", () => ({ inApp: true }));

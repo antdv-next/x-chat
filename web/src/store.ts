@@ -81,6 +81,8 @@ const idleLive = (): LiveState => ({
 });
 
 const initialStoredCwd = localStorage.getItem("x-chat.cwd");
+// Older builds persisted a local user avatar here; nothing reads it anymore.
+localStorage.removeItem("x-chat.userAvatar");
 const initialNavMode = ((): NavMode => {
   const v = localStorage.getItem("x-chat.navMode");
   if (v === "bot" || v === "space") return v;
@@ -154,7 +156,6 @@ export const store = reactive({
   botsInitialMode: "list" as "list" | "create",
   botsInitialBotId: null as string | null,
   search: "",
-  userAvatar: localStorage.getItem("x-chat.userAvatar") || "",
   /** Tracks turn completion outcomes per conversation for sidebar status badges. */
   turnOutcome: {} as Record<string, "done" | "unseen" | "error">,
   /** Cached ACP model lists per agentId so New Chat, Bot and Space can pick models before connecting. */
@@ -286,15 +287,6 @@ function captureModels(agentId: string | undefined, configOptions: ConfigOption[
     } catch {
       /* ignore quota errors */
     }
-  }
-}
-
-export function setUserAvatar(dataUrl: string) {
-  store.userAvatar = dataUrl;
-  if (dataUrl) {
-    localStorage.setItem("x-chat.userAvatar", dataUrl);
-  } else {
-    localStorage.removeItem("x-chat.userAvatar");
   }
 }
 
