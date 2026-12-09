@@ -89,7 +89,7 @@ function mountSetup<T>(component: Component, props: Record<string, unknown> = {}
 beforeAll(async () => {
   vi.stubGlobal("localStorage", { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v), removeItem: (k: string) => storage.delete(k) });
   vi.stubGlobal("window", { innerWidth: 1200, matchMedia: () => ({ matches: false, addEventListener() {} }) });
-  vi.stubGlobal("document", { documentElement: { dataset: {}, style: {} } });
+  vi.stubGlobal("document", { documentElement: { dataset: {}, style: { setProperty() {} } } });
   mod = await import("./store");
 });
 beforeEach(async () => {
@@ -552,37 +552,7 @@ describe("new Chat model defaults", () => {
     expect(vm.chosenModel.value).toBe("local");
   });
 
-  it("edits Settings locally, probes only an opened agent, and supports save/cancel/clear", async () => {
-    const { default: SettingsDialog } = await import("./components/SettingsDialog.vue");
-    type Editor = { local: Settings; pickChatModel: (id: string, cid: string, value: string) => void; clearChatModel: (id: string) => void; openChatModels: (id: string, open: boolean) => void; save: () => Promise<void> };
-    const vm = mountSetup<Editor>(SettingsDialog, { open: true });
-    expect(mocks.api.probeModels).not.toHaveBeenCalled();
-    vm.openChatModels("agent", true);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(mocks.api.probeModels).toHaveBeenCalledTimes(1);
-    expect(mocks.api.probeModels).toHaveBeenCalledWith("agent", expect.any(String));
-    vm.pickChatModel("agent", "model", "fixed");
-    expect(mod.store.settings?.chatModels).toBeUndefined();
-    // Closing without save discards the draft; a new editor starts from host settings.
-    const cancelled = mountSetup<Editor>(SettingsDialog, { open: true });
-    expect(cancelled.local.chatModels).toEqual({});
-    await vm.save();
-    expect(mod.store.settings?.chatModels?.agent).toEqual(pref("fixed"));
-    mod.setChatPreferredModel("agent", "model", "local");
-    vm.clearChatModel("agent");
-    expect(mod.store.settings?.chatModels?.agent).toEqual(pref("fixed"));
-    await vm.save();
-    expect(mod.store.settings?.chatModels).toEqual({});
-    expect(mod.resolveChatModel("agent")).toEqual(pref("local"));
-  });
-
-  it("warns about missing/unavailable models and cannot save an unverified new default", async () => {
-    const { default: SettingsDialog } = await import("./components/SettingsDialog.vue");
-    const vm = mountSetup<{ pickChatModel: (id: string, cid: string, value: string) => void; save: () => Promise<void> }>(SettingsDialog, { open: true });
-    vm.pickChatModel("agent", "model", "missing");
-    await vm.save();
-    expect(mocks.api.saveSettings).not.toHaveBeenCalled();
-    expect(message.error).toHaveBeenCalledWith(expect.stringContaining("模型列表不可用"));
+  it("reports missing or unavailable models and refresh failures", async () => {
     mod.store.cachedModels.agent = option();
     expect(mod.chatModelWarning("agent", pref("missing"))).toContain("已不在");
     expect(mod.chatModelWarning("agent", { configId: "removed", value: "fixed" })).toContain("已不在");

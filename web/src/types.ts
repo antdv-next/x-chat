@@ -358,6 +358,7 @@ export interface Settings {
   themeBackground?: "acrylic" | "solid";
   conversationGroupBy?: "time" | "project";
   fileViewerMode?: "docked" | "floating";
+  chatWidth?: number;
   sendKey: "enter" | "modEnter";
   autoAllow: boolean;
   notifyNeedYou: boolean;

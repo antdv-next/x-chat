@@ -455,6 +455,8 @@ export interface Settings {
   conversationGroupBy?: string;
   /** docked | floating */
   fileViewerMode?: string;
+  /** message column max width in px; 0 = default */
+  chatWidth?: number;
   /** enter | modEnter */
   sendKey: string;
   /** answer permission requests with "allow once" */

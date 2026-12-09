@@ -2,23 +2,32 @@
 import {
   ApiOutlined,
   AppstoreOutlined,
+  BellOutlined,
   BgColorsOutlined,
   CloseOutlined,
   CloudServerOutlined,
   DeleteOutlined,
   EditOutlined,
+  InfoCircleOutlined,
   PlusOutlined,
   ReloadOutlined,
   SettingOutlined,
 } from "@antdv-next/icons";
-import { Button, Dropdown, Input, Modal, Switch, Tag, Tooltip, message } from "antdv-next";
+import { Button, Dropdown, Input, Modal, Slider, Switch, Tag, Tooltip, message } from "antdv-next";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api } from "../api";
 import { sendTestNotification } from "../notify";
-import { chatModelWarning, onAgentUpdate, probeModels, refreshAgents, saveSettings, store } from "../store";
+import {
+  CHAT_WIDTH_DEFAULT,
+  CHAT_WIDTH_MAX,
+  CHAT_WIDTH_MIN,
+  onAgentUpdate,
+  refreshAgents,
+  saveSettings,
+  store,
+} from "../store";
 import type { AgentUpdateChannel, AgentUpdateReport, AgentUpdateResult, CustomAgent, Settings } from "../types";
 import ProviderIcon from "./ProviderIcon.vue";
-import ProviderPicker from "./ProviderPicker.vue";
 import RemoteSettingsPane from "./RemoteSettingsPane.vue";
 
 const props = defineProps<{ open: boolean }>();
@@ -57,6 +66,7 @@ watch(
       local.value.themeBackground = local.value.themeBackground === "solid" ? "solid" : "acrylic";
       local.value.conversationGroupBy = local.value.conversationGroupBy === "project" ? "project" : "time";
       local.value.fileViewerMode = local.value.fileViewerMode === "floating" ? "floating" : "docked";
+      local.value.chatWidth = local.value.chatWidth ?? 0;
       if (store.settingsTab) {
         tab.value = store.settingsTab;
         store.settingsTab = "";
@@ -87,6 +97,28 @@ function pickThemeBackground(bg: "acrylic" | "solid") {
   store.themePreview = { ...(store.themePreview ?? {}), themeBackground: bg };
 }
 
+const CHAT_WIDTH_PRESETS = [
+  { label: "紧凑", value: 720 },
+  { label: "标准", value: CHAT_WIDTH_DEFAULT },
+  { label: "宽松", value: 1080 },
+];
+
+const currentChatWidth = computed(() => {
+  const v = local.value?.chatWidth ?? 0;
+  return v > 0 ? Math.min(CHAT_WIDTH_MAX, Math.max(CHAT_WIDTH_MIN, v)) : CHAT_WIDTH_DEFAULT;
+});
+
+function pickChatWidth(px: number) {
+  if (!local.value) return;
+  const next = Math.min(CHAT_WIDTH_MAX, Math.max(CHAT_WIDTH_MIN, Math.round(px)));
+  local.value.chatWidth = next;
+  store.themePreview = { ...(store.themePreview ?? {}), width: next };
+}
+
+function onWidthSlide(value: number | number[]) {
+  if (typeof value === "number") pickChatWidth(value);
+}
+
 watch(tab, (next) => {
   store.settingsActiveTab = next;
   if (props.open && next === "updates" && !updateReport.value && !inspectingUpdates.value) {
@@ -108,6 +140,7 @@ const MANAGED_AGENT_SPECS = [
 ];
 
 const agents = computed(() => store.agents);
+const appLogo = `${import.meta.env.BASE_URL}favicon.svg`;
 const initialManagedAgents = computed(() =>
   MANAGED_AGENT_SPECS.map((spec) => {
     const known = store.agents.find((a) => a.id === spec.id);
@@ -612,11 +645,6 @@ async function save() {
   if (!local.value) return;
   saving.value = true;
   try {
-    for (const [id, model] of Object.entries(local.value.chatModels ?? {})) {
-      if (JSON.stringify(model) === JSON.stringify(store.settings?.chatModels?.[id])) continue;
-      const warning = chatModelWarning(id, model);
-      if (warning) throw new Error(`${store.agents.find((a) => a.id === id)?.name || id}：${warning}`);
-    }
     await saveSettings({ ...local.value, bots: store.settings?.bots ?? [] });
     store.themePreview = null;
     message.success("已保存");
@@ -644,20 +672,6 @@ function setOverride(id: string, patch: Record<string, unknown>) {
   local.value.agents = { ...(local.value.agents ?? {}), [id]: { ...(local.value.agents?.[id] ?? {}), ...patch } };
 }
 
-function pickChatModel(id: string, configId: string, value: string) {
-  if (!local.value) return;
-  local.value.chatModels = { ...local.value.chatModels, [id]: { configId, value } };
-}
-
-function clearChatModel(id: string) {
-  if (local.value?.chatModels) delete local.value.chatModels[id];
-}
-
-function openChatModels(id: string, open: boolean) {
-  // Locked pickers need an explicit probe; never spawn all agents on settings open.
-  if (open) void probeModels(id, store.currentCwd);
-}
-
 function toggleCmdEditor(id: string) {
   editingCmd.value[id] = !editingCmd.value[id];
 }
@@ -673,9 +687,11 @@ const navGroups = [
   {
     label: "应用",
     items: [
+      { key: "general", label: "通用", desc: "会话分组、文件预览、发送快捷键与运行环境", icon: SettingOutlined },
+      { key: "appearance", label: "外观", desc: "浅色深色、背景质感与会话宽度", icon: BgColorsOutlined },
+      { key: "notify", label: "通知", desc: "待确认提醒、会话完成通知与提示音", icon: BellOutlined },
       { key: "remote", label: "远程控制", desc: "零服务器端到端加密远程访问、扫码配对与手机审批通知", icon: CloudServerOutlined },
-      { key: "appearance", label: "外观主题", desc: "切换浅色、深色模式与窗口背景质感", icon: BgColorsOutlined },
-      { key: "general", label: "偏好设置", desc: "会话分组、快捷键、桌面通知与运行环境", icon: SettingOutlined },
+      { key: "about", label: "关于", desc: "版本信息与软件更新", icon: InfoCircleOutlined },
     ],
   },
 ] as const;
@@ -834,32 +850,6 @@ const activeNav = computed(() => {
                 />
               </div>
 
-              <div class="mt-2 flex flex-wrap items-center gap-2">
-                <span class="text-[12px] text-ink-2">新聊天默认模型</span>
-                <ProviderPicker
-                  :model-value="a.id"
-                  :model-option="store.cachedModels[a.id]"
-                  :selected-model-value="local?.chatModels?.[a.id]?.value ?? ''"
-                  placeholder="未固定（沿用聊天偏好）"
-                  :disabled="!a.available"
-                  :cwd="store.currentCwd"
-                  locked
-                  @open-change="(open) => openChatModels(a.id, open)"
-                  @pick-model="(configId, value) => pickChatModel(a.id, configId, value)"
-                />
-                <Button v-if="local?.chatModels?.[a.id]" size="small" type="text" @click="clearChatModel(a.id)">
-                  清除固定默认
-                </Button>
-              </div>
-              <div v-if="store.probingModels[a.id]" role="status" class="mt-1 text-[11.5px] text-ink-3">正在获取模型列表…</div>
-              <div
-                v-else-if="chatModelWarning(a.id, local?.chatModels?.[a.id]) || store.probeErrors[a.id]"
-                role="status"
-                class="mt-1 text-[11.5px] text-warn leading-[1.5]"
-              >
-                {{ chatModelWarning(a.id, local?.chatModels?.[a.id]) || store.probeErrors[a.id] }}
-              </div>
-
               <div v-if="!a.custom && (editingCmd[a.id] || overrideOf(a.id).command)" class="mt-2">
                 <Input
                   size="small"
@@ -899,8 +889,12 @@ const activeNav = computed(() => {
 
           <!-- Agent Updates -->
           <div v-else-if="tab === 'updates'" class="flex flex-col gap-2.5">
+            <section class="flex flex-col gap-2.5">
             <div class="flex items-center justify-between gap-2">
-              <span class="text-[12px] text-ink-3">检测与同步本机 Agent CLI 版本</span>
+              <div class="min-w-0">
+                <div class="text-[13px] fw-550 text-ink">版本与安装</div>
+                <div class="text-[11.5px] text-ink-3 mt-[1px]">检测与同步本机 Agent CLI 版本</div>
+              </div>
             <div class="inline-flex items-center gap-2 flex-none">
               <Tooltip title="开启后允许 mise upgrade --bump 改写全局 config.toml 中钉死的版本号">
                 <label class="inline-flex items-center gap-[5px] text-[11.5px] text-ink-3 cursor-pointer">
@@ -1189,6 +1183,7 @@ const activeNav = computed(() => {
               <div v-for="(w, idx) in updateReport.warnings" :key="idx">{{ w }}</div>
             </div>
           </div>
+            </section>
           </div>
 
           <!-- Appearance -->
@@ -1314,6 +1309,45 @@ const activeNav = computed(() => {
                 type="button"
                 class="flex flex-col gap-2 p-2.5 rounded-[11px] border border-solid text-left cursor-pointer transition-all duration-150 ease-xc"
                 :class="
+                  local.themeBackground === 'solid'
+                    ? 'border-ink-solid bg-active shadow-card'
+                    : 'border-line bg-hover hover:border-line-strong'
+                "
+                @click="pickThemeBackground('solid')"
+              >
+                <div class="h-[66px] w-full rounded-[8px] overflow-hidden border border-solid border-line bg-modal flex">
+                  <div class="w-[32%] h-full bg-hover border-0 border-r border-solid border-line p-2 flex flex-col gap-1.5">
+                    <span class="w-full h-1.5 rounded-full bg-ink/20" />
+                    <span class="w-2/3 h-1.5 rounded-full bg-ink/12" />
+                  </div>
+                  <div class="flex-1 h-full bg-modal p-2 flex flex-col justify-between">
+                    <div class="flex flex-col gap-1">
+                      <span class="w-16 h-1.5 rounded-full bg-ink/24" />
+                      <span class="w-24 h-1.5 rounded-full bg-ink/12" />
+                    </div>
+                    <span class="w-full h-4 rounded-[5px] bg-hover border border-solid border-line-strong" />
+                  </div>
+                </div>
+                <div class="flex items-center justify-between gap-2 px-0.5">
+                  <div class="min-w-0">
+                    <div class="text-[12.5px] fw-550 text-ink">纯净纯色</div>
+                    <div class="text-[11px] text-ink-3 mt-[1px]">无渐变光晕与模糊，简洁专注</div>
+                  </div>
+                  <span
+                    class="w-3.5 h-3.5 rounded-full border border-solid inline-grid place-items-center flex-none transition-colors"
+                    :class="local.themeBackground === 'solid' ? 'bg-ink-solid border-ink-solid text-ink-inv' : 'border-line-strong bg-transparent'"
+                  >
+                    <svg v-if="local.themeBackground === 'solid'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="w-2 h-2">
+                      <polyline points="20 6 9 17 4 12" />
+                    </svg>
+                  </span>
+                </div>
+              </button>
+
+              <button
+                type="button"
+                class="flex flex-col gap-2 p-2.5 rounded-[11px] border border-solid text-left cursor-pointer transition-all duration-150 ease-xc"
+                :class="
                   local.themeBackground !== 'solid'
                     ? 'border-ink-solid bg-active shadow-card'
                     : 'border-line bg-hover hover:border-line-strong'
@@ -1350,46 +1384,38 @@ const activeNav = computed(() => {
                   </span>
                 </div>
               </button>
-
-              <button
-                type="button"
-                class="flex flex-col gap-2 p-2.5 rounded-[11px] border border-solid text-left cursor-pointer transition-all duration-150 ease-xc"
-                :class="
-                  local.themeBackground === 'solid'
-                    ? 'border-ink-solid bg-active shadow-card'
-                    : 'border-line bg-hover hover:border-line-strong'
-                "
-                @click="pickThemeBackground('solid')"
-              >
-                <div class="h-[66px] w-full rounded-[8px] overflow-hidden border border-solid border-line bg-modal flex">
-                  <div class="w-[32%] h-full bg-hover border-0 border-r border-solid border-line p-2 flex flex-col gap-1.5">
-                    <span class="w-full h-1.5 rounded-full bg-ink/20" />
-                    <span class="w-2/3 h-1.5 rounded-full bg-ink/12" />
-                  </div>
-                  <div class="flex-1 h-full bg-modal p-2 flex flex-col justify-between">
-                    <div class="flex flex-col gap-1">
-                      <span class="w-16 h-1.5 rounded-full bg-ink/24" />
-                      <span class="w-24 h-1.5 rounded-full bg-ink/12" />
-                    </div>
-                    <span class="w-full h-4 rounded-[5px] bg-hover border border-solid border-line-strong" />
-                  </div>
-                </div>
-                <div class="flex items-center justify-between gap-2 px-0.5">
-                  <div class="min-w-0">
-                    <div class="text-[12.5px] fw-550 text-ink">纯净纯色</div>
-                    <div class="text-[11px] text-ink-3 mt-[1px]">无渐变光晕与模糊，简洁专注</div>
-                  </div>
-                  <span
-                    class="w-3.5 h-3.5 rounded-full border border-solid inline-grid place-items-center flex-none transition-colors"
-                    :class="local.themeBackground === 'solid' ? 'bg-ink-solid border-ink-solid text-ink-inv' : 'border-line-strong bg-transparent'"
-                  >
-                    <svg v-if="local.themeBackground === 'solid'" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" class="w-2 h-2">
-                      <polyline points="20 6 9 17 4 12" />
-                    </svg>
-                  </span>
-                </div>
-              </button>
             </div>
+          </section>
+
+          <section class="flex flex-col gap-2.5 pt-4 border-0 border-t border-solid border-line">
+            <div>
+              <div class="text-[13px] fw-550 text-ink">会话宽度</div>
+              <div class="text-[11.5px] text-ink-3 mt-[1px]">消息区与输入框的最大宽度，拖动滑块可实时预览</div>
+            </div>
+            <div class="flex items-center gap-2 flex-wrap">
+              <button
+                v-for="p in CHAT_WIDTH_PRESETS"
+                :key="p.value"
+                type="button"
+                class="h-[30px] px-3 rounded-[8px] border border-solid text-[12px] cursor-pointer transition-colors duration-140 ease-xc"
+                :class="
+                  currentChatWidth === p.value
+                    ? 'border-ink-solid bg-active text-ink fw-560 shadow-card'
+                    : 'border-line bg-hover text-ink-2 hover:border-line-strong'
+                "
+                @click="pickChatWidth(p.value)"
+              >
+                {{ p.label }}
+              </button>
+              <span class="ml-auto text-[11.5px] font-mono text-ink-3">{{ currentChatWidth }}px</span>
+            </div>
+            <Slider
+              :value="currentChatWidth"
+              :min="CHAT_WIDTH_MIN"
+              :max="CHAT_WIDTH_MAX"
+              :step="20"
+              @change="onWidthSlide"
+            />
           </section>
           </div>
 
@@ -1494,6 +1520,19 @@ const activeNav = computed(() => {
             </div>
           </section>
 
+          <section class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
+            <div class="flex-1 min-w-0">
+              <div class="text-[13px] fw-530">Node.js 路径</div>
+              <div class="text-[11.5px] text-ink-3 mt-[1px]">
+                {{ store.boot?.nodeError || `当前 ${store.boot?.nodeVersion || "未检测到"}，留空默认读 PATH` }}
+              </div>
+            </div>
+            <Input v-model:value="local.nodePath" size="small" placeholder="默认 PATH" class="font-mono w-[210px]" />
+          </section>
+          </div>
+
+          <!-- Notifications -->
+          <div v-else-if="tab === 'notify' && local" class="flex flex-col gap-1">
           <template v-if="store.boot?.mode === 'desktop'">
             <section class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
               <div class="flex-1 min-w-0">
@@ -1532,33 +1571,35 @@ const activeNav = computed(() => {
               </div>
             </section>
           </template>
+          <div v-else class="rounded-[10px] border border-solid border-line bg-hover px-3.5 py-3 text-[11.5px] text-ink-3 leading-[1.6]">
+            桌面通知仅在桌面应用中可用，浏览器访问时会改为应用内提醒。
+          </div>
+          </div>
 
-          <section class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
-            <div class="flex-1 min-w-0">
-              <div class="text-[13px] fw-530">Node.js 路径</div>
-              <div class="text-[11.5px] text-ink-3 mt-[1px]">
-                {{ store.boot?.nodeError || `当前 ${store.boot?.nodeVersion || "未检测到"}，留空默认读 PATH` }}
+          <!-- About -->
+          <div v-else-if="tab === 'about'" class="flex flex-col gap-4">
+            <div class="rounded-[12px] border border-solid border-line bg-hover px-4 py-3.5 flex items-center gap-3.5">
+              <img :src="appLogo" alt="x-chat" class="w-11 h-11 rounded-[12px] flex-none shadow-card" />
+              <div class="min-w-0 flex-1">
+                <div class="text-[14px] fw-600 text-ink leading-tight">x-chat</div>
+                <div class="text-[11.5px] text-ink-3 mt-[3px] font-mono">v{{ store.boot?.version || "—" }}</div>
               </div>
             </div>
-            <Input v-model:value="local.nodePath" size="small" placeholder="默认 PATH" class="font-mono w-[210px]" />
-          </section>
 
-          <section v-if="store.boot?.mode === 'desktop'" class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
-            <div class="flex-1 min-w-0">
-              <div class="text-[13px] fw-530">软件更新</div>
-              <div class="text-[11.5px] text-ink-3 mt-[1px]">每日自动检查一次，发现新版本会弹窗提示</div>
-            </div>
-            <Button size="small" @click="checkUpdates">检查更新</Button>
-          </section>
+            <section v-if="store.boot?.mode === 'desktop'" class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
+              <div class="flex-1 min-w-0">
+                <div class="text-[13px] fw-530">软件更新</div>
+                <div class="text-[11.5px] text-ink-3 mt-[1px]">每日自动检查一次，发现新版本会弹窗提示</div>
+              </div>
+              <Button size="small" @click="checkUpdates">检查更新</Button>
+            </section>
 
-            <div class="mt-2 pt-[10px] border-0 border-t border-solid border-line flex flex-col gap-1">
-              <div class="text-[11.5px] font-medium text-ink-2 font-mono">
-                x-chat {{ store.boot?.version || "" }}
+            <section class="flex items-center gap-[14px] py-[10px]">
+              <div class="flex-1 min-w-0">
+                <div class="text-[13px] fw-530">构建</div>
+                <div class="text-[11.5px] text-ink-3 mt-[1px]">基于 antdv-next、@antdv-next/x 与 @antdv-next/x-pro 构建</div>
               </div>
-              <div class="text-[11.5px] text-ink-3">
-                基于 antdv-next、@antdv-next/x 与 @antdv-next/x-pro 构建
-              </div>
-            </div>
+            </section>
           </div>
 
           <RemoteSettingsPane v-else-if="tab === 'remote' && local" :local="local" />

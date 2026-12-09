@@ -180,7 +180,11 @@ export const store = reactive({
   /** Output lines of a running install, keyed by agent id. */
   agentUpdateLogsById: {} as Record<string, string[]>,
   /** Live preview override while editing theme settings before saving. */
-  themePreview: null as { theme?: Settings["theme"]; themeBackground?: "acrylic" | "solid" } | null,
+  themePreview: null as {
+    theme?: Settings["theme"];
+    themeBackground?: "acrylic" | "solid";
+    width?: number;
+  } | null,
   /** Live remote-control status of the local desktop host. */
   remoteStatus: null as RemoteStatus | null,
   /** True when opened as a standalone static web/PWA client with no local host connected yet. */
@@ -588,6 +592,24 @@ export const isDark = computed(() => {
 
 export const themeBackground = computed<"acrylic" | "solid">(() =>
   (store.themePreview?.themeBackground ?? store.settings?.themeBackground) === "solid" ? "solid" : "acrylic",
+);
+
+/** Default, minimum and maximum width (px) of the chat message column. */
+export const CHAT_WIDTH_DEFAULT = 840;
+export const CHAT_WIDTH_MIN = 560;
+export const CHAT_WIDTH_MAX = 1400;
+
+export const chatWidth = computed(() => {
+  const raw = store.themePreview?.width ?? store.settings?.chatWidth ?? 0;
+  return raw > 0 ? Math.min(CHAT_WIDTH_MAX, Math.max(CHAT_WIDTH_MIN, raw)) : CHAT_WIDTH_DEFAULT;
+});
+
+watch(
+  chatWidth,
+  (px) => {
+    document.documentElement.style.setProperty("--content-width", `${px}px`);
+  },
+  { immediate: true },
 );
 
 watch(
