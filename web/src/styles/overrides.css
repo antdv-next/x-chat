@@ -361,14 +361,6 @@
 }
 
 /* TurnView Bubble & Actions overrides */
-.xc-user-bubble .antd-bubble-avatar,
-.xc-agent-bubble .antd-bubble-avatar {
-  display: flex;
-  align-items: flex-start;
-  justify-content: center;
-  min-width: 32px;
-  flex: none;
-}
 .xc-user-bubble .antd-bubble-body {
   max-width: 74%;
 }

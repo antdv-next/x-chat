@@ -1856,22 +1856,8 @@ async function confirmDelete() {
                   <span class="xc-skel-bar h-[13px] w-[88%] rounded-[6px]" />
                   <span class="xc-skel-bar h-[13px] w-[54%] rounded-[6px]" />
                 </div>
-                <div class="mt-[5px] w-8 h-8 rounded-full inline-flex items-center justify-center overflow-hidden flex-none bg-surface border border-solid border-line text-ink-3 opacity-70">
-                  <img v-if="store.userAvatar" :src="store.userAvatar" alt="我" class="w-full h-full object-cover block" />
-                  <Icon v-else icon="lucide:user" :width="15" :height="15" />
-                </div>
               </div>
               <div v-else class="flex items-start gap-2.5 pt-2 pb-1">
-                <div class="w-8 h-8 flex-none opacity-75">
-                  <BotAvatar
-                    v-if="entry.summary.botId"
-                    :avatar="botAvatarOf(entry.summary.botId)"
-                    :name="entry.summary.botName || ''"
-                    :size="32"
-                    :halo="false"
-                  />
-                  <span v-else class="xc-skel-bar block w-8 h-8 rounded-[10px]" />
-                </div>
                 <div class="flex-1 min-w-0 max-w-[680px] flex flex-col gap-2.5">
                   <div class="flex items-center gap-2 h-8">
                     <span v-if="entry.summary.botName" class="text-[12.5px] fw-560 text-ink-3">{{ entry.summary.botName }}</span>
@@ -1933,13 +1919,6 @@ async function confirmDelete() {
                   class="xc-user-bubble w-full"
                   :content="userText(item.blocks) || ' '"
                 >
-                  <template #avatar>
-                    <div class="mt-[5px] w-8 h-8 rounded-full inline-flex items-center justify-center overflow-hidden flex-none bg-surface glass-sm border border-solid border-line-strong shadow-card text-ink-2">
-                      <img v-if="store.userAvatar" :src="store.userAvatar" alt="我" class="w-full h-full object-cover block" />
-                      <Icon v-else icon="lucide:user" :width="15" :height="15" />
-                    </div>
-                  </template>
-
                   <template #content>
                     <div class="flex flex-col gap-2">
                       <div
@@ -2001,33 +1980,6 @@ async function confirmDelete() {
                   class="xc-agent-bubble w-full"
                   :content="spaceBotAnswerText(item) || ' '"
                 >
-                  <template #avatar>
-                    <div class="relative w-8 h-8 flex-none">
-                      <BotAvatar
-                        :avatar="botAvatarOf(item.botId)"
-                        :name="item.botName"
-                        :size="32"
-                        :state="
-                          isRunStreaming(item)
-                            ? 'working'
-                            : item.end?.stopReason === 'error'
-                              ? 'sad'
-                              : 'idle'
-                        "
-                        :animated="isRunStreaming(item)"
-                        :halo="false"
-                        interactive
-                      />
-                      <span
-                        v-if="item.isLead"
-                        class="absolute -top-1 -left-1 z-10 w-[14px] h-[14px] rounded-full bg-modal border border-solid border-warn/60 grid place-items-center text-warn shadow-card"
-                        title="空间超管"
-                      >
-                        <Icon icon="lucide:crown" :width="8" :height="8" />
-                      </span>
-                    </div>
-                  </template>
-
                   <template #header>
                     <div class="flex items-center gap-1.5 flex-wrap min-h-8 leading-none">
                       <span class="text-[12.5px] fw-580 text-ink-2">{{ item.botName }}</span>

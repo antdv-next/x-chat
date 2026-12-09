@@ -992,7 +992,6 @@ async function changeDir(path: string) {
               :agent-id="turn.agentId || meta.agentId"
               :agent-name="turn.agentName || meta.agentName"
               :bot-name="meta.botId ? botDisplayName : undefined"
-              :bot-avatar="meta.botId ? botAvatar : undefined"
               :live="i === visibleTurns.length - 1 && (running || live.status === 'connecting')"
               :is-last="i === visibleTurns.length - 1"
               :pending-perm="i === visibleTurns.length - 1 && pendingPerms.length > 0"
