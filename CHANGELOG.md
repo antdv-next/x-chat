@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.13
+
+### English
+
+- Browser-style multi-tab Workspace panel: replaced the fixed right-panel tab bar with a unified, scrollable multi-tab strip and a New Tab launcher featuring quick file search and tool cards (**Files**, **Changes**, **Terminal**, **Search**, and **Bot members** in Space mode). Docked code/preview files and independent terminal PTYs now open as flat top-level tabs without nested tab bars, terminals opened inside a Space inherit its bound working directory, closing the last tab automatically leaves a fresh New Tab, and a width expand/restore toggle is available on the header.
+- Fork conversations from any finished reply: branch a chat up to any completed turn into a new conversation without touching the original, preserving agent, working directory, worktree, bot, and model settings; inject prior transcript context cleanly on the first child prompt, strip nested context blocks from bubbles and turn labels, and show localized sidebar markers (`分叉 ·`) plus a persistent jump-back divider (`分叉自 …`).
+- Sidebar polish: stabilized scrollbar gutters across Chat, Bot, and Space lists so expanding or collapsing groups no longer causes horizontal layout jitter, refined **Expand all / Collapse** rows into compact centered plain-text controls, and unified the **Unlinked directory** group icon with regular folder groups.
+- Pi sidecar & Space error visibility: collapsed `pi-acp`'s startup environment banner into a single muted notice instead of polluting the transcript, recovered provider errors from Pi's session files when turns end silently with `end_turn`, warned on silent empty turns from other agents with stderr tails, and surfaced agent errors directly in Space runs instead of masking them behind empty-turn retries.
+
+### 简体中文
+
+- 右侧工作区多标签页与启动页重构：将原先固定的工作区顶栏改为浏览器式可滚动多标签栏，新增带快速文件搜索与能力入口卡片（**文件 / 变更 / 终端 / 搜索**，协作空间下含**成员 Bot**）的新标签页；Docked 模式下的代码/预览文件与独立终端均提升为平级标签页（彻底消除多层嵌套标签），协作空间内新建终端默认落在绑定的项目工作目录，关闭全部标签后自动保留一个新标签页，并新增顶栏面板宽度一键展开/还原按钮。
+- 支持从任意已完成回复分叉会话：可将对话截至任意正常完成的轮次复制到新会话而不改动原会话，保留 Agent、工作目录、worktree、Bot 与模型配置；子会话首轮自动注入历史上下文并在气泡与轮次标题中剥离多层注入标签，侧边栏展示「分叉 ·」标记并在分叉边界固定显示可回跳原会话的「分叉自 …」分隔条。
+- 侧边栏体验细节打磨：固定预留普通对话、AI Bot 与协作空间列表的滚动条轨道，彻底消除分组展开/收起时的页面横向抖动；将「展开全部 / 收起」优化为紧凑且水平垂直居中的无图标细字号控件；「未关联目录」分组前缀图标与普通文件夹分组保持一致。
+- Pi 适配器与协作空间错误透出：将 `pi-acp` 会话启动时的环境横幅折叠为单条提示通知，不再污染对话记录；在 Pi 静默返回空 `end_turn` 时从其会话文件恢复真实的模型报错，对其他 Agent 的静默空回复附带 stderr 尾部告警，并在协作空间运行中直接透出 Agent 错误而非被空轮次自动重试掩盖。
+
 ## 0.0.12
 
 ### English
