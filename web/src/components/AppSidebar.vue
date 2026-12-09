@@ -553,7 +553,7 @@ function renderProjectGroupLabel(group: string, info: { groupInfo: { data: unkno
   const canAdd = !isNoProject && !selecting.value;
 
   return h("div", { class: ["proj-group-head", { "has-add": canAdd }], title: fullPath }, [
-    lucideIcon(isNoProject ? "lucide:message-square" : "lucide:folder", 12, "proj-group-ic"),
+    lucideIcon("lucide:folder", 12, "proj-group-ic"),
     h("span", { class: "proj-group-name" }, displayName),
     h("span", { class: "proj-group-tail" }, [
       h("span", { class: "proj-group-count font-mono" }, String(count)),
@@ -844,8 +844,8 @@ function renderConvLabel(item: ConversationItemType, inBotGroup = false) {
   if (moreInfo["data-more-group"]) {
     const expanded = Boolean(moreInfo["data-more-expanded"]);
     const remaining = moreInfo["data-more-remaining"] ?? 0;
-    return h("span", { class: "xc-conv-more-label" }, [
-      lucideIcon(expanded ? "lucide:chevron-up" : "lucide:chevron-down", 11.5, "flex-none opacity-75"),
+    // Wrap text in a child element so antdv-next Typography.Text's getTextByNode does not unwrap the wrapper span.
+    return h("div", { class: "xc-conv-more-label" }, [
       h("span", expanded ? "收起" : `展开全部 (还有 ${remaining} 条)`),
     ]);
   }
@@ -1791,7 +1791,7 @@ async function confirmDeleteSpaceSession() {
       </div>
 
       <div
-        class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
+        class="xc-sidebar-scroll flex-1 min-h-0 px-2 pb-[10px]"
         :class="{ 'flex flex-col': !items.length }"
         @click.capture="onListClickCapture"
         @contextmenu="onListContextMenu"
@@ -1924,7 +1924,7 @@ async function confirmDeleteSpaceSession() {
       </div>
 
       <div
-        class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
+        class="xc-sidebar-scroll flex-1 min-h-0 px-2 pb-[10px]"
         :class="{ 'flex flex-col': filteredBots.length === 0 }"
         @click.capture="onListClickCapture"
         @contextmenu="onListContextMenu"
@@ -2013,22 +2013,14 @@ async function confirmDeleteSpaceSession() {
                   <button
                     v-if="!botSearch.trim() && botMetasOf(b.id).length > GROUP_PREVIEW_LIMIT"
                     type="button"
-                    class="xc-group-more-btn pl-[14px]"
+                    class="xc-group-more-btn"
                     @click.stop="toggleBotShowAll(b.id)"
                   >
-                    <Icon
-                      :icon="isBotShowAll(b.id) ? 'lucide:chevron-up' : 'lucide:chevron-down'"
-                      :width="11.5"
-                      :height="11.5"
-                      class="flex-none opacity-75"
-                    />
-                    <span>
-                      {{
-                        isBotShowAll(b.id)
-                          ? "收起"
-                          : `展开全部 (还有 ${botMetasOf(b.id).length - GROUP_PREVIEW_LIMIT} 条)`
-                      }}
-                    </span>
+                    {{
+                      isBotShowAll(b.id)
+                        ? "收起"
+                        : `展开全部 (还有 ${botMetasOf(b.id).length - GROUP_PREVIEW_LIMIT} 条)`
+                    }}
                   </button>
                 </template>
                 <button
@@ -2118,7 +2110,7 @@ async function confirmDeleteSpaceSession() {
       </div>
 
       <div
-        class="flex-1 min-h-0 overflow-y-auto px-2 pb-[10px]"
+        class="xc-sidebar-scroll flex-1 min-h-0 px-2 pb-[10px]"
         :class="{ 'flex flex-col': filteredSpaces.length === 0 }"
       >
         <div v-if="filteredSpaces.length > 0" class="flex flex-col gap-1.5">
@@ -2299,22 +2291,14 @@ async function confirmDeleteSpaceSession() {
                   <button
                     v-if="!spaceSearch.trim() && activeSpaceSessions(sp).length > GROUP_PREVIEW_LIMIT"
                     type="button"
-                    class="xc-group-more-btn pl-2.5"
+                    class="xc-group-more-btn"
                     @click.stop="toggleSpaceShowAll(sp.id)"
                   >
-                    <Icon
-                      :icon="isSpaceShowAll(sp.id) ? 'lucide:chevron-up' : 'lucide:chevron-down'"
-                      :width="11.5"
-                      :height="11.5"
-                      class="flex-none opacity-75"
-                    />
-                    <span>
-                      {{
-                        isSpaceShowAll(sp.id)
-                          ? "收起"
-                          : `展开全部 (还有 ${activeSpaceSessions(sp).length - GROUP_PREVIEW_LIMIT} 条)`
-                      }}
-                    </span>
+                    {{
+                      isSpaceShowAll(sp.id)
+                        ? "收起"
+                        : `展开全部 (还有 ${activeSpaceSessions(sp).length - GROUP_PREVIEW_LIMIT} 条)`
+                    }}
                   </button>
                 </template>
                 <button

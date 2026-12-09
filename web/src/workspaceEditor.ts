@@ -222,6 +222,8 @@ export const workspaceEditor = reactive({
   maximized: false,
   tabs: [] as EditorTab[],
   activePath: null as string | null,
+  /** Incremented every time openEditorFileLocal is called so docked panel tabs can re-activate even if activePath did not change. */
+  openSeq: 0,
   /** Mirrored state in the main desktop window when using the detached native OS window. */
   remoteCount: 0,
   remoteActivePath: null as string | null,
@@ -336,6 +338,7 @@ export function openEditorFileLocal(cwd: string, relPath: string, opts: OpenEdit
     }
     workspaceEditor.activePath = existing.path;
     workspaceEditor.open = true;
+    workspaceEditor.openSeq += 1;
     broadcastDetachedState();
     if (opts.reloadIfClean && !isTabDirty(existing) && !existing.loading) {
       void loadTabContent(existing);
@@ -373,6 +376,7 @@ export function openEditorFileLocal(cwd: string, relPath: string, opts: OpenEdit
 
   workspaceEditor.activePath = tab.path;
   workspaceEditor.open = true;
+  workspaceEditor.openSeq += 1;
   broadcastDetachedState();
   void loadTabContent(tab);
 }

@@ -83,6 +83,7 @@ type Sidebar = {
   visibleActiveSpaceSessions: (sp: Space) => SpaceSession[];
   toggleSpaceShowAll: (id: string) => void;
   renderConvLabel: (item: ConversationItemType, inBotGroup?: boolean) => any;
+  renderProjectGroupLabel: (group: string, info: { groupInfo: { data: unknown[] } }) => any;
 };
 const renderer = createRenderer<object, object>({
   patchProp() {}, insert() {}, remove() {}, createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
@@ -188,6 +189,38 @@ describe("fork marker", () => {
     store.metas[plain.id] = plain;
     const vm = mountSidebar();
     expect(forkMark(vm.renderConvLabel(item(plain)))).toBeUndefined();
+  });
+});
+
+describe("sidebar polish", () => {
+  it("renders expand-all and collapse labels as centered text without leading icons", () => {
+    const vm = mountSidebar();
+    const moreItem = {
+      key: "__proj_more__:/project",
+      "data-more-group": "/project",
+      "data-more-expanded": false,
+      "data-more-remaining": 2,
+    } as unknown as ConversationItemType;
+    const expanded = vm.renderConvLabel(moreItem);
+    expect(expanded.props.class).toBe("xc-conv-more-label");
+    expect(expanded.children).toHaveLength(1);
+    expect(expanded.children[0].type).toBe("span");
+    expect(expanded.children[0].children).toBe("展开全部 (还有 2 条)");
+
+    const collapseItem = { ...moreItem, "data-more-expanded": true } as unknown as ConversationItemType;
+    const collapsed = vm.renderConvLabel(collapseItem);
+    expect(collapsed.props.class).toBe("xc-conv-more-label");
+    expect(collapsed.children).toHaveLength(1);
+    expect(collapsed.children[0].type).toBe("span");
+    expect(collapsed.children[0].children).toBe("收起");
+  });
+
+  it("uses the same folder icon for unlinked directory and project directory groups", () => {
+    const vm = mountSidebar();
+    const noProj = vm.renderProjectGroupLabel("__no_project__", { groupInfo: { data: [] } });
+    const proj = vm.renderProjectGroupLabel("/project", { groupInfo: { data: [] } });
+    expect(noProj.children[0].props.icon).toBe("lucide:folder");
+    expect(proj.children[0].props.icon).toBe("lucide:folder");
   });
 });
 

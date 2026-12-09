@@ -22,6 +22,7 @@ import {
   workspaceEditor,
   type FileViewerMode,
 } from "./workspaceEditor";
+import { openSingletonTab, syncFileTabsWithEditor, workspaceTabs } from "./workspaceTabs";
 import { initNotifications, notifyNeedYou, notifySpaceNeedYou, notifySpaceRunDone, notifyTurnDone } from "./notify";
 import {
   findModelOption,
@@ -135,11 +136,8 @@ export const store = reactive({
     if (v === "changes" || v === "terminal" || v === "bots") return v;
     return "files";
   })(),
-  workspaceWidth: Math.min(1100, Math.max(220, Number(localStorage.getItem("x-chat.workspaceWidth.v2")) || 300)),
-  workspaceDockedWidth: Math.min(
-    1100,
-    Math.max(360, Number(localStorage.getItem("x-chat.workspaceDockedWidth.v2")) || 520),
-  ),
+  workspaceWidth: Math.min(1100, Math.max(260, Number(localStorage.getItem("x-chat.workspaceWidth.v3")) || 440)),
+  workspaceExpanded: localStorage.getItem("x-chat.workspaceExpanded") === "1",
   workspaceFileMode: "tree" as WorkspaceFileMode,
   /** In space mode, toggles the right Files pane between the working directory and space metadata directory. */
   spaceFileScope: "workspace" as "workspace" | "meta",
@@ -367,11 +365,11 @@ watch(
 );
 watch(
   () => store.workspaceWidth,
-  (v) => localStorage.setItem("x-chat.workspaceWidth.v2", String(Math.round(v))),
+  (v) => localStorage.setItem("x-chat.workspaceWidth.v3", String(Math.round(v))),
 );
 watch(
-  () => store.workspaceDockedWidth,
-  (v) => localStorage.setItem("x-chat.workspaceDockedWidth.v2", String(Math.round(v))),
+  () => store.workspaceExpanded,
+  (v) => localStorage.setItem("x-chat.workspaceExpanded", v ? "1" : "0"),
 );
 watch(
   () => store.currentCwd,
@@ -489,7 +487,13 @@ export async function setFileViewerMode(mode: FileViewerMode) {
   setEditorDisplayModeLocal(next);
   if (next === "docked" && workspaceEditor.tabs.length > 0 && workspaceEditor.open) {
     store.workspaceOpen = true;
-    store.workspaceTab = "files";
+    syncFileTabsWithEditor(
+      workspaceEditor.tabs.map((t) => t.path),
+      workspaceEditor.activePath,
+      { activateActive: true, replaceActiveNewTab: true },
+    );
+  } else if (next === "floating") {
+    syncFileTabsWithEditor([], null);
   }
   if (store.settings && store.settings.fileViewerMode !== next) {
     await saveSettings({ fileViewerMode: next }).catch(() => {});
@@ -511,8 +515,12 @@ export function openWorkspaceFile(target: string, cwd?: string): boolean {
   });
   if (editorDisplayMode.value === "docked") {
     store.workspaceOpen = true;
-    store.workspaceTab = "files";
-  } else if (store.workspaceOpen && store.workspaceTab === "files") {
+    syncFileTabsWithEditor(
+      workspaceEditor.tabs.map((t) => t.path),
+      workspaceEditor.activePath,
+      { activateActive: true, replaceActiveNewTab: true },
+    );
+  } else if (store.workspaceOpen && workspaceTabs.tabs.some((t) => t.id === workspaceTabs.activeId && t.kind === "files")) {
     store.workspaceReveal = { path: segments, seq: ++workspaceRevealSeq };
   }
   return true;
@@ -521,7 +529,7 @@ export function openWorkspaceFile(target: string, cwd?: string): boolean {
 /** Opens the right workspace panel to the Changes tab, optionally focusing a turn and file. */
 export function openWorkspaceChanges(turnId?: string, filePath?: string) {
   store.workspaceOpen = true;
-  store.workspaceTab = "changes";
+  openSingletonTab("changes");
   store.workspaceChangeTarget = {
     turnId: turnId ?? "",
     filePath,
@@ -534,16 +542,14 @@ export function revealWorkspaceFileInTree(relPath: string) {
   const segments = relPath.split("/").filter(Boolean);
   if (!segments.length) return;
   store.workspaceOpen = true;
-  store.workspaceTab = "files";
-  store.workspaceFileMode = "tree";
+  openSingletonTab("files");
   store.workspaceReveal = { path: segments, seq: ++workspaceRevealSeq };
 }
 
-/** Opens the right workspace panel directly into Content Search mode and focuses the query box. */
+/** Opens the right workspace panel directly into Content Search tab and focuses the query box. */
 export function openWorkspaceSearch() {
   store.workspaceOpen = true;
-  store.workspaceTab = "files";
-  store.workspaceFileMode = "search";
+  openSingletonTab("search");
   store.workspaceSearchFocusSeq++;
 }
 

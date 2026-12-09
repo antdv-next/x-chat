@@ -12,7 +12,7 @@ describe("iconify build-time subsets", () => {
     for (const id of [
       "plus",
       "folder",
-      "message-square",
+      "message-square-plus",
       "orbit",
       "crown",
       "archive-arrow-up",

@@ -415,6 +415,26 @@
   color: var(--text);
 }
 
+/* Reserve scrollbar space in sidebar lists so expanding/collapsing groups never shifts layout.
+   WebKit/WKWebView ignores scrollbar-gutter: stable when ::-webkit-scrollbar is customized,
+   so force overflow-y: scroll (track & thumb stay transparent until hover via base.css). */
+.xc-sidebar-scroll {
+  overflow-y: scroll;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+}
+@supports (scrollbar-color: auto) and (not selector(::-webkit-scrollbar)) {
+  .xc-sidebar-scroll {
+    --sidebar-scrollbar-thumb: transparent;
+    --sidebar-scrollbar-track: transparent;
+    scrollbar-width: thin;
+    scrollbar-color: var(--sidebar-scrollbar-thumb) var(--sidebar-scrollbar-track);
+  }
+  .xc-sidebar-scroll:hover {
+    --sidebar-scrollbar-thumb: var(--border-strong);
+  }
+}
+
 /* AppSidebar Conversations & Dropdown menu overrides */
 .xc-convs {
   background: transparent !important;
@@ -509,45 +529,66 @@
   padding: 7px 10px 7px 14px !important;
 }
 .xc-convs .antd-conversations-group-collapsible-list .antd-conversations-item.xc-conv-more-item {
+  height: 26px !important;
   min-height: 26px !important;
-  height: auto !important;
-  padding: 4px 10px 4px 14px !important;
-  margin-top: 1px;
+  padding: 0 10px !important;
+  margin: 2px 0 !important;
   border-radius: 7px;
-  color: var(--text-3);
+  justify-content: center;
+  color: var(--text-3) !important;
   background: transparent;
   border-color: transparent;
   box-shadow: none !important;
 }
 .xc-convs .antd-conversations-group-collapsible-list .antd-conversations-item.xc-conv-more-item:hover {
   background: var(--hover) !important;
-  color: var(--text-2);
+  color: var(--text-2) !important;
+}
+.xc-convs .antd-conversations-item.xc-conv-more-item .antd-conversations-label {
+  display: flex !important;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: inherit !important;
+  font-size: 11px !important;
+  font-weight: 450;
+  line-height: 1 !important;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
 }
 .xc-convs .xc-conv-more-label {
-  display: inline-flex;
+  display: flex;
+  width: 100%;
+  height: 100%;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
   font-size: 11px;
-  line-height: 16px;
+  font-weight: 450;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
   color: inherit;
 }
 .xc-group-more-btn {
   width: 100%;
   border: 0;
   background: transparent;
+  height: 26px;
   min-height: 26px;
-  padding-top: 4px;
-  padding-bottom: 4px;
-  padding-right: 10px;
-  margin-top: 1px;
+  padding: 0 10px;
+  margin: 2px 0;
   border-radius: 7px;
   display: flex;
   align-items: center;
-  gap: 5px;
+  justify-content: center;
   font-size: 11px;
-  line-height: 16px;
+  font-weight: 450;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  font-variant-numeric: tabular-nums;
   color: var(--text-3);
-  text-align: left;
+  text-align: center;
   cursor: pointer;
   transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
 }
@@ -896,6 +937,36 @@
   padding: 6px !important;
 }
 .xc-ws-tree .ant-tree-list-holder,
+/* WorkspacePanel unified multi-tab strip & New Tab launcher */
+.xc-ws-tabstrip {
+  scrollbar-width: none;
+  scroll-snap-type: inline proximity;
+}
+.xc-ws-tabstrip::-webkit-scrollbar {
+  display: none;
+}
+.xc-ws-tab {
+  scroll-snap-align: start;
+}
+.xc-ws-newtab {
+  container-type: inline-size;
+}
+.xc-ws-launcher-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@container (min-width: 390px) {
+  .xc-ws-launcher-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@container (min-width: 500px) {
+  .xc-ws-launcher-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
 .xc-ws-tree .ant-tree-list-holder-inner {
   width: 100%;
 }

@@ -50,10 +50,14 @@ const props = withDefaults(
     standalone?: boolean;
     /** When true, renders docked inline inside the right WorkspacePanel instead of floating. */
     docked?: boolean;
+    /** When true, omits the internal editor tab strip (used when WorkspacePanel renders unified top-level tabs). */
+    hideTabBar?: boolean;
+    /** In docked unified-tab mode, indicates whether this editor pane is currently visible/active. */
+    active?: boolean;
     /** In docked mode, whether the adjacent explorer/search sidebar is collapsed. */
     explorerCollapsed?: boolean;
   }>(),
-  { standalone: false, docked: false, explorerCollapsed: false },
+  { standalone: false, docked: false, hideTabBar: false, active: true, explorerCollapsed: false },
 );
 
 const emit = defineEmits<{
@@ -606,6 +610,7 @@ function onKeydown(e: KeyboardEvent) {
     }
   }
   if (!props.standalone && !workspaceEditor.open) return;
+  if (props.docked && !props.active) return;
   const mod = navigator.platform.includes("Mac") ? e.metaKey : e.ctrlKey;
   const key = e.key.toLowerCase();
   if (mod && key === "s" && activeDirty.value) {
@@ -669,6 +674,7 @@ onBeforeUnmount(() => {
 
       <!-- Top Tab Bar -->
       <header
+        v-if="!props.hideTabBar"
         class="xc-float-tabbar flex-none h-[38px] flex items-stretch border-0 border-b border-solid border-line bg-surface-2 select-none"
         :class="
           props.standalone

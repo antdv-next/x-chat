@@ -1,10 +1,9 @@
 <script setup lang="ts">
 import {
+  AimOutlined,
   CheckOutlined,
   CloseOutlined,
-  CodeOutlined,
   DeleteOutlined,
-  DiffOutlined,
   DownOutlined,
   EditOutlined,
   ExportOutlined,
@@ -14,34 +13,58 @@ import {
   FolderOpenOutlined,
   FolderOutlined,
   LinkOutlined,
-  PlusOutlined,
+  PushpinOutlined,
   ReloadOutlined,
-  RobotOutlined,
   SearchOutlined,
 } from "@antdv-next/icons";
+import { Icon, addCollection, type IconifyJSON } from "@iconify/vue";
+import rawLucide from "virtual:iconify-lucide";
 import { App, Dropdown, Input, Modal, Spin, Tooltip, Tree, message } from "antdv-next";
 import { computed, defineAsyncComponent, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { VNodeChild } from "vue";
 import { api, inApp } from "../api";
 import { defineSkeletonAsyncComponent } from "../asyncComponent";
 import { renderFileIcon } from "../fileIcons";
-import { activeSpace, fileViewerMode, store } from "../store";
+import { activeSpace, fileViewerMode, revealWorkspaceFileInTree, store } from "../store";
 import type { WorkspaceNode } from "../types";
 import {
   hasDirtyTabUnder,
+  isTabDirty,
   onEditorFileSaved,
   openEditorFile,
+  pinEditorTab,
   reloadActiveCleanTab,
+  removeEditorTab,
+  removeEditorTabs,
+  setActiveEditorTab,
   syncEditorCwd,
   syncEditorDelete,
   syncEditorRename,
   useNativeEditorWindow,
   workspaceEditor,
+  type EditorTab,
 } from "../workspaceEditor";
+import {
+  closeAllPanelTabs,
+  closePanelTab,
+  closePanelTabs,
+  openNewTab,
+  openSingletonTab,
+  openTerminalTab,
+  selectPanelTab,
+  syncFileTabsWithEditor,
+  updateTerminalTabMeta,
+  workspaceTabs,
+  type SingletonPanelTabKind,
+  type WorkspacePanelTab,
+} from "../workspaceTabs";
+import WorkspaceNewTab from "./WorkspaceNewTab.vue";
+
+addCollection(rawLucide as unknown as IconifyJSON);
 
 const FloatingCodeWindow = defineAsyncComponent(() => import("./FloatingCodeWindow.vue"));
+const SingleTerminalPane = defineSkeletonAsyncComponent(() => import("./SingleTerminalPane.vue"), "panel");
 const SpaceBotList = defineSkeletonAsyncComponent(() => import("./SpaceBotList.vue"), "panel");
-const TerminalPane = defineSkeletonAsyncComponent(() => import("./TerminalPane.vue"), "panel");
 const WorkspaceChangesPane = defineSkeletonAsyncComponent(() => import("./WorkspaceChangesPane.vue"), "panel");
 const WorkspaceSearchPane = defineSkeletonAsyncComponent(() => import("./WorkspaceSearchPane.vue"), "panel");
 
@@ -63,7 +86,7 @@ const props = defineProps<{
 const emit = defineEmits<{ close: [] }>();
 
 const { modal } = App.useApp();
-const termPaneRef = ref<{ createTerminal: () => Promise<void> } | null>(null);
+const tabStripRef = ref<HTMLElement | null>(null);
 const treeContainerRef = ref<HTMLElement | null>(null);
 const tree = ref<WorkspaceNode[]>([]);
 const loadingTree = ref(false);
@@ -72,54 +95,89 @@ const filterText = ref("");
 const selectedKeys = ref<string[]>([]);
 const expandedKeys = ref<string[]>([]);
 
+const isDockedMode = computed(() => fileViewerMode.value === "docked");
 const activeEditorPath = computed(() =>
   useNativeEditorWindow.value ? workspaceEditor.remoteActivePath : workspaceEditor.activePath,
 );
 
-const isDockedMode = computed(() => fileViewerMode.value === "docked");
-const showDockedEditor = computed(
-  () => isDockedMode.value && store.workspaceTab === "files" && workspaceEditor.open && workspaceEditor.tabs.length > 0,
+const visibleTabs = computed<WorkspacePanelTab[]>(() =>
+  workspaceTabs.tabs.filter((t) => t.kind !== "bots" || store.navMode === "space"),
 );
-const isDockedSplit = showDockedEditor;
 
-/** In docked split mode, allows collapsing/resizing the left Explorer/Search pane alongside the code editor. */
-const dockedExplorerCollapsed = ref(false);
-const dockedExplorerWidth = ref(
-  Math.min(320, Math.max(144, Number(localStorage.getItem("x-chat.dockedExplorerWidth.v2")) || 180)),
+const activeTab = computed<WorkspacePanelTab | null>(
+  () => visibleTabs.value.find((t) => t.id === workspaceTabs.activeId) ?? visibleTabs.value[0] ?? null,
 );
-const effectiveDockedExplorerWidth = computed(() => {
-  const maxW = Math.min(320, Math.max(144, Math.floor(effectiveWidth.value * 0.44)));
-  return Math.min(dockedExplorerWidth.value, maxW);
-});
-const resizingExplorer = ref(false);
-let explorerStartX = 0;
-let explorerStartW = 0;
 
-function onExplorerResizeStart(e: PointerEvent) {
-  e.preventDefault();
-  resizingExplorer.value = true;
-  explorerStartX = e.clientX;
-  explorerStartW = effectiveDockedExplorerWidth.value;
-  window.addEventListener("pointermove", onExplorerResizeMove);
-  window.addEventListener("pointerup", onExplorerResizeEnd);
-}
+const terminalTabs = computed<WorkspacePanelTab[]>(() =>
+  workspaceTabs.tabs.filter((t) => t.kind === "terminal"),
+);
 
-function onExplorerResizeMove(e: PointerEvent) {
-  const delta = e.clientX - explorerStartX;
-  const maxW = Math.min(320, Math.max(144, Math.floor(effectiveWidth.value * 0.44)));
-  dockedExplorerWidth.value = Math.min(maxW, Math.max(144, Math.round(explorerStartW + delta)));
-}
+const hasFilesTab = computed(() => workspaceTabs.tabs.some((t) => t.kind === "files"));
+const hasSearchTab = computed(() => workspaceTabs.tabs.some((t) => t.kind === "search"));
+const hasChangesTab = computed(() => workspaceTabs.tabs.some((t) => t.kind === "changes"));
+const hasBotsTab = computed(() => store.navMode === "space" && workspaceTabs.tabs.some((t) => t.kind === "bots"));
 
-function onExplorerResizeEnd() {
-  resizingExplorer.value = false;
-  window.removeEventListener("pointermove", onExplorerResizeMove);
-  window.removeEventListener("pointerup", onExplorerResizeEnd);
-  try {
-    localStorage.setItem("x-chat.dockedExplorerWidth.v2", String(dockedExplorerWidth.value));
-  } catch {
-    /* ignore quota errors */
-  }
-}
+// When leaving space mode while the Bots tab is active, switch to another visible tab.
+watch(
+  () => store.navMode,
+  (mode) => {
+    if (mode !== "space") {
+      const cur = workspaceTabs.tabs.find((t) => t.id === workspaceTabs.activeId);
+      if (cur?.kind === "bots") {
+        const fallback = visibleTabs.value[0];
+        if (fallback) selectPanelTab(fallback.id);
+        else openNewTab();
+      }
+    }
+  },
+);
+
+// Sync docked editor tabs into unified top-level panel tabs.
+let lastSeenEditorOpenSeq = workspaceEditor.openSeq;
+watch(
+  () => [
+    isDockedMode.value,
+    workspaceEditor.tabs.map((t) => t.path).join("\0"),
+    workspaceEditor.activePath,
+    workspaceEditor.openSeq,
+  ] as const,
+  ([docked, , edActivePath, openSeq]) => {
+    const triggeredByOpen = openSeq !== lastSeenEditorOpenSeq;
+    lastSeenEditorOpenSeq = openSeq;
+    if (!docked) {
+      syncFileTabsWithEditor([], null);
+      return;
+    }
+    syncFileTabsWithEditor(
+      workspaceEditor.tabs.map((t) => t.path),
+      edActivePath,
+      {
+        activateActive: triggeredByOpen,
+        replaceActiveNewTab: triggeredByOpen,
+      },
+    );
+  },
+  { immediate: true },
+);
+
+// When active panel tab becomes a file tab, keep workspaceEditor.activePath in sync.
+watch(
+  activeTab,
+  async (tab) => {
+    if (tab?.kind === "file" && tab.filePath && isDockedMode.value) {
+      if (workspaceEditor.activePath !== tab.filePath || !workspaceEditor.open) {
+        setActiveEditorTab(tab.filePath);
+      }
+    }
+    if (!tab) return;
+    await nextTick();
+    const strip = tabStripRef.value;
+    if (!strip) return;
+    const el = strip.querySelector<HTMLElement>(`[data-ws-tab-id="${CSS.escape(tab.id)}"]`);
+    el?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  },
+  { immediate: true },
+);
 
 watch(activeEditorPath, (activePath) => {
   if (activePath) {
@@ -127,6 +185,299 @@ watch(activeEditorPath, (activePath) => {
   }
 });
 
+// Tab display helpers
+function basename(p: string): string {
+  return p.split("/").pop() || p;
+}
+
+function parentHint(p: string): string {
+  const idx = p.lastIndexOf("/");
+  if (idx < 0) return "";
+  const dir = p.slice(0, idx);
+  const segs = dir.split("/");
+  return segs.length > 2 ? `…/${segs.slice(-2).join("/")}` : dir;
+}
+
+const editorTabByPath = computed(() => {
+  const map = new Map<string, EditorTab>();
+  for (const t of workspaceEditor.tabs) map.set(t.path, t);
+  return map;
+});
+
+const duplicateFileNames = computed(() => {
+  const counts = new Map<string, number>();
+  for (const t of workspaceTabs.tabs) {
+    if (t.kind !== "file" || !t.filePath) continue;
+    const b = basename(t.filePath);
+    counts.set(b, (counts.get(b) ?? 0) + 1);
+  }
+  const dups = new Set<string>();
+  for (const [name, c] of counts) {
+    if (c > 1) dups.add(name);
+  }
+  return dups;
+});
+
+const terminalDisplayTitles = computed(() => {
+  const counts = new Map<string, number>();
+  const labels = new Map<string, string>();
+  for (const t of terminalTabs.value) {
+    const base = t.termTitle || "终端";
+    const n = (counts.get(base) ?? 0) + 1;
+    counts.set(base, n);
+    labels.set(t.id, n === 1 ? base : `${base} ${n}`);
+  }
+  return labels;
+});
+
+function panelTabLabel(tab: WorkspacePanelTab): string {
+  switch (tab.kind) {
+    case "new":
+      return "新标签页";
+    case "files":
+      return "文件";
+    case "search":
+      return "搜索";
+    case "changes":
+      return "变更";
+    case "bots":
+      return "成员 Bot";
+    case "terminal":
+      return terminalDisplayTitles.value.get(tab.id) || tab.termTitle || "终端";
+    case "file":
+      return tab.filePath ? basename(tab.filePath) : "文件";
+  }
+}
+
+function panelTabTitleAttr(tab: WorkspacePanelTab): string {
+  if (tab.kind === "file" && tab.filePath) {
+    const ed = editorTabByPath.value.get(tab.filePath);
+    return ed?.preview ? `${tab.filePath}（预览标签，双击固定）` : tab.filePath;
+  }
+  if (tab.kind === "terminal") {
+    const dir = tab.termCwd || props.cwd;
+    return tab.termShell ? `${dir} (${tab.termShell})` : dir || "终端";
+  }
+  return panelTabLabel(tab);
+}
+
+function isFilePanelTabDirty(tab: WorkspacePanelTab): boolean {
+  if (tab.kind !== "file" || !tab.filePath) return false;
+  return isTabDirty(editorTabByPath.value.get(tab.filePath));
+}
+
+function isFilePanelTabPreview(tab: WorkspacePanelTab): boolean {
+  if (tab.kind !== "file" || !tab.filePath) return false;
+  return Boolean(editorTabByPath.value.get(tab.filePath)?.preview);
+}
+
+function onTabClick(tab: WorkspacePanelTab) {
+  selectPanelTab(tab.id);
+}
+
+function onTabDblClick(tab: WorkspacePanelTab) {
+  if (tab.kind === "file" && tab.filePath) {
+    pinEditorTab(tab.filePath);
+  }
+}
+
+function onTabKeydown(e: KeyboardEvent, idx: number) {
+  const list = visibleTabs.value;
+  if (!list.length) return;
+  let nextIdx = -1;
+  if (e.key === "ArrowRight") nextIdx = (idx + 1) % list.length;
+  else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + list.length) % list.length;
+  else if (e.key === "Home") nextIdx = 0;
+  else if (e.key === "End") nextIdx = list.length - 1;
+  if (nextIdx < 0) return;
+  e.preventDefault();
+  const next = list[nextIdx];
+  selectPanelTab(next.id);
+  void nextTick(() => {
+    const el = tabStripRef.value?.querySelector<HTMLElement>(`[data-ws-tab-id="${CSS.escape(next.id)}"]`);
+    el?.focus();
+  });
+}
+
+function onTabStripWheel(e: WheelEvent) {
+  const strip = tabStripRef.value;
+  if (!strip || strip.scrollWidth <= strip.clientWidth) return;
+  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+    e.preventDefault();
+    strip.scrollLeft += e.deltaY;
+  }
+}
+
+function commitCloseTabs(tabsToClose: WorkspacePanelTab[]) {
+  if (!tabsToClose.length) return;
+  const filePaths = tabsToClose
+    .filter((t) => t.kind === "file" && t.filePath)
+    .map((t) => t.filePath!);
+  if (filePaths.length) {
+    removeEditorTabs(filePaths);
+  }
+  closePanelTabs(tabsToClose.map((t) => t.id));
+}
+
+function requestCloseTab(tab: WorkspacePanelTab) {
+  if (tab.kind === "file" && tab.filePath) {
+    const ed = editorTabByPath.value.get(tab.filePath);
+    if (ed && isTabDirty(ed)) {
+      modal.confirm({
+        centered: true,
+        title: "放弃未保存的更改？",
+        content: `文件「${basename(tab.filePath)}」有未保存的编辑，关闭将丢失这些更改。`,
+        okText: "放弃并关闭",
+        cancelText: "继续编辑",
+        okButtonProps: { danger: true },
+        onOk: () => {
+          removeEditorTab(tab.filePath!);
+          closePanelTab(tab.id);
+        },
+      });
+      return;
+    }
+    removeEditorTab(tab.filePath);
+  }
+  closePanelTab(tab.id);
+}
+
+function requestCloseTabsBatch(tabsToClose: WorkspacePanelTab[], title: string, content: string) {
+  if (!tabsToClose.length) return;
+  const dirtyCount = tabsToClose.filter((t) => isFilePanelTabDirty(t)).length;
+  if (dirtyCount === 0) {
+    commitCloseTabs(tabsToClose);
+    return;
+  }
+  modal.confirm({
+    centered: true,
+    title,
+    content,
+    okText: "放弃更改并关闭",
+    cancelText: "取消",
+    okButtonProps: { danger: true },
+    onOk: () => commitCloseTabs(tabsToClose),
+  });
+}
+
+function requestCloseAllTabs() {
+  const dirtyCount = visibleTabs.value.filter((t) => isFilePanelTabDirty(t)).length;
+  if (dirtyCount === 0) {
+    const filePaths = visibleTabs.value.filter((t) => t.kind === "file" && t.filePath).map((t) => t.filePath!);
+    if (filePaths.length) removeEditorTabs(filePaths);
+    closeAllPanelTabs();
+    return;
+  }
+  modal.confirm({
+    centered: true,
+    title: "关闭所有标签页？",
+    content: `当前有 ${dirtyCount} 个文件存在未保存的更改，关闭将丢弃这些编辑。`,
+    okText: "全部关闭",
+    cancelText: "取消",
+    okButtonProps: { danger: true },
+    onOk: () => {
+      const filePaths = visibleTabs.value.filter((t) => t.kind === "file" && t.filePath).map((t) => t.filePath!);
+      if (filePaths.length) removeEditorTabs(filePaths);
+      closeAllPanelTabs();
+    },
+  });
+}
+
+// Tab context menu
+const tabCtx = ref<{ open: boolean; x: number; y: number; tabId: string }>({
+  open: false,
+  x: 0,
+  y: 0,
+  tabId: "",
+});
+const tabCtxTarget = computed(() => visibleTabs.value.find((t) => t.id === tabCtx.value.tabId) ?? null);
+const tabCtxIndex = computed(() => visibleTabs.value.findIndex((t) => t.id === tabCtx.value.tabId));
+
+function closeTabCtx() {
+  if (tabCtx.value.open) tabCtx.value.open = false;
+}
+
+function onTabContextMenu(tab: WorkspacePanelTab, e: MouseEvent) {
+  if (e.shiftKey) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const menuW = 168;
+  const menuH = tab.kind === "file" ? 264 : 180;
+  tabCtx.value = {
+    open: true,
+    x: Math.max(8, Math.min(e.clientX, window.innerWidth - menuW - 8)),
+    y: Math.max(8, Math.min(e.clientY, window.innerHeight - menuH - 8)),
+    tabId: tab.id,
+  };
+}
+
+async function onTabCtxAction(
+  action: "pin" | "close" | "closeOthers" | "closeRight" | "closeAll" | "copyPath" | "reveal",
+) {
+  const target = tabCtxTarget.value;
+  const idx = tabCtxIndex.value;
+  closeTabCtx();
+  if (!target) return;
+
+  if (action === "pin" && target.kind === "file" && target.filePath) {
+    pinEditorTab(target.filePath);
+    return;
+  }
+  if (action === "close") {
+    requestCloseTab(target);
+    return;
+  }
+  if (action === "closeOthers") {
+    const others = visibleTabs.value.filter((t) => t.id !== target.id);
+    requestCloseTabsBatch(others, "关闭其他标签页？", "部分其他文件标签包含未保存的更改，确定放弃并关闭吗？");
+    return;
+  }
+  if (action === "closeRight") {
+    if (idx < 0) return;
+    const right = visibleTabs.value.slice(idx + 1);
+    requestCloseTabsBatch(right, "关闭右侧标签页？", "右侧部分文件标签包含未保存的更改，确定放弃并关闭吗？");
+    return;
+  }
+  if (action === "closeAll") {
+    requestCloseAllTabs();
+    return;
+  }
+  if (action === "copyPath" && target.kind === "file" && target.filePath) {
+    try {
+      await navigator.clipboard.writeText(target.filePath);
+      message.success("已复制相对路径");
+    } catch {
+      message.error("复制失败");
+    }
+    return;
+  }
+  if (action === "reveal" && target.kind === "file" && target.filePath) {
+    revealWorkspaceFileInTree(target.filePath);
+  }
+}
+
+// New Tab Launcher handlers
+function onLauncherOpenTool(kind: SingletonPanelTabKind) {
+  const cur = activeTab.value;
+  openSingletonTab(kind, cur?.kind === "new" ? cur.id : undefined);
+  if (kind === "search") {
+    store.workspaceSearchFocusSeq += 1;
+  }
+}
+
+function onLauncherOpenTerminal() {
+  const cur = activeTab.value;
+  // props.cwd is activeWorkspaceCwd: in Space mode, it resolves to sp.cwd (bound project dir) first,
+  // falling back to sp.workspaceDir / sp.dir when unbound.
+  openTerminalTab(props.cwd, cur?.kind === "new" ? cur.id : undefined);
+}
+
+function onLauncherOpenFile(relPath: string) {
+  if (!filesCwd.value || !relPath) return;
+  openEditorFile(filesCwd.value, relPath, { pin: true });
+}
+
+// Space file scope (workspace vs meta directory)
 const SPACE_META_HIDDEN = new Set(["sessions", "sessions.json", "transcript.json", "state.json", "workspace"]);
 
 const canSwitchSpaceScope = computed(() => store.navMode === "space" && Boolean(activeSpace.value?.dir));
@@ -176,18 +527,27 @@ const spaceScopeMenu = computed(() => {
   };
 });
 
+// Panel width & expand toggle
 const viewportWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1200);
 const availableMainWidth = computed(() => Math.max(320, viewportWidth.value - (store.sidebarCollapsed ? 0 : 262)));
 const maxWorkspaceWidth = computed(() => {
   const avail = availableMainWidth.value;
-  const minChat = Math.min(320, Math.floor(avail * 0.36));
-  return Math.max(220, avail - minChat);
+  const minChat = Math.min(320, Math.floor(avail * 0.34));
+  return Math.max(260, avail - minChat);
 });
+const expandedWidth = computed(() =>
+  Math.min(maxWorkspaceWidth.value, Math.max(540, Math.round(availableMainWidth.value * 0.62))),
+);
 const effectiveWidth = computed(() => {
-  const desired = isDockedSplit.value ? store.workspaceDockedWidth : store.workspaceWidth;
+  const desired = store.workspaceExpanded ? expandedWidth.value : store.workspaceWidth;
   return Math.min(desired, maxWorkspaceWidth.value);
 });
 
+function toggleExpandPanel() {
+  store.workspaceExpanded = !store.workspaceExpanded;
+}
+
+// File tree logic
 function filterNodes(nodes: WorkspaceNode[], q: string): WorkspaceNode[] {
   const out: WorkspaceNode[] = [];
   for (const n of nodes) {
@@ -351,8 +711,8 @@ watch(
 );
 
 watch(
-  () => [props.open, filesCwd.value, store.workspaceTab] as const,
-  ([open, cwd, tab], prev) => {
+  () => [props.open, filesCwd.value, activeTab.value?.kind] as const,
+  ([open, cwd, tabKind], prev) => {
     const cwdChanged = prev && prev[1] !== cwd;
     if (cwdChanged) {
       closeFileCtx();
@@ -362,7 +722,7 @@ watch(
       filterText.value = "";
       tree.value = [];
     }
-    if (open && tab === "files" && (cwdChanged || tree.value.length === 0)) {
+    if (open && (tabKind === "files" || tabKind === "new") && (cwdChanged || tree.value.length === 0)) {
       void loadTree();
     }
   },
@@ -503,7 +863,6 @@ async function submitEntryModal() {
       return;
     }
 
-    // Rename
     const oldRel = m.targetRelPath;
     if (hasDirtyTabUnder(oldRel)) {
       message.warning("请先保存已打开文件的更改再重命名");
@@ -600,8 +959,11 @@ function onTreeContextMenu(e: MouseEvent) {
   };
 }
 
-function onFileCtxKeydown(e: KeyboardEvent) {
-  if (e.key === "Escape") closeFileCtx();
+function onGlobalKeydown(e: KeyboardEvent) {
+  if (e.key === "Escape") {
+    closeFileCtx();
+    closeTabCtx();
+  }
 }
 
 async function onFileCtxAction(action: FileCtxAction) {
@@ -670,12 +1032,7 @@ async function onFileCtxAction(action: FileCtxAction) {
   }
 }
 
-async function onNewTerminal() {
-  store.workspaceTab = "terminal";
-  await termPaneRef.value?.createTerminal();
-}
-
-// Only animate width/opacity during explicit open/close or compact<->split toggles — never while dragging or resizing window.
+// Smooth open/close & expand width animations (disabled during manual drag-resize)
 const animating = ref(false);
 const openCloseAnimating = ref(false);
 let animTimer: ReturnType<typeof setTimeout> | null = null;
@@ -697,10 +1054,13 @@ watch(
   () => triggerWidthAnimation(true),
 );
 
-watch(isDockedSplit, () => {
-  if (!props.open) return;
-  triggerWidthAnimation(false);
-});
+watch(
+  () => store.workspaceExpanded,
+  () => {
+    if (!props.open) return;
+    triggerWidthAnimation(false);
+  },
+);
 
 // Drag-to-resize left edge
 const resizing = ref(false);
@@ -718,6 +1078,10 @@ function onResizeStart(e: PointerEvent) {
   resizing.value = true;
   startX = e.clientX;
   startW = effectiveWidth.value;
+  if (store.workspaceExpanded) {
+    store.workspaceWidth = startW;
+    store.workspaceExpanded = false;
+  }
   window.addEventListener("pointermove", onResizeMove);
   window.addEventListener("pointerup", onResizeEnd);
 }
@@ -725,13 +1089,8 @@ function onResizeStart(e: PointerEvent) {
 function onResizeMove(e: PointerEvent) {
   const delta = startX - e.clientX;
   const maxW = Math.min(1100, maxWorkspaceWidth.value);
-  const minW = Math.min(isDockedSplit.value ? 360 : 220, maxW);
-  const next = Math.min(maxW, Math.max(minW, startW + delta));
-  if (isDockedSplit.value) {
-    store.workspaceDockedWidth = next;
-  } else {
-    store.workspaceWidth = next;
-  }
+  const minW = Math.min(260, maxW);
+  store.workspaceWidth = Math.min(maxW, Math.max(minW, startW + delta));
 }
 
 function onResizeEnd() {
@@ -744,15 +1103,20 @@ function onWindowResize() {
   viewportWidth.value = window.innerWidth;
 }
 
+function closeAllMenus() {
+  closeFileCtx();
+  closeTabCtx();
+}
+
 let unsubSaved: (() => void) | null = null;
 
 onMounted(() => {
   window.addEventListener("resize", onWindowResize);
-  window.addEventListener("pointerdown", closeFileCtx);
-  window.addEventListener("blur", closeFileCtx);
-  window.addEventListener("keydown", onFileCtxKeydown);
+  window.addEventListener("pointerdown", closeAllMenus);
+  window.addEventListener("blur", closeAllMenus);
+  window.addEventListener("keydown", onGlobalKeydown);
   unsubSaved = onEditorFileSaved((savedCwd) => {
-    if (savedCwd === filesCwd.value && props.open && store.workspaceTab === "files") {
+    if (savedCwd === filesCwd.value && props.open && hasFilesTab.value) {
       void loadTree();
     }
   });
@@ -764,11 +1128,9 @@ onBeforeUnmount(() => {
   window.removeEventListener("resize", onWindowResize);
   window.removeEventListener("pointermove", onResizeMove);
   window.removeEventListener("pointerup", onResizeEnd);
-  window.removeEventListener("pointermove", onExplorerResizeMove);
-  window.removeEventListener("pointerup", onExplorerResizeEnd);
-  window.removeEventListener("pointerdown", closeFileCtx);
-  window.removeEventListener("blur", closeFileCtx);
-  window.removeEventListener("keydown", onFileCtxKeydown);
+  window.removeEventListener("pointerdown", closeAllMenus);
+  window.removeEventListener("blur", closeAllMenus);
+  window.removeEventListener("keydown", onGlobalKeydown);
 });
 
 async function refreshFiles() {
@@ -810,111 +1172,188 @@ async function refreshFiles() {
         />
       </div>
 
-      <header class="flex-none h-titlebar flex items-center justify-between gap-1.5 pl-3 pr-2 border-0 border-b border-solid border-line">
-        <div class="inline-flex items-stretch gap-2.5 h-full flex-none" role="tablist" aria-label="工作区视图">
-          <button
-            v-if="store.navMode === 'space'"
-            type="button"
-            role="tab"
-            class="relative inline-flex items-center gap-1 h-full px-[2px] border-0 bg-transparent text-[12px] whitespace-nowrap cursor-pointer transition-colors duration-160 ease-xc"
-            :class="store.workspaceTab === 'bots' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
-            :aria-selected="store.workspaceTab === 'bots'"
-            @click="store.workspaceTab = 'bots'"
+      <!-- Unified Browser-style Multi-Tab Header -->
+      <header class="flex-none h-titlebar flex items-center gap-1.5 px-2 border-0 border-b border-solid border-line select-none">
+        <div class="flex-1 min-w-0 flex items-center gap-1">
+          <div
+            ref="tabStripRef"
+            class="xc-ws-tabstrip flex items-center gap-1 min-w-0 overflow-x-auto overflow-y-hidden"
+            role="tablist"
+            aria-label="工作区标签页"
+            @wheel="onTabStripWheel"
           >
-            <RobotOutlined />
-            <span>Bot</span>
-            <span
-              class="absolute left-0 right-0 -bottom-[1px] h-[2px] rounded-t-[2px] bg-ink transition-all duration-160 ease-xc"
-              :class="store.workspaceTab === 'bots' ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-50'"
-            />
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="relative inline-flex items-center gap-1 h-full px-[2px] border-0 bg-transparent text-[12px] whitespace-nowrap cursor-pointer transition-colors duration-160 ease-xc"
-            :class="store.workspaceTab === 'files' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
-            :aria-selected="store.workspaceTab === 'files'"
-            @click="store.workspaceTab = 'files'"
-          >
-            <FolderOutlined />
-            <span>文件</span>
-            <span
-              class="absolute left-0 right-0 -bottom-[1px] h-[2px] rounded-t-[2px] bg-ink transition-all duration-160 ease-xc"
-              :class="store.workspaceTab === 'files' ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-50'"
-            />
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="relative inline-flex items-center gap-1 h-full px-[2px] border-0 bg-transparent text-[12px] whitespace-nowrap cursor-pointer transition-colors duration-160 ease-xc"
-            :class="store.workspaceTab === 'changes' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
-            :aria-selected="store.workspaceTab === 'changes'"
-            @click="store.workspaceTab = 'changes'"
-          >
-            <DiffOutlined />
-            <span>变更</span>
-            <span
-              class="absolute left-0 right-0 -bottom-[1px] h-[2px] rounded-t-[2px] bg-ink transition-all duration-160 ease-xc"
-              :class="store.workspaceTab === 'changes' ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-50'"
-            />
-          </button>
-          <button
-            type="button"
-            role="tab"
-            class="relative inline-flex items-center gap-1 h-full px-[2px] border-0 bg-transparent text-[12px] whitespace-nowrap cursor-pointer transition-colors duration-160 ease-xc"
-            :class="store.workspaceTab === 'terminal' ? 'text-ink fw-580' : 'text-ink-3 font-medium hover:text-ink-2'"
-            :aria-selected="store.workspaceTab === 'terminal'"
-            @click="store.workspaceTab = 'terminal'"
-          >
-            <CodeOutlined />
-            <span>终端</span>
-            <span
-              class="absolute left-0 right-0 -bottom-[1px] h-[2px] rounded-t-[2px] bg-ink transition-all duration-160 ease-xc"
-              :class="store.workspaceTab === 'terminal' ? 'opacity-100 scale-x-100' : 'opacity-0 scale-x-50'"
-            />
-          </button>
-        </div>
+            <div
+              v-for="(tab, idx) in visibleTabs"
+              :key="tab.id"
+              :data-ws-tab-id="tab.id"
+              role="tab"
+              :tabindex="tab.id === activeTab?.id ? 0 : -1"
+              :aria-selected="tab.id === activeTab?.id"
+              class="xc-ws-tab group/wtab flex-none max-w-[196px] h-[30px] pl-2.5 pr-1.5 rounded-[9px] border border-solid inline-flex items-center gap-1.5 text-[12px] cursor-pointer transition-colors duration-130"
+              :class="
+                tab.id === activeTab?.id
+                  ? 'is-active bg-surface border-line text-ink font-medium shadow-card'
+                  : 'bg-transparent border-transparent text-ink-3 hover:bg-hover hover:text-ink-2'
+              "
+              :title="panelTabTitleAttr(tab)"
+              @click="onTabClick(tab)"
+              @dblclick.stop="onTabDblClick(tab)"
+              @keydown="onTabKeydown($event, idx)"
+              @auxclick.middle.prevent.stop="requestCloseTab(tab)"
+              @contextmenu="onTabContextMenu(tab, $event)"
+            >
+              <!-- Tab Leading Icon -->
+              <template v-if="tab.kind === 'file' && tab.filePath">
+                <component :is="renderFileIcon(tab.filePath, false, false, 14)" class="flex-none" />
+              </template>
+              <template v-else-if="tab.kind === 'terminal'">
+                <span
+                  class="w-[6px] h-[6px] rounded-full flex-none"
+                  :class="tab.termExited ? 'bg-ink-3 opacity-60' : 'bg-ok'"
+                />
+                <Icon icon="lucide:square-terminal" :width="13.5" :height="13.5" class="flex-none opacity-80" />
+              </template>
+              <Icon
+                v-else-if="tab.kind === 'files'"
+                icon="lucide:folder"
+                :width="13.5"
+                :height="13.5"
+                class="flex-none opacity-80"
+              />
+              <Icon
+                v-else-if="tab.kind === 'search'"
+                icon="lucide:search"
+                :width="13.5"
+                :height="13.5"
+                class="flex-none opacity-80"
+              />
+              <Icon
+                v-else-if="tab.kind === 'changes'"
+                icon="lucide:file-diff"
+                :width="13.5"
+                :height="13.5"
+                class="flex-none opacity-80"
+              />
+              <Icon
+                v-else-if="tab.kind === 'bots'"
+                icon="lucide:bot"
+                :width="13.5"
+                :height="13.5"
+                class="flex-none opacity-80"
+              />
+              <Icon
+                v-else
+                icon="lucide:plus"
+                :width="13.5"
+                :height="13.5"
+                class="flex-none opacity-75"
+              />
 
-        <div class="inline-flex items-center gap-[2px] flex-none">
-          <Tooltip v-if="store.workspaceTab === 'files'" title="刷新目录" :mouse-enter-delay="0.35">
+              <!-- Tab Title -->
+              <span
+                class="min-w-0 truncate leading-[18px]"
+                :class="{ italic: isFilePanelTabPreview(tab) }"
+              >
+                {{ panelTabLabel(tab) }}
+              </span>
+              <span
+                v-if="tab.kind === 'file' && tab.filePath && duplicateFileNames.has(basename(tab.filePath)) && parentHint(tab.filePath)"
+                class="text-[10px] font-mono text-ink-3 opacity-75 truncate max-w-[60px] flex-none"
+              >
+                {{ parentHint(tab.filePath) }}
+              </span>
+
+              <!-- Close / Dirty Button -->
+              <button
+                type="button"
+                tabindex="-1"
+                class="ml-0.5 flex-none w-[18px] h-[18px] inline-grid place-items-center border-0 p-0 rounded-[5px] bg-transparent cursor-pointer transition-colors duration-120 hover:bg-active"
+                :aria-label="`关闭 ${panelTabLabel(tab)}`"
+                :title="isFilePanelTabDirty(tab) ? '关闭（有未保存更改）' : '关闭标签'"
+                @click.stop="requestCloseTab(tab)"
+              >
+                <span
+                  v-if="isFilePanelTabDirty(tab)"
+                  class="w-[6px] h-[6px] rounded-full bg-warn group-hover/wtab:hidden"
+                />
+                <Icon
+                  icon="lucide:x"
+                  :width="11.5"
+                  :height="11.5"
+                  class="text-ink-3 group-hover/wtab:text-ink"
+                  :class="
+                    isFilePanelTabDirty(tab)
+                      ? 'hidden group-hover/wtab:inline-block'
+                      : tab.id === activeTab?.id
+                        ? 'opacity-65 hover:opacity-100'
+                        : 'opacity-0 group-hover/wtab:opacity-100'
+                  "
+                />
+              </button>
+            </div>
+          </div>
+
+          <!-- New Tab Button (outside tablist per ARIA tabs spec) -->
+          <Tooltip title="新建标签页" :mouse-enter-delay="0.35">
             <button
               type="button"
-              class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer text-[13px] transition-colors duration-120 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-45 disabled:cursor-not-allowed"
-              :disabled="loadingTree || !filesCwd"
-              @click="refreshFiles"
+              class="flex-none inline-grid place-items-center w-[28px] h-[28px] border-0 p-0 rounded-[8px] bg-transparent text-ink-3 cursor-pointer transition-colors duration-120 hover:bg-hover hover:text-ink active:scale-[0.94]"
+              aria-label="新建标签页"
+              @click="openNewTab()"
             >
-              <ReloadOutlined :spin="loadingTree" />
+              <Icon icon="lucide:plus" :width="14.5" :height="14.5" />
             </button>
           </Tooltip>
-          <Tooltip v-else-if="store.workspaceTab === 'terminal'" title="新建终端" :mouse-enter-delay="0.35">
+        </div>
+
+        <!-- Right Panel Controls: Expand Width + Collapse Panel -->
+        <div class="inline-flex items-center gap-[2px] flex-none">
+          <Tooltip :title="store.workspaceExpanded ? '还原面板宽度' : '展开面板宽度'" :mouse-enter-delay="0.35">
             <button
               type="button"
-              class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer text-[13px] transition-colors duration-120 hover:bg-hover hover:text-ink"
-              @click="onNewTerminal"
+              class="hidden md:inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer transition-colors duration-120 hover:bg-hover hover:text-ink active:scale-[0.94]"
+              :aria-label="store.workspaceExpanded ? '还原面板宽度' : '展开面板宽度'"
+              @click="toggleExpandPanel"
             >
-              <PlusOutlined />
+              <Icon :icon="store.workspaceExpanded ? 'lucide:minimize-2' : 'lucide:maximize-2'" :width="14" :height="14" />
             </button>
           </Tooltip>
           <Tooltip title="收起面板" :mouse-enter-delay="0.35">
             <button
               type="button"
-              class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer text-[13px] transition-colors duration-120 hover:bg-hover hover:text-ink"
+              class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[7px] bg-transparent text-ink-3 cursor-pointer transition-colors duration-120 hover:bg-hover hover:text-ink active:scale-[0.94]"
+              aria-label="收起面板"
               @click="emit('close')"
             >
-              <CloseOutlined />
+              <Icon icon="lucide:panel-right-close" :width="15" :height="15" class="[&_*]:[stroke-width:1.85]" />
             </button>
           </Tooltip>
         </div>
       </header>
 
-      <div class="flex-1 min-h-0 flex flex-col">
+      <!-- Tab Content Area -->
+      <div class="flex-1 min-h-0 flex flex-col overflow-hidden">
+        <!-- New Tab Launcher -->
+        <WorkspaceNewTab
+          v-show="activeTab?.kind === 'new'"
+          :cwd="props.cwd"
+          :files-cwd="filesCwd"
+          :active="props.open && activeTab?.kind === 'new'"
+          :tree="tree"
+          :loading-tree="loadingTree"
+          @open-tool="onLauncherOpenTool"
+          @open-terminal="onLauncherOpenTerminal"
+          @open-file="onLauncherOpenFile"
+          @ensure-tree="loadTree"
+        />
+
         <!-- Bots Tab (space mode only) -->
-        <div v-show="store.navMode === 'space' && store.workspaceTab === 'bots'" class="flex-1 min-h-0 flex flex-col">
+        <div v-if="hasBotsTab" v-show="activeTab?.kind === 'bots'" class="flex-1 min-h-0 flex flex-col">
           <SpaceBotList />
         </div>
 
-        <!-- Files Tab (Split layout in docked mode: Explorer/Search sidebar + Code Editor / Empty state side-by-side) -->
-        <div v-show="store.workspaceTab === 'files'" class="flex-1 min-h-0 flex flex-col">
+        <!-- Files Explorer Tab (flat, no nested editor/search tabs) -->
+        <div v-if="hasFilesTab" v-show="activeTab?.kind === 'files'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
           <div
             v-if="!filesCwd"
             class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3 p-6 text-center"
@@ -922,182 +1361,236 @@ async function refreshFiles() {
             <FolderOutlined class="text-[20px] opacity-45" />
             <span>当前对话未指定工作目录</span>
           </div>
-          <div v-else class="flex-1 min-h-0 flex flex-row overflow-hidden">
-            <!-- Left Explorer & Content Search Column -->
-            <div
-              v-show="!isDockedSplit || !dockedExplorerCollapsed"
-              class="min-h-0 flex flex-col overflow-hidden relative"
-              :class="
-                isDockedSplit
-                  ? 'flex-none border-0 border-r border-solid border-line bg-surface-2/35'
-                  : 'flex-1 min-w-0'
-              "
-              :style="isDockedSplit ? { width: `${effectiveDockedExplorerWidth}px` } : undefined"
-            >
-              <!-- Exact 38px Header aligned with Editor Tab Bar: Left-aligned Icon-only Mode Switcher -->
-              <div class="flex-none h-[38px] flex items-center justify-between gap-2 px-2 border-0 border-b border-solid border-line bg-surface-2">
-                <div class="inline-flex items-center gap-1 flex-none" role="tablist" aria-label="文件面板模式">
-                  <Tooltip title="文件树" :mouse-enter-delay="0.35">
-                    <button
-                      type="button"
-                      role="tab"
-                      :aria-selected="store.workspaceFileMode === 'tree'"
-                      class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[6px] text-[13px] cursor-pointer transition-colors duration-140"
-                      :class="
-                        store.workspaceFileMode === 'tree'
-                          ? 'bg-active text-ink'
-                          : 'bg-transparent text-ink-3 hover:bg-hover hover:text-ink'
-                      "
-                      @click="store.workspaceFileMode = 'tree'"
-                    >
-                      <FolderOutlined />
-                    </button>
-                  </Tooltip>
-                  <Tooltip title="内容查找 (⇧⌘F)" :mouse-enter-delay="0.35">
-                    <button
-                      type="button"
-                      role="tab"
-                      :aria-selected="store.workspaceFileMode === 'search'"
-                      class="inline-grid place-items-center w-[26px] h-[26px] border-0 p-0 rounded-[6px] text-[13px] cursor-pointer transition-colors duration-140"
-                      :class="
-                        store.workspaceFileMode === 'search'
-                          ? 'bg-active text-ink'
-                          : 'bg-transparent text-ink-3 hover:bg-hover hover:text-ink'
-                      "
-                      @click="store.workspaceFileMode = 'search'"
-                    >
-                      <SearchOutlined />
-                    </button>
-                  </Tooltip>
-                </div>
-                <Dropdown
-                  v-if="canSwitchSpaceScope"
-                  :menu="spaceScopeMenu"
-                  :trigger="['click']"
-                  placement="bottomRight"
+          <template v-else>
+            <!-- Compact Explorer Toolbar -->
+            <div class="flex-none h-[34px] flex items-center justify-between gap-2 px-2.5 border-0 border-b border-solid border-line bg-surface-2">
+              <Dropdown
+                v-if="canSwitchSpaceScope"
+                :menu="spaceScopeMenu"
+                :trigger="['click']"
+                placement="bottomLeft"
+              >
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 min-w-0 max-w-[180px] h-[24px] px-1.5 -ml-1 rounded-[6px] border-0 bg-transparent text-[11.5px] font-mono text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink"
+                  aria-label="切换文件目录视角"
                 >
+                  <span class="truncate">{{ shortFolder }}</span>
+                  <DownOutlined class="text-[9px] text-ink-3 flex-none" />
+                </button>
+              </Dropdown>
+              <Tooltip v-else :title="filesCwd" :mouse-enter-delay="0.35">
+                <span class="min-w-0 truncate text-[11.5px] font-mono text-ink-2">
+                  {{ shortFolder }}
+                </span>
+              </Tooltip>
+
+              <div class="inline-flex items-center gap-[2px] flex-none">
+                <Tooltip title="新建文件" :mouse-enter-delay="0.35">
                   <button
                     type="button"
-                    class="inline-flex items-center gap-1 min-w-0 max-w-[140px] h-[24px] px-1.5 rounded-[6px] border-0 bg-transparent text-[11px] font-mono text-ink-2 cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink"
-                    aria-label="切换文件目录视角"
+                    class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12.5px] transition-colors duration-120 hover:bg-hover hover:text-ink"
+                    aria-label="新建文件"
+                    @click="openEntryModal('newFile', '', true)"
                   >
-                    <span class="truncate">{{ shortFolder }}</span>
-                    <DownOutlined class="text-[9px] text-ink-3 flex-none" />
+                    <FileAddOutlined />
                   </button>
-                </Dropdown>
-                <Tooltip v-else-if="filesCwd" :title="filesCwd" :mouse-enter-delay="0.35">
-                  <span class="min-w-0 truncate text-[11px] font-mono text-ink-3 px-1">
-                    {{ shortFolder }}
-                  </span>
+                </Tooltip>
+                <Tooltip title="新建文件夹" :mouse-enter-delay="0.35">
+                  <button
+                    type="button"
+                    class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12.5px] transition-colors duration-120 hover:bg-hover hover:text-ink"
+                    aria-label="新建文件夹"
+                    @click="openEntryModal('newFolder', '', true)"
+                  >
+                    <FolderAddOutlined />
+                  </button>
+                </Tooltip>
+                <Tooltip title="刷新目录" :mouse-enter-delay="0.35">
+                  <button
+                    type="button"
+                    class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 cursor-pointer text-[12px] transition-colors duration-120 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-45 disabled:cursor-not-allowed"
+                    :disabled="loadingTree || !filesCwd"
+                    aria-label="刷新目录"
+                    @click="refreshFiles"
+                  >
+                    <ReloadOutlined :spin="loadingTree" />
+                  </button>
                 </Tooltip>
               </div>
-
-              <!-- Explorer Tree Sub-view -->
-              <div v-show="store.workspaceFileMode === 'tree'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <div class="flex-none h-[34px] flex items-center gap-[6px] px-2.5 border-0 border-b border-solid border-line bg-modal">
-                  <SearchOutlined class="text-[11.5px] text-ink-3 flex-none" />
-                  <input
-                    v-model="filterText"
-                    type="text"
-                    class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12px] leading-[18px] placeholder:text-ink-3 focus-visible:shadow-none"
-                    placeholder="过滤文件名…"
-                    @keydown.esc="filterText = ''"
-                  />
-                  <button
-                    v-if="filterText"
-                    type="button"
-                    class="inline-grid place-items-center w-4 h-4 border-0 p-0 rounded-full bg-hover text-ink-3 text-[9px] cursor-pointer hover:bg-active hover:text-ink"
-                    @click="filterText = ''"
-                  >
-                    <CloseOutlined />
-                  </button>
-                </div>
-
-                <div v-if="treeError" class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-err p-6 text-center">
-                  {{ treeError }}
-                </div>
-                <div v-else-if="loadingTree && tree.length === 0" class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3 p-6 text-center">
-                  <Spin size="small" />
-                  <span>正在读取项目文件…</span>
-                </div>
-                <div
-                  v-else-if="treeData.length === 0"
-                  class="flex-1 flex flex-col items-center justify-center gap-2 text-[12px] text-ink-3 p-6 text-center"
-                >
-                  <span>{{ filterText.trim() ? "没有匹配的文件名" : "当前目录为空" }}</span>
-                </div>
-                <div
-                  v-else
-                  ref="treeContainerRef"
-                  class="xc-ws-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
-                  @contextmenu="onTreeContextMenu"
-                >
-                  <DirectoryTree
-                    :tree-data="treeData"
-                    :expanded-keys="effectiveExpandedKeys"
-                    :selected-keys="selectedKeys"
-                    :show-icon="true"
-                    :block-node="true"
-                    expand-action="click"
-                    @expand="onTreeExpand"
-                    @click="onTreeNodeClick"
-                    @dblclick="onTreeNodeDblClick"
-                  />
-                </div>
-              </div>
-
-              <!-- Content Search Sub-view (kept mounted with v-show so query & results persist) -->
-              <div v-show="store.workspaceFileMode === 'search'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
-                <WorkspaceSearchPane
-                  :cwd="filesCwd"
-                  :active="props.open && store.workspaceTab === 'files' && store.workspaceFileMode === 'search' && (!isDockedSplit || !dockedExplorerCollapsed)"
-                />
-              </div>
-
-              <!-- Inner Drag Handle between Explorer and Docked Editor -->
-              <div
-                v-if="isDockedSplit"
-                class="group/exrz absolute top-0 bottom-0 -right-[3px] w-[6px] cursor-col-resize z-20"
-                title="拖动调整文件树宽度"
-                @pointerdown="onExplorerResizeStart"
-              >
-                <span
-                  class="absolute top-0 bottom-0 left-[2px] w-[2px] transition-colors duration-140"
-                  :class="resizingExplorer ? 'bg-line-strong' : 'bg-transparent group-hover/exrz:bg-line-strong'"
-                />
-              </div>
             </div>
 
-            <!-- Right Docked Code Editor Column (only mounted when a file is open in docked mode) -->
+            <!-- Filename Filter -->
+            <div class="flex-none h-[34px] flex items-center gap-[6px] px-2.5 border-0 border-b border-solid border-line bg-modal">
+              <SearchOutlined class="text-[11.5px] text-ink-3 flex-none" />
+              <input
+                v-model="filterText"
+                type="text"
+                class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12px] leading-[18px] placeholder:text-ink-3 focus-visible:shadow-none"
+                placeholder="过滤文件名…"
+                @keydown.esc="filterText = ''"
+              />
+              <button
+                v-if="filterText"
+                type="button"
+                class="inline-grid place-items-center w-4 h-4 border-0 p-0 rounded-full bg-hover text-ink-3 text-[9px] cursor-pointer hover:bg-active hover:text-ink"
+                @click="filterText = ''"
+              >
+                <CloseOutlined />
+              </button>
+            </div>
+
+            <div v-if="treeError" class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-err p-6 text-center">
+              {{ treeError }}
+            </div>
+            <div v-else-if="loadingTree && tree.length === 0" class="flex-1 flex flex-col items-center justify-center gap-2 text-[12.5px] text-ink-3 p-6 text-center">
+              <Spin size="small" />
+              <span>正在读取项目文件…</span>
+            </div>
             <div
-              v-if="showDockedEditor"
-              class="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden bg-modal"
-              :class="{ 'pointer-events-none select-none': resizingExplorer }"
+              v-else-if="treeData.length === 0"
+              class="flex-1 flex flex-col items-center justify-center gap-2 text-[12px] text-ink-3 p-6 text-center"
             >
-              <FloatingCodeWindow
-                docked
-                :explorer-collapsed="dockedExplorerCollapsed"
-                @toggle-explorer="dockedExplorerCollapsed = !dockedExplorerCollapsed"
+              <span>{{ filterText.trim() ? "没有匹配的文件名" : "当前目录为空" }}</span>
+            </div>
+            <div
+              v-else
+              ref="treeContainerRef"
+              class="xc-ws-tree flex-1 min-h-0 overflow-y-auto overflow-x-hidden"
+              @contextmenu="onTreeContextMenu"
+            >
+              <DirectoryTree
+                :tree-data="treeData"
+                :expanded-keys="effectiveExpandedKeys"
+                :selected-keys="selectedKeys"
+                :show-icon="true"
+                :block-node="true"
+                expand-action="click"
+                @expand="onTreeExpand"
+                @click="onTreeNodeClick"
+                @dblclick="onTreeNodeDblClick"
               />
             </div>
-          </div>
+          </template>
+        </div>
+
+        <!-- Content Search Tab (kept mounted with v-show so query & results persist) -->
+        <div v-if="hasSearchTab" v-show="activeTab?.kind === 'search'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
+          <WorkspaceSearchPane
+            :cwd="filesCwd"
+            :active="props.open && activeTab?.kind === 'search'"
+          />
         </div>
 
         <!-- Changes Tab (Turn Diff Snapshots) -->
-        <div v-show="store.workspaceTab === 'changes'" class="flex-1 min-h-0 flex flex-col">
+        <div v-if="hasChangesTab" v-show="activeTab?.kind === 'changes'" class="flex-1 min-h-0 flex flex-col overflow-hidden">
           <WorkspaceChangesPane :cwd="props.cwd" />
         </div>
 
-        <!-- Terminal Tab (kept mounted with v-show so running processes stay alive) -->
-        <div v-show="store.workspaceTab === 'terminal'" class="flex-1 min-h-0 flex flex-col">
-          <TerminalPane
-            ref="termPaneRef"
-            :cwd="props.cwd"
-            :visible="props.open && store.workspaceTab === 'terminal'"
+        <!-- Top-level Terminal Tabs (each tab owns an independent PTY, kept alive with v-show) -->
+        <div
+          v-for="t in terminalTabs"
+          :key="t.id"
+          v-show="activeTab?.id === t.id"
+          class="flex-1 min-h-0 flex flex-col overflow-hidden"
+        >
+          <SingleTerminalPane
+            :cwd="t.termCwd ?? props.cwd"
+            :visible="props.open && activeTab?.id === t.id"
+            @ready="(info) => updateTerminalTabMeta(t.id, { title: info.title, cwd: info.cwd, shell: info.shell, exited: false })"
+            @exit="() => updateTerminalTabMeta(t.id, { exited: true })"
+          />
+        </div>
+
+        <!-- Docked Single-File Editor View (rendered without inner tab bar since files live in top-level tabs) -->
+        <div
+          v-if="isDockedMode && workspaceEditor.tabs.length > 0"
+          v-show="activeTab?.kind === 'file'"
+          class="flex-1 min-h-0 flex flex-col overflow-hidden bg-modal"
+        >
+          <FloatingCodeWindow
+            docked
+            hide-tab-bar
+            :active="props.open && activeTab?.kind === 'file'"
           />
         </div>
       </div>
 
+      <!-- Tab Right-Click Context Menu -->
+      <Teleport to="body">
+        <div
+          v-if="tabCtx.open && tabCtxTarget"
+          class="fixed z-[2100] min-w-[160px] p-[5px] rounded-[11px] bg-surface-strong glass border border-solid border-line-strong shadow-pop flex flex-col gap-[2px] select-none"
+          :style="{ left: `${tabCtx.x}px`, top: `${tabCtx.y}px` }"
+          @pointerdown.stop
+          @contextmenu.prevent.stop
+        >
+          <button
+            v-if="isFilePanelTabPreview(tabCtxTarget)"
+            type="button"
+            class="w-full border-0 bg-transparent text-ink text-[12.5px] text-left px-[10px] py-[6px] rounded-[7px] cursor-pointer inline-flex items-center gap-2 transition-colors duration-120 hover:bg-hover"
+            @click="onTabCtxAction('pin')"
+          >
+            <PushpinOutlined class="text-[13px] text-ink-3" />
+            <span>固定标签</span>
+          </button>
+          <button
+            type="button"
+            class="w-full border-0 bg-transparent text-ink text-[12.5px] text-left px-[10px] py-[6px] rounded-[7px] cursor-pointer inline-flex items-center gap-2 transition-colors duration-120 hover:bg-hover"
+            @click="onTabCtxAction('close')"
+          >
+            <CloseOutlined class="text-[12px] text-ink-3" />
+            <span>关闭</span>
+          </button>
+          <button
+            v-if="visibleTabs.length > 1"
+            type="button"
+            class="w-full border-0 bg-transparent text-ink text-[12.5px] text-left px-[10px] py-[6px] rounded-[7px] cursor-pointer inline-flex items-center gap-2 transition-colors duration-120 hover:bg-hover"
+            @click="onTabCtxAction('closeOthers')"
+          >
+            <span class="w-[13px]" />
+            <span>关闭其他标签</span>
+          </button>
+          <button
+            v-if="tabCtxIndex >= 0 && tabCtxIndex < visibleTabs.length - 1"
+            type="button"
+            class="w-full border-0 bg-transparent text-ink text-[12.5px] text-left px-[10px] py-[6px] rounded-[7px] cursor-pointer inline-flex items-center gap-2 transition-colors duration-120 hover:bg-hover"
+            @click="onTabCtxAction('closeRight')"
+          >
+            <span class="w-[13px]" />
+            <span>关闭右侧标签</span>
+          </button>
+          <button
+            type="button"
+            class="w-full border-0 bg-transparent text-err text-[12.5px] text-left px-[10px] py-[6px] rounded-[7px] cursor-pointer inline-flex items-center gap-2 transition-colors duration-120 hover:bg-err-soft"
+            @click="onTabCtxAction('closeAll')"
+          >
+            <span class="w-[13px]" />
+            <span>关闭全部标签</span>
+          </button>
+          <template v-if="tabCtxTarget.kind === 'file' && tabCtxTarget.filePath">
+            <div class="h-[1px] bg-line my-[3px] mx-[6px]" />
+            <button
+              type="button"
+              class="w-full border-0 bg-transparent text-ink text-[12.5px] text-left px-[10px] py-[6px] rounded-[7px] cursor-pointer inline-flex items-center gap-2 transition-colors duration-120 hover:bg-hover"
+              @click="onTabCtxAction('copyPath')"
+            >
+              <LinkOutlined class="text-[13px] text-ink-3" />
+              <span>复制相对路径</span>
+            </button>
+            <button
+              type="button"
+              class="w-full border-0 bg-transparent text-ink text-[12.5px] text-left px-[10px] py-[6px] rounded-[7px] cursor-pointer inline-flex items-center gap-2 transition-colors duration-120 hover:bg-hover"
+              @click="onTabCtxAction('reveal')"
+            >
+              <AimOutlined class="text-[13px] text-ink-3" />
+              <span>在文件树中定位</span>
+            </button>
+          </template>
+        </div>
+      </Teleport>
+
+      <!-- File Tree Context Menu -->
       <Teleport to="body">
         <div
           v-if="fileCtx.open"
