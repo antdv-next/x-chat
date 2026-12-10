@@ -529,7 +529,7 @@ const spaceScopeMenu = computed(() => {
 
 // Panel width & expand toggle
 const viewportWidth = ref(typeof window !== "undefined" ? window.innerWidth : 1200);
-const availableMainWidth = computed(() => Math.max(320, viewportWidth.value - (store.sidebarCollapsed ? 0 : 262)));
+const availableMainWidth = computed(() => Math.max(320, viewportWidth.value - (store.sidebarCollapsed ? 0 : 272)));
 const maxWorkspaceWidth = computed(() => {
   const avail = availableMainWidth.value;
   const minChat = Math.min(320, Math.floor(avail * 0.34));

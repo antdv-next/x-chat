@@ -38,12 +38,13 @@ vi.mock("../api", () => ({ inApp: true }));
 vi.mock("../remote/hosts", () => ({ activeRemoteHost: () => null, remoteState: { hasLocalHost: true } }));
 vi.mock("../botAvatar", () => ({ stateForLiveStatus: () => "idle" }));
 vi.mock("@antdv-next/x", () => ({ Conversations: {} }));
+vi.mock("@antdv-next/pro", () => ({ CategorySearch: {} }));
 vi.mock("@antdv-next/icons", () => ({
   ArrowLeftOutlined: {}, CopyOutlined: {}, DeleteOutlined: {}, EditOutlined: {}, InboxOutlined: {},
   InfoCircleOutlined: {}, MessageOutlined: {}, PushpinFilled: {}, PushpinOutlined: {}, SettingOutlined: {},
 }));
 vi.mock("antdv-next", () => ({
-  Checkbox: {}, Dropdown: {}, Input: {}, Modal: {}, Tooltip: {},
+  Button: {}, Checkbox: {}, Dropdown: {}, Empty: {}, Input: {}, Modal: {}, Popover: {}, Tooltip: {},
   message: { error: vi.fn(), success: vi.fn(), warning: vi.fn() },
 }));
 vi.mock("@iconify/vue", () => ({ Icon: {}, addCollection: vi.fn() }));
@@ -215,12 +216,10 @@ describe("sidebar polish", () => {
     expect(collapsed.children[0].children).toBe("收起");
   });
 
-  it("uses the same folder icon for unlinked directory and project directory groups", () => {
+  it("renders project folders with a folder icon and no chevron", () => {
     const vm = mountSidebar();
-    const noProj = vm.renderProjectGroupLabel("__no_project__", { groupInfo: { data: [] } });
-    const proj = vm.renderProjectGroupLabel("/project", { groupInfo: { data: [] } });
-    expect(noProj.children[0].props.icon).toBe("lucide:folder");
-    expect(proj.children[0].props.icon).toBe("lucide:folder");
+    const head = vm.renderProjectGroupLabel("/project", { groupInfo: { data: [] } });
+    expect(head.children[0].props.icon).toBe("lucide:folder-open");
   });
 
   it("assigns distinct keys to status badge variants so Vue unmounts pills on transition", () => {
@@ -407,7 +406,7 @@ describe.each<Panel>(["project", "bot"])("%s preview visibility", (panel) => {
     store.metas[list[7].id].pinned = true;
     const vm = mountSidebar();
     const previewIds = ids(vm.visibleMetas);
-    expect(previewIds).toEqual([list[7].id, ...ids(list.slice(0, panel === "project" ? 6 : 5))]);
+    expect(previewIds).toEqual([list[7].id, ...ids(list.slice(0, 5))]);
     vm.enterSelectMode();
     vm.toggleItemSelected(previewIds[0]);
     vm.toggleItemSelected(previewIds[previewIds.length - 1], true);
@@ -458,17 +457,17 @@ describe("group eligibility and mode transitions", () => {
     expect(ids(vm.visibleMetas)).toEqual(ids(list));
   });
 
-  it("excludes project pins, archived, empty, Bot, and other-project items from rank", async () => {
+  it("keeps pins first inside their project folder and excludes archived, empty, Bot, and other-project items from rank", async () => {
     const list = seed("project");
     for (const m of [
       meta("pinned", { pinned: true }), meta("archived", { archived: true }),
       meta("empty", { title: "新对话" }), meta("bot-chat", { botId: "bot" }),
       meta("other", { cwd: "/other" }),
     ]) store.metas[m.id] = m;
-    store.activeId = list[5].id;
+    store.activeId = list[4].id;
     const vm = mountSidebar();
     expect(vm.expandedAllProjects.size).toBe(0);
-    expect(ids(vm.visibleMetas)).toEqual(["pinned", "other", ...ids(list.slice(0, 6))]);
+    expect(ids(vm.visibleMetas)).toEqual(["other", "pinned", ...ids(list.slice(0, 5))]);
     await select("pinned");
     await nextTick();
     expect(vm.expandedAllProjects.size).toBe(0);

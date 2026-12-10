@@ -17,6 +17,7 @@
   "scripts": {
     "dev": "mygo dev",
     "dev:web": "pnpm build:sidecar && vite",
+    "dev:playground": "vite",
     "build": "mygo build",
     "build:web": "pnpm build:sidecar && vite build",
     "build:sidecar": "node scripts/build-sidecar.mjs",
@@ -30,6 +31,7 @@
   },
   "dependencies": {
     "@antdv-next/icons": "^1.1.2",
+    "@antdv-next/pro": "1.1.0",
     "@antdv-next/x": "1.2.10",
     "@antdv-next/x-markdown": "0.3.2",
     "@antdv-next/x-pro": "^0.0.3",

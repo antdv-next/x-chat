@@ -81,7 +81,9 @@ function onKey(e: KeyboardEvent) {
     store.sidebarCollapsed = false;
     requestAnimationFrame(() => {
       const id = store.navMode === "bot" ? "bot-search" : store.navMode === "space" ? "space-search" : "conv-search";
-      document.getElementById(id)?.focus();
+      const el = document.getElementById(id);
+      const input = el instanceof HTMLInputElement ? el : el?.querySelector("input");
+      input?.focus();
     });
   } else if (key === "b") {
     e.preventDefault();
@@ -374,7 +376,7 @@ onBeforeUnmount(() => {
                   :class="
                     store.sidebarCollapsed
                       ? 'is-collapsed w-0 bg-transparent border-r-transparent pointer-events-none duration-220'
-                      : 'w-[262px] bg-sidebar border-r-line duration-240'
+                      : 'w-[272px] bg-sidebar border-r-line duration-240'
                   "
                 >
                   <AppSidebar />

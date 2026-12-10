@@ -86,7 +86,7 @@ const viewport = reactive({
   h: typeof window !== "undefined" ? window.innerHeight : 800,
 });
 
-const sidebarWidth = computed(() => (store.sidebarCollapsed ? 0 : 262));
+const sidebarWidth = computed(() => (store.sidebarCollapsed ? 0 : 272));
 const effectiveWorkspaceWidth = computed(() => {
   if (!store.workspaceOpen) return 0;
   const avail = Math.max(320, viewport.w - sidebarWidth.value);
