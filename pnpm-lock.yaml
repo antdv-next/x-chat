@@ -12,14 +12,14 @@ importers:
         specifier: ^1.1.2
         version: 1.1.2(vue@3.5.47(typescript@5.9.3))
       '@antdv-next/x':
-        specifier: 1.2.9
-        version: 1.2.9(antdv-next@1.8.4(vue@3.5.47(typescript@5.9.3)))(vue@3.5.47(typescript@5.9.3))
+        specifier: 1.2.10
+        version: 1.2.10(antdv-next@1.8.4(vue@3.5.47(typescript@5.9.3)))(vue@3.5.47(typescript@5.9.3))
       '@antdv-next/x-markdown':
-        specifier: 0.3.1
-        version: 0.3.1(vue@3.5.47(typescript@5.9.3))
+        specifier: 0.3.2
+        version: 0.3.2(vue@3.5.47(typescript@5.9.3))
       '@antdv-next/x-pro':
-        specifier: ^0.0.2
-        version: 0.0.2(vue@3.5.47(typescript@5.9.3))
+        specifier: ^0.0.3
+        version: 0.0.3(vue@3.5.47(typescript@5.9.3))
       '@aora-bot/engine':
         specifier: ^0.3.0
         version: 0.3.0
@@ -197,18 +197,18 @@ packages:
     peerDependencies:
       vue: '>=3.2.0'
 
-  '@antdv-next/x-markdown@0.3.1':
-    resolution: {integrity: sha512-xVqxLVk16TAG/Ew52+HvgtRNfTBSFlVpo1aSITjOXE1aupTh5OqHjpKbu10yZX09mqcfUcSa9fg+B4J1E3kwMg==}
+  '@antdv-next/x-markdown@0.3.2':
+    resolution: {integrity: sha512-hWquI3TVl7hH4SItYdGuuwa+lOI1+Ea2G+ibnDSAHnuOc48mzDVPwphn1h18y7JmQ12D4Nh15fpq1kEVZts01w==}
     peerDependencies:
       vue: '>=3.5.0'
 
-  '@antdv-next/x-pro@0.0.2':
-    resolution: {integrity: sha512-WA86kakrJZqceuatpfROXp8aW5X1H1MicZHyrtyosjgZB/yuEKC8TuQ9pYVt0q/M7HogyI+XqNkR8fs3f+yEpA==}
+  '@antdv-next/x-pro@0.0.3':
+    resolution: {integrity: sha512-GaPNX+ZZkBh0su6dJC9y/tAE3LuY6lQjIN8yo8/Uxmh/xryg94EAlCEKujM/U+QsQTk9ChYPz2B/cO41rKEAHg==}
     peerDependencies:
       vue: '>=3.5.0'
 
-  '@antdv-next/x@1.2.9':
-    resolution: {integrity: sha512-brVo3scDStTH6cw5asbN/NN9dJj/NPHhcD+3h1K3F8eB5z8oy3znGT2ISTPQf3PoIhkhAAUVXw0w8h79y9D2SA==}
+  '@antdv-next/x@1.2.10':
+    resolution: {integrity: sha512-HnNa84ZZXKGlInTfHWW4ahMdy8Yb01GZNjLAPBADKwTbmxte6mJGSAZsHnACO3a9MVWmXeya/diY5jPLOf0JXg==}
     engines: {node: ^20.19.0 || >=22.12.0}
     peerDependencies:
       antdv-next: '>=1.0.0'
@@ -2066,6 +2066,9 @@ packages:
     resolution: {integrity: sha512-WkUDrojuJs0xkgGf2udWxa3yGBRxPtxUkB79i6aCZLRgc7PM8fZe9TosfPDcvEpQZbuFASnHYmRLBLUbmLOIIA==}
     engines: {node: '>= 12.0.0'}
 
+  linkify-it@6.1.0:
+    resolution: {integrity: sha512-wJ/TwpSDTLepCrQoYWYIExIKg5Zchex2Nn5yk2mFnB+6PtdkHtyLx742md9csRjjOnGkKIS/RrbY7l8D6gT9Vw==}
+
   locate-path@5.0.0:
     resolution: {integrity: sha512-t7hw9pI+WvuwNJXwk5zVHpyhIqzg2qTlklJOf0mVxGSbe3Fp2VieZcduNYjaLDoy6p9uGpQEGWG87WpMKlNq8g==}
     engines: {node: '>=8'}
@@ -2081,6 +2084,11 @@ packages:
 
   marked@16.4.2:
     resolution: {integrity: sha512-TI3V8YYWvkVf3KJe1dRkpnjs68JUPyEa5vjKrp1XEEJUAOaQc+Qj+L1qWbPd0SJuAdQkFU0h73sXXqwDYxsiDA==}
+    engines: {node: '>= 20'}
+    hasBin: true
+
+  marked@18.4.1:
+    resolution: {integrity: sha512-t0LCLuEv9HH38OZDnLhwUQZ/bwCeg0tK8eY3ssZHKEtiYW0nS5CKWqwETSt/pP6OC46Zwa26S1m5bwbjKTJgPA==}
     engines: {node: '>= 20'}
     hasBin: true
 
@@ -2394,6 +2402,9 @@ packages:
     engines: {node: '>=14.17'}
     hasBin: true
 
+  uc.micro@3.0.0:
+    resolution: {integrity: sha512-U3PppEkleoTnIfi8BozMx3yju3qc/L6SwqWo2Sw+54PX+PX0q9I+r1Um5HCmqD7n9VDX5/v3vQH/AjA6deDdtw==}
+
   ufo@1.6.4:
     resolution: {integrity: sha512-JFNbkD1Svwe0KvGi8GOeLcP4kAWQ609twvCdcHxq1oSL8svv39ZuSvajcD8B+5D0eL4+s1Is2D/O6KN3qcTeRA==}
 
@@ -2638,14 +2649,15 @@ snapshots:
       '@v-c/util': 1.4.4(vue@3.5.47(typescript@5.9.3))
       vue: 3.5.47(typescript@5.9.3)
 
-  '@antdv-next/x-markdown@0.3.1(vue@3.5.47(typescript@5.9.3))':
+  '@antdv-next/x-markdown@0.3.2(vue@3.5.47(typescript@5.9.3))':
     dependencies:
       dompurify: 3.5.1
       katex: 0.16.47
-      marked: 16.4.2
+      linkify-it: 6.1.0
+      marked: 18.4.1
       vue: 3.5.47(typescript@5.9.3)
 
-  '@antdv-next/x-pro@0.0.2(vue@3.5.47(typescript@5.9.3))':
+  '@antdv-next/x-pro@0.0.3(vue@3.5.47(typescript@5.9.3))':
     dependencies:
       '@antdv-next/cssinjs': 1.2.1(vue@3.5.47(typescript@5.9.3))
       '@v-c/util': 1.4.4(vue@3.5.47(typescript@5.9.3))
@@ -2656,7 +2668,7 @@ snapshots:
       - luxon
       - moment
 
-  '@antdv-next/x@1.2.9(antdv-next@1.8.4(vue@3.5.47(typescript@5.9.3)))(vue@3.5.47(typescript@5.9.3))':
+  '@antdv-next/x@1.2.10(antdv-next@1.8.4(vue@3.5.47(typescript@5.9.3)))(vue@3.5.47(typescript@5.9.3))':
     dependencies:
       '@ant-design/fast-color': 3.0.1
       '@antdv-next/cssinjs': 1.2.1(vue@3.5.47(typescript@5.9.3))
@@ -4616,6 +4628,10 @@ snapshots:
       lightningcss-win32-arm64-msvc: 1.33.0
       lightningcss-win32-x64-msvc: 1.33.0
 
+  linkify-it@6.1.0:
+    dependencies:
+      uc.micro: 3.0.0
+
   locate-path@5.0.0:
     dependencies:
       p-locate: 4.1.0
@@ -4631,6 +4647,8 @@ snapshots:
       '@jridgewell/sourcemap-codec': 1.6.0
 
   marked@16.4.2: {}
+
+  marked@18.4.1: {}
 
   mdast-util-to-hast@13.2.2:
     dependencies:
@@ -5018,6 +5036,8 @@ snapshots:
   ts-dedent@2.3.0: {}
 
   typescript@5.9.3: {}
+
+  uc.micro@3.0.0: {}
 
   ufo@1.6.4: {}
 

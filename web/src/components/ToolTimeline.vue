@@ -14,6 +14,8 @@ import {
   ToolOutlined,
 } from "@antdv-next/icons";
 import { Think } from "@antdv-next/x";
+import { ThinkingOrb } from "@antdv-next/x-pro";
+import type { ThinkingOrbActivity } from "@antdv-next/x-pro";
 import { message } from "antdv-next";
 import { computed, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
 import { api, inApp, spaceArtifactUrl } from "../api";
@@ -55,6 +57,18 @@ const KIND_META: Record<string, { label: string; activeText: string; icon: () =>
   think: { label: "分析", activeText: "正在深入分析", icon: () => h(BulbOutlined) },
   fetch: { label: "抓取", activeText: "正在获取资料", icon: () => h(GlobalOutlined) },
   switch_mode: { label: "切换模式", activeText: "正在切换模式", icon: () => h(BranchesOutlined) },
+};
+
+const KIND_ACTIVITY: Record<string, ThinkingOrbActivity> = {
+  read: "searching",
+  search: "searching",
+  fetch: "searching",
+  execute: "working",
+  edit: "working",
+  move: "working",
+  delete: "working",
+  switch_mode: "working",
+  think: "thinking",
 };
 
 type TimelineItem =
@@ -252,15 +266,24 @@ const INTERLEAVE_TOOL_MS = 3200;
 const INTERLEAVE_GENERAL_MS = 2200;
 
 const showGeneralInterleave = ref(false);
-const rawStatusText = computed(() => {
+const rawStatus = computed<{ text: string; activity: ThinkingOrbActivity }>(() => {
   const tool = activeTool.value;
   if (tool && !showGeneralInterleave.value) {
-    return (tool.kind && KIND_META[tool.kind]?.activeText) || "正在调用工具";
+    return {
+      text: (tool.kind && KIND_META[tool.kind]?.activeText) || "正在调用工具",
+      activity: (tool.kind && KIND_ACTIVITY[tool.kind]) || "working",
+    };
   }
-  return thinkingPhrase.value;
+  return { text: thinkingPhrase.value, activity: "thinking" };
 });
 
-const displayedStatusText = ref(rawStatusText.value);
+const displayedStatus = ref(rawStatus.value);
+const statusActivity = computed<ThinkingOrbActivity>(() =>
+  isProcessing.value ? displayedStatus.value.activity : "thinking",
+);
+const statusOrb = computed(() =>
+  h(ThinkingOrb, { size: 16, activity: statusActivity.value, paused: !isProcessing.value, "aria-hidden": "true" }),
+);
 let lastStatusChangeAt = 0;
 let dwellTimer: ReturnType<typeof setTimeout> | null = null;
 let interleaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -304,7 +327,7 @@ watch(
     clearStatusTimers();
     showGeneralInterleave.value = false;
     if (live) {
-      displayedStatusText.value = rawStatusText.value;
+      displayedStatus.value = rawStatus.value;
       lastStatusChangeAt = Date.now();
       scheduleInterleave();
     }
@@ -312,15 +335,15 @@ watch(
   { immediate: true },
 );
 
-watch(rawStatusText, (nextText) => {
-  if (!isProcessing.value || nextText === displayedStatusText.value) return;
+watch(rawStatus, (next) => {
+  if (!isProcessing.value || next.text === displayedStatus.value.text) return;
   const elapsed = Date.now() - lastStatusChangeAt;
   if (elapsed >= MIN_STATUS_DWELL_MS) {
     if (dwellTimer !== null) {
       clearTimeout(dwellTimer);
       dwellTimer = null;
     }
-    displayedStatusText.value = nextText;
+    displayedStatus.value = next;
     lastStatusChangeAt = Date.now();
     return;
   }
@@ -328,7 +351,7 @@ watch(rawStatusText, (nextText) => {
   dwellTimer = setTimeout(() => {
     dwellTimer = null;
     if (!isProcessing.value) return;
-    displayedStatusText.value = rawStatusText.value;
+    displayedStatus.value = rawStatus.value;
     lastStatusChangeAt = Date.now();
   }, MIN_STATUS_DWELL_MS - elapsed);
 });
@@ -345,7 +368,7 @@ const headerTitle = computed(() => {
 
   if (isProcessing.value) {
     const stepSuffix = steps > 1 ? ` · 第 ${steps} 步` : "";
-    return `${displayedStatusText.value}${stepSuffix}`;
+    return `${displayedStatus.value.text}${stepSuffix}`;
   }
 
   if (onlyThought.value) {
@@ -514,10 +537,11 @@ function toggleStep(id: string) {
     <button
       v-if="props.clickMode === 'open'"
       type="button"
-      class="inline-flex items-center gap-[6px] max-w-full py-[3px] pr-2 pl-[6px] -ml-[6px] rounded-[8px] border-0 bg-transparent text-[12.5px] font-medium leading-[20px] text-ink-2 cursor-pointer transition-colors duration-140 ease-xc hover:bg-hover hover:text-ink"
+      class="inline-flex items-center gap-[6px] max-w-full py-[3px] px-2 -ml-2 rounded-[8px] border-0 bg-transparent text-[12.5px] font-medium leading-[20px] text-ink-2 cursor-pointer transition-colors duration-140 ease-xc hover:bg-hover hover:text-ink"
       title="点击查看执行过程"
       @click="emit('open')"
     >
+      <ThinkingOrb :size="16" :activity="statusActivity" :paused="!isProcessing" aria-hidden="true" class="flex-none" />
       <span class="min-w-0 truncate" :class="{ 'shimmer-text': isProcessing }">{{ headerTitle }}</span>
       <svg
         viewBox="0 0 24 24"
@@ -535,6 +559,7 @@ function toggleStep(id: string) {
     <Think
       v-else
       :title="headerTitle"
+      :icon="statusOrb"
       :blink="isProcessing"
       :default-expanded="false"
       :destroy-on-hidden="true"
@@ -586,7 +611,7 @@ function toggleStep(id: string) {
                   {{ item.durationSec ? `思考 ${item.durationSec}s` : "思考" }}
                 </span>
                 <span
-                  class="flex-1 min-w-0 text-[12px] text-ink-3 truncate transition-colors group-hover/step:text-ink-2"
+                  class="flex-1 min-w-0 text-[12.5px] text-ink-3 truncate transition-colors group-hover/step:text-ink-2"
                   :class="{ 'shimmer-text': item.live }"
                 >
                   {{ thoughtPreview(item.text) }}
@@ -677,7 +702,7 @@ function toggleStep(id: string) {
                 <span
                   class="flex-1 min-w-0 fw-480 text-left truncate transition-colors duration-140 ease-xc"
                   :class="[
-                    item.call.kind === 'execute' ? 'font-mono text-[11.5px]' : 'text-[12px]',
+                    item.call.kind === 'execute' ? 'font-mono text-[11.5px]' : 'text-[12.5px]',
                     live && (item.call.status === 'pending' || item.call.status === 'in_progress') ? 'shimmer-text' : '',
                     expandedKeys.has(item.id) && hasDetail(item.call)
                       ? 'text-ink'

@@ -30,9 +30,9 @@
   },
   "dependencies": {
     "@antdv-next/icons": "^1.1.2",
-    "@antdv-next/x": "1.2.9",
-    "@antdv-next/x-markdown": "0.3.1",
-    "@antdv-next/x-pro": "^0.0.2",
+    "@antdv-next/x": "1.2.10",
+    "@antdv-next/x-markdown": "0.3.2",
+    "@antdv-next/x-pro": "^0.0.3",
     "@aora-bot/engine": "^0.3.0",
     "@cc-heart/acp-hub-adapter-claude": "0.0.1",
     "@cc-heart/acp-hub-adapter-codex": "0.0.1",

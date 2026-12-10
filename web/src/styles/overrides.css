@@ -1707,9 +1707,8 @@
 /* ToolTimeline (@antdv-next/x Think) overrides */
 .xc-tool-timeline .antd-think-status-wrapper {
   max-width: 100%;
-  padding: 3px 8px 3px 6px;
-  margin-left: -6px;
-  border-radius: 8px;
+  padding: 3px 8px;
+  margin-left: -8px;
   font-size: 12.5px;
   line-height: 20px;
   color: var(--text-2);
@@ -1717,11 +1716,11 @@
   transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
 }
 .xc-tool-timeline .antd-think-status-wrapper:hover {
-  background: var(--hover);
   color: var(--text);
 }
 .xc-tool-timeline .antd-think-status-icon {
-  display: none !important;
+  display: flex;
+  align-items: center;
 }
 .xc-tool-timeline .antd-think-status-text {
   font-size: 12.5px;
@@ -1733,7 +1732,7 @@
   white-space: nowrap;
 }
 .xc-tool-timeline .antd-think-status-down-icon {
-  font-size: 10px;
+  font-size: 11px;
   color: var(--text-3);
   flex: none;
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { Actions, ActionsCopy, Bubble, BubbleDivider, FileCard } from "@antdv-next/x";
+import { ThinkingOrb } from "@antdv-next/x-pro";
 import type { ItemType as ActionItemType } from "@antdv-next/x";
 import { ForkOutlined, ReloadOutlined, WarningOutlined } from "@antdv-next/icons";
 import { Image } from "antdv-next";
@@ -496,7 +497,8 @@ const actionItems = computed<ActionItemType[]>(() => {
               </div>
             </template>
 
-            <div v-if="streaming && !hasAnswer && !hasAgentOutput" class="flex items-center text-[13px] text-ink-3 pt-[2px] pb-[6px]">
+            <div v-if="streaming && !hasAnswer && !hasAgentOutput" class="flex items-center gap-[6px] -ml-2 px-2 pt-[3px] pb-[6px] text-[12.5px] font-medium leading-[20px] text-ink-2">
+              <ThinkingOrb :size="16" activity="thinking" aria-hidden="true" class="flex-none" />
               <span class="shimmer-text">{{ waitingPhrase }}</span>
             </div>
 
