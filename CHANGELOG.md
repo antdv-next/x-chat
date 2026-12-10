@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.0.14
+
+### English
+
+- Thinking orb status indicator: upgraded `@antdv-next/x-pro` to 0.0.3 and surfaced its canvas-based `ThinkingOrb` in the process status rows of Chat turns and Space runs. The waiting phrase row, the collapsible timeline header, and the compact Space status row now share one orb that freezes on a static representative frame once a turn finishes.
+- Activity-aware animation: the orb follows the current step, mapping search / read / fetch to `searching`, execute / edit / move / delete / mode switches to `working`, and reasoning or general phrases to `thinking`, switching in step with the status text.
+- Unified status row styling: aligned the waiting row, the Think timeline header, and the Space compact status row to one typography and spacing scale (12.5px at weight 500, 20px line height, `ink-2`, 16px orb, 6px gap, symmetric 8px horizontal padding).
+- Dependency refresh: `@antdv-next/x` 1.2.10 and `@antdv-next/x-markdown` 0.3.2.
+
+### 简体中文
+
+- 思维球状态指示：将 `@antdv-next/x-pro` 升级至 0.0.3，并在 Chat 轮次与协作空间运行的过程状态行中接入其基于 Canvas 的 `ThinkingOrb`。等待短语行、可折叠时间线头部与协作空间紧凑状态行共用同一颗思维球，回合结束后冻结在静态代表帧。
+- 随活动切换动画：思维球跟随当前步骤，搜索 / 读取 / 抓取映射为 `searching`，执行 / 编辑 / 移动 / 删除 / 切换模式映射为 `working`，思考与通用短语映射为 `thinking`，并与状态文字同步切换。
+- 状态行样式统一：等待行、Think 时间线头部与协作空间紧凑状态行统一为同一套排版（12.5px / 500 字重、20px 行高、`ink-2`、16px 思维球、6px 间距、左右对称 8px 内边距）。
+- 依赖更新：`@antdv-next/x` 1.2.10、`@antdv-next/x-markdown` 0.3.2。
+
 ## 0.0.13
 
 ### English
