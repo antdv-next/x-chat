@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.0.15
+
+### English
+
+- Sidebar rework: the chat sidebar now follows the tuned playground reference — **项目 / 最近** section heads with hover actions (one-way 全部收起, 添加项目, 新建对话), folder rows without counts, single-line conversation rows, and a collapse transition slow enough to read; Bot and Space group headers move the expand chevron to the trailing edge of the row.
+- In-app notification rows: the bell lists notifications in the same shape as session rows — agent logo in Chat, Bot avatar in the Bot panel, leader avatar in Spaces — each with a status pill and a time column. The new **站内通知** setting (on by default) hides the bell when turned off.
+- Archive views: Bot groups and Space sessions each got their own archive view, and rows whose Bot no longer exists are disabled instead of opening a dead conversation.
+- Command menu: ⌘K / Ctrl+K opens a searchable command menu (recent sessions, actions such as 新对话 / 查看归档 / 打开设置 / 切换主题, and mode switches) instead of focusing the sidebar search box.
+- Project selection: the composer's working-directory control is now a searchable project select listing recent directories with **不使用项目** and **添加项目**, backed by a new project dialog and folder browser; saved recent directories are normalized.
+- Avatars: the local user avatar is available again from the sidebar (upload / replace / reset) and shown on user bubbles in Chat and Space, while agent bubbles show Bot avatars that follow working and failed states.
+- Command Code agent: new agent preset (`command-code acp`) with updater entry, `COMMAND_CODE_API_KEY` login env import, icon, and managed-agent entry in Settings.
+
+### 简体中文
+
+- 侧栏重做：Chat 侧栏对齐调好的 playground 参考稿 —— **项目 / 最近** 分组标题带悬浮操作（单向「全部收起」、通过目录选择器「添加项目」、「新建对话」），文件夹行不再显示计数，对话行改为单行，并放慢展开/收起动画至可读；Bot 与协作空间分组标题的展开箭头移到行尾。
+- 站内通知行：铃铛里的通知与会话行同构 —— Chat 中显示 Agent 图标，Bot 面板显示 Bot 头像，协作空间显示超管头像，并带状态胶囊（圆点）与时间列；新增 **站内通知** 设置（默认开启），关闭后不再显示铃铛。
+- 归档视图：Bot 分组与协作空间会话各自新增归档视图，Bot 已被删除的行置灰禁用，不再打开无效会话。
+- 命令菜单：⌘K / Ctrl+K 现在打开可搜索的命令菜单（最近会话、新对话 / 查看归档 / 打开设置 / 切换主题等操作以及模式切换），不再只是聚焦侧栏搜索框。
+- 项目选择：输入框的工作目录控件改为可搜索的项目下拉，列出最近目录并提供 **不使用项目** 与 **添加项目**，底层换成新的项目弹窗与目录浏览器；保存的最近目录会做规范化。
+- 头像：侧栏恢复本地用户头像（上传 / 更换 / 恢复默认），并在 Chat 与协作空间的用户气泡上展示；Agent 气泡展示 Bot 头像，并跟随工作中与失败状态。
+- Command Code Agent：新增 Agent 预设（`command-code acp`），含更新器条目、`COMMAND_CODE_API_KEY` 登录环境变量导入、图标与设置中的托管 Agent 条目。
+
 ## 0.0.14
 
 ### English
