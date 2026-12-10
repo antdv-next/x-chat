@@ -347,6 +347,17 @@ export function catalog(): AgentPreset[] {
       probe: "dsh",
       homepage: "https://github.com/deepseek-ai/deepseek-harness",
     },
+    {
+      // `cmd` 是 Windows 的系统 shell，官方文档要求跨平台一律用 `command-code`。
+      id: "command-code",
+      name: "Command Code",
+      description: "Command Code CLI，原生 ACP（command-code acp）",
+      command: "command-code",
+      args: ["acp"],
+      probe: "command-code",
+      loginCommand: "command-code login",
+      homepage: "https://commandcode.ai",
+    },
   ];
 }
 

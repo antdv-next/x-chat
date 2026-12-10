@@ -9,14 +9,16 @@ vi.mock("../store", async () => {
     ready: true,
     activeId: null as string | null,
     navMode: "chat" as "chat" | "bot" | "space",
-    search: "",
+    commandMenuOpen: false,
+    settingsOpen: false,
+    userAvatar: "",
     settings: { conversationGroupBy: "project", bots: [] as Bot[] },
     metas: {} as Record<string, Meta>,
     lives: {}, transcripts: {}, turnOutcome: {},
     activeSpaceId: null as string | null,
     activeSpaceSessionId: null as string | null,
     spaces: {} as Record<string, Space>,
-    spaceTranscripts: {}, spaceMembers: {},
+    spaceTranscripts: {}, spaceMembers: {}, spacePendingDispatches: {}, spaceOutcome: {},
   });
   return {
     store,
@@ -31,14 +33,13 @@ vi.mock("../store", async () => {
     newConversation: vi.fn(), newConversationInDir: vi.fn(), newSpaceSession: vi.fn(), openBotChat: vi.fn(),
     openBots: vi.fn(), openSpaceDialog: vi.fn(), pin: vi.fn(), pinSpace: vi.fn(), remove: vi.fn(),
     removeWorktree: vi.fn(), rename: vi.fn(), saveSettings: vi.fn(), selectSpace: vi.fn(), selectSpaceSession: vi.fn(),
-    setArchived: vi.fn(), spaceOutcomeOf: vi.fn(), switchToRemoteHost: vi.fn(),
+    setArchived: vi.fn(), setUserAvatar: vi.fn(), spaceOutcomeOf: vi.fn(), switchToRemoteHost: vi.fn(),
   };
 });
 vi.mock("../api", () => ({ inApp: true }));
 vi.mock("../remote/hosts", () => ({ activeRemoteHost: () => null, remoteState: { hasLocalHost: true } }));
 vi.mock("../botAvatar", () => ({ stateForLiveStatus: () => "idle" }));
 vi.mock("@antdv-next/x", () => ({ Conversations: {} }));
-vi.mock("@antdv-next/pro", () => ({ CategorySearch: {} }));
 vi.mock("@antdv-next/icons", () => ({
   ArrowLeftOutlined: {}, CopyOutlined: {}, DeleteOutlined: {}, EditOutlined: {}, InboxOutlined: {},
   InfoCircleOutlined: {}, MessageOutlined: {}, PushpinFilled: {}, PushpinOutlined: {}, SettingOutlined: {},
@@ -50,31 +51,57 @@ vi.mock("antdv-next", () => ({
 vi.mock("@iconify/vue", () => ({ Icon: {}, addCollection: vi.fn() }));
 vi.mock("virtual:iconify-lucide", () => ({ default: {} }));
 vi.mock("./BotAvatar.vue", () => ({ default: {} }));
+vi.mock("./CommandMenu.vue", () => ({ default: {} }));
+vi.mock("./ProjectDialog.vue", () => ({ default: {} }));
 vi.mock("./ProviderIcon.vue", () => ({ default: {} }));
 vi.mock("./RemoteHostSwitcher.vue", () => ({ default: {} }));
 vi.mock("./SpaceAvatarStack.vue", () => ({ default: {} }));
 
-import { remove, select, store } from "../store";
+import {
+  archiveSpaceSession, newConversation, openBotChat, openBots, openSpaceDialog, remove, select,
+  selectSpaceSession, setArchived, setNavMode, store,
+} from "../store";
 import AppSidebar from "./AppSidebar.vue";
 
 type Panel = "project" | "bot";
+type ArchivedBotGroup = { botId: string; name: string; deleted: boolean; metas: Meta[] };
+type CommandItem = {
+  value: string;
+  label: string;
+  description?: string;
+  icon?: string;
+  shortcut?: string | string[];
+  trailing?: string;
+  keywords?: string[];
+  group?: string;
+  disabled?: boolean;
+  onSelect?: () => void;
+};
 type Sidebar = {
   items: ConversationItemType[];
   visibleMetas: Meta[];
   visibleSelectedIds: string[];
   selectedIds: Set<string>;
   selectedCount: number;
-  botSearch: string;
-  spaceSearch: string;
   showArchived: boolean;
+  showArchivedBots: boolean;
+  showArchivedSpaces: boolean;
   expandedAllProjects: Set<string>;
   expandedAllBotIds: Set<string>;
   expandedProjectKeys: string[];
-  isBotExpanded: (id: string) => boolean;
-  botItemsOf: (id: string) => ConversationItemType[];
+  expandedBotKeys: string[];
+  botGroupKeys: string[];
+  botItems: ConversationItemType[];
+  archivedBotCount: number;
+  archivedBotGroups: ArchivedBotGroup[];
+  archivedBotItems: ConversationItemType[];
+  isRowDisabled: (m?: Meta | null) => boolean;
+  menuFor: (item: ConversationItemType) => { items: { key?: string }[]; onClick: (info: { key: string }) => void };
+  onBotActiveChange: (key: string) => void;
+  toggleArchive: (m: Meta) => Promise<void>;
   onConvActiveChange: (key: string) => void;
   onProjectExpand: (keys: string[]) => void;
-  toggleBotRow: (id: string) => void;
+  onBotExpand: (keys: string[]) => void;
   toggleBotShowAll: (id: string) => void;
   enterSelectMode: () => void;
   toggleSelectAll: () => void;
@@ -82,9 +109,23 @@ type Sidebar = {
   confirmBatchDelete: () => Promise<void>;
   activeSpaceSessions: (sp: Space) => SpaceSession[];
   visibleActiveSpaceSessions: (sp: Space) => SpaceSession[];
+  archivedViewSessions: (sp: Space) => SpaceSession[];
+  visibleArchivedViewSessions: (sp: Space) => SpaceSession[];
+  visibleSpaces: Space[];
+  archivedSpaceBadgeCount: number;
+  onRestoreSpaceSession: (spaceId: string, sessionId: string) => void;
   toggleSpaceShowAll: (id: string) => void;
-  renderConvLabel: (item: ConversationItemType, inBotGroup?: boolean) => any;
+  renderConvRow: (item: ConversationItemType) => any;
   renderProjectGroupLabel: (group: string, info: { groupInfo: { data: unknown[] } }) => any;
+  commandMenuOpen: boolean;
+  commandTab: string;
+  commandItems: CommandItem[];
+  commandSessions: CommandItem[];
+  commandActions: CommandItem[];
+  commandSuggestions: string[];
+  panelNotifs: { id: string; spaceId?: string; kind: string; title: string; status: string; agentId?: string; avatar?: string }[];
+  openNotif: (n: { id: string; spaceId?: string }) => void;
+  markAllNotifsRead: () => void;
 };
 const renderer = createRenderer<object, object>({
   patchProp() {}, insert() {}, remove() {}, createElement: () => ({}), createText: () => ({}), createComment: () => ({}),
@@ -112,24 +153,20 @@ function seed(panel: Panel, count = 8): Meta[] {
   store.metas = Object.fromEntries(list.map((m) => [m.id, m]));
   return list;
 }
-function search(vm: Sidebar, panel: Panel, query: string) {
-  if (panel === "project") store.search = query;
-  else vm.botSearch = query;
-}
 function toggleShowAll(vm: Sidebar, panel: Panel) {
   if (panel === "project") vm.onConvActiveChange("__proj_more__:/project");
-  else vm.toggleBotShowAll("bot");
+  else vm.onBotActiveChange("__bot_more__:bot");
 }
 function showingAll(vm: Sidebar, panel: Panel): boolean {
   return panel === "project" ? vm.expandedAllProjects.has("/project") : vm.expandedAllBotIds.has("bot");
 }
 function collapseRow(vm: Sidebar, panel: Panel) {
   if (panel === "project") vm.onProjectExpand([]);
-  else vm.toggleBotRow("bot");
+  else vm.onBotExpand([]);
 }
 function expandRow(vm: Sidebar, panel: Panel) {
   if (panel === "project") vm.onProjectExpand(["/project"]);
-  else vm.toggleBotRow("bot");
+  else vm.onBotExpand(["bot"]);
 }
 const ids = (list: Meta[]) => list.map((m) => m.id);
 
@@ -144,10 +181,11 @@ beforeEach(() => {
   store.ready = true;
   store.activeId = null;
   store.navMode = "chat";
-  store.search = "";
+  store.commandMenuOpen = false;
+  store.settingsOpen = false;
   store.settings = {
     theme: "system", sendKey: "enter", autoAllow: false, notifyNeedYou: true,
-    notifyTurnDone: true, notifySound: false, defaultAgent: "agent", recentDirs: [], agents: {}, customAgents: [],
+    notifyTurnDone: true, notifySound: false, notifyInApp: true, defaultAgent: "agent", recentDirs: [], agents: {}, customAgents: [],
     conversationGroupBy: "project", bots: [bot()],
   };
   store.metas = {};
@@ -159,6 +197,8 @@ beforeEach(() => {
   store.spaces = {};
   store.spaceTranscripts = {};
   store.spaceMembers = {};
+  store.spacePendingDispatches = {};
+  store.spaceOutcome = {};
 });
 afterEach(() => {
   for (const unmount of unmounts.splice(0)) unmount();
@@ -168,10 +208,7 @@ afterEach(() => {
 describe("fork marker", () => {
   const item = (m: Meta): ConversationItemType =>
     ({ key: m.id, label: m.title, "data-meta": m }) as unknown as ConversationItemType;
-  const titleNode = (vnode: any) => {
-    const row = vnode.children.find((c: any) => c?.props?.class === "conv-row");
-    return row.children.find((c: any) => c?.props?.class === "conv-title");
-  };
+  const titleNode = (vnode: any) => vnode.children.find((c: any) => c?.props?.class === "conv-title");
   const forkMark = (vnode: any) =>
     titleNode(vnode).children.find((c: any) => c?.props?.class === "conv-fork-mark");
 
@@ -179,7 +216,7 @@ describe("fork marker", () => {
     const child = meta("child", { title: "Chat 1", forkedFrom: "parent", forkedFromTurnId: "u1" });
     store.metas[child.id] = child;
     const vm = mountSidebar();
-    const vnode = vm.renderConvLabel(item(child));
+    const vnode = vm.renderConvRow(item(child));
     expect(forkMark(vnode)?.children).toBe("分叉 · ");
     expect(titleNode(vnode).children).toContain("Chat 1");
     expect(store.metas[child.id].title).toBe("Chat 1");
@@ -189,7 +226,7 @@ describe("fork marker", () => {
     const plain = meta("plain", { title: "Chat 2" });
     store.metas[plain.id] = plain;
     const vm = mountSidebar();
-    expect(forkMark(vm.renderConvLabel(item(plain)))).toBeUndefined();
+    expect(forkMark(vm.renderConvRow(item(plain)))).toBeUndefined();
   });
 });
 
@@ -202,14 +239,14 @@ describe("sidebar polish", () => {
       "data-more-expanded": false,
       "data-more-remaining": 2,
     } as unknown as ConversationItemType;
-    const expanded = vm.renderConvLabel(moreItem);
+    const expanded = vm.renderConvRow(moreItem);
     expect(expanded.props.class).toBe("xc-conv-more-label");
     expect(expanded.children).toHaveLength(1);
     expect(expanded.children[0].type).toBe("span");
     expect(expanded.children[0].children).toBe("展开全部 (还有 2 条)");
 
     const collapseItem = { ...moreItem, "data-more-expanded": true } as unknown as ConversationItemType;
-    const collapsed = vm.renderConvLabel(collapseItem);
+    const collapsed = vm.renderConvRow(collapseItem);
     expect(collapsed.props.class).toBe("xc-conv-more-label");
     expect(collapsed.children).toHaveLength(1);
     expect(collapsed.children[0].type).toBe("span");
@@ -225,9 +262,8 @@ describe("sidebar polish", () => {
   it("assigns distinct keys to status badge variants so Vue unmounts pills on transition", () => {
     const vm = mountSidebar();
     const statusOf = (m: Meta) => {
-      const vnode = vm.renderConvLabel({ key: m.id, label: m.title, "data-meta": m } as unknown as ConversationItemType);
-      const row = vnode.children.find((c: any) => c?.props?.class === "conv-row");
-      return row.children[2];
+      const vnode = vm.renderConvRow({ key: m.id, label: m.title, "data-meta": m } as unknown as ConversationItemType);
+      return vnode.children.find((c: any) => typeof c?.props?.class === "string" && c.props.class.startsWith("st-pill"));
     };
 
     const m = meta("s1", { title: "Chat", preview: "Reply" });
@@ -244,25 +280,21 @@ describe("sidebar polish", () => {
     store.turnOutcome[m.id] = "done";
     const done = statusOf(m);
 
-    const keys = [need, run, err, unseen, done].map((n) => n?.key);
-    expect(keys).toEqual(["need", "run", "err", "unseen", "done"]);
-    expect(new Set(keys).size).toBe(5);
+    const keys = [need, run, err, unseen].map((n) => n?.key);
+    expect(keys).toEqual(["need", "run", "err", "unseen"]);
+    expect(new Set(keys).size).toBe(4);
+    expect(done).toBeUndefined();
   });
 });
 
 describe.each<Panel>(["project", "bot"])("%s preview visibility", (panel) => {
-  it.each([7, 8])("keeps a selected search result at rank %i visible after clearing search", async (rank) => {
+  it.each([7, 8])("reveals a row selected at rank %i after mount", async (rank) => {
     const list = seed(panel);
     store.activeId = list[0].id;
     const vm = mountSidebar();
     expect(vm.visibleMetas).toHaveLength(6);
-    search(vm, panel, `Chat ${rank}`);
-    await nextTick();
-    expect(ids(vm.visibleMetas)).toEqual([list[rank - 1].id]);
     if (panel === "project") vm.onConvActiveChange(list[rank - 1].id);
     else await select(list[rank - 1].id);
-    await nextTick();
-    search(vm, panel, "");
     await nextTick();
     expect(showingAll(vm, panel)).toBe(true);
     expect(ids(vm.visibleMetas)).toEqual(ids(list));
@@ -270,14 +302,15 @@ describe.each<Panel>(["project", "bot"])("%s preview visibility", (panel) => {
 
   it("reveals a current id restored before mount, including a closed group", () => {
     const list = seed(panel);
-    storage.set("x-chat.collapsedProjects", JSON.stringify(["/project"]));
+    const group = panel === "project" ? "/project" : "bot";
+    storage.set(panel === "project" ? "x-chat.collapsedProjects" : "x-chat.collapsedBots", JSON.stringify([group]));
     store.settings!.bots = [bot("first"), bot("second"), bot("third"), bot()];
     store.activeId = list[6].id;
     const vm = mountSidebar();
     expect(showingAll(vm, panel)).toBe(true);
     expect(ids(vm.visibleMetas)).toEqual(ids(list));
-    if (panel === "project") expect(vm.expandedProjectKeys).toContain("/project");
-    else expect(vm.isBotExpanded("bot")).toBe(true);
+    if (panel === "project") expect(vm.expandedProjectKeys).toContain(group);
+    else expect(vm.expandedBotKeys).toContain(group);
   });
 
   it("reveals the current id when its metadata arrives after mount", async () => {
@@ -335,7 +368,7 @@ describe.each<Panel>(["project", "bot"])("%s preview visibility", (panel) => {
     expect(showingAll(vm, panel)).toBe(true);
   });
 
-  it("keeps six-item previews, unrestricted search, and repeated expand/collapse", async () => {
+  it("keeps six-item previews and repeated expand/collapse", async () => {
     const list = seed(panel);
     const vm = mountSidebar();
     for (let i = 0; i < 3; i++) {
@@ -346,18 +379,13 @@ describe.each<Panel>(["project", "bot"])("%s preview visibility", (panel) => {
       toggleShowAll(vm, panel);
       await nextTick();
     }
-    search(vm, panel, "Chat");
-    await nextTick();
-    expect(ids(vm.visibleMetas)).toEqual(ids(list));
-    if (panel === "project") expect(vm.items).toHaveLength(8);
-    else expect(vm.botItemsOf("bot")).toHaveLength(8);
-    search(vm, panel, "");
-    await nextTick();
     expect(showingAll(vm, panel)).toBe(false);
     expect(vm.visibleMetas).toHaveLength(6);
+    if (panel === "project") expect(vm.items).toHaveLength(7);
+    else expect(vm.botItems).toHaveLength(7);
   });
 
-  it("preserves manual collapse across metadata/rank/search changes and same-id selection", async () => {
+  it("preserves manual collapse across metadata/rank changes and same-id selection", async () => {
     const list = seed(panel);
     store.activeId = list[6].id;
     const vm = mountSidebar();
@@ -368,10 +396,7 @@ describe.each<Panel>(["project", "bot"])("%s preview visibility", (panel) => {
     store.settings!.bots = store.settings!.bots!.map((b) => ({ ...b, description: "Updated" }));
     await nextTick();
     expect(showingAll(vm, panel)).toBe(false);
-    search(vm, panel, "Renamed");
     await select(list[6].id);
-    await nextTick();
-    search(vm, panel, "");
     await nextTick();
     expect(showingAll(vm, panel)).toBe(false);
     expect(vm.visibleMetas).toHaveLength(6);
@@ -517,7 +542,280 @@ describe("group eligibility and mode transitions", () => {
       expect(vm.visibleActiveSpaceSessions(sp)).toEqual(ordered);
       vm.toggleSpaceShowAll(sp.id);
     }
-    vm.spaceSearch = "Topic";
-    expect(vm.visibleActiveSpaceSessions(sp)).toEqual(ordered);
+  });
+});
+
+describe("Bot groups and archive view", () => {
+  it("drops every row of a collapsed Bot group", async () => {
+    const list = seed("bot", 3);
+    const vm = mountSidebar();
+    expect(ids(vm.visibleMetas)).toEqual(ids(list));
+    vm.onBotExpand([]);
+    await nextTick();
+    expect(vm.visibleMetas).toEqual([]);
+  });
+
+  it("keeps archived Bot sessions out of the lists and groups them in the archive view", async () => {
+    store.navMode = "bot";
+    store.metas = {
+      live: meta("live", { botId: "bot", updatedAt: 30 }),
+      archived: meta("archived", { botId: "bot", archived: true, updatedAt: 20 }),
+      orphan: meta("orphan", { botId: "gone", botName: "Gone", archived: true, updatedAt: 10 }),
+    };
+    const vm = mountSidebar();
+    expect(vm.archivedBotCount).toBe(2);
+    expect(vm.botItems.map((i) => i.key)).toEqual(["live"]);
+    expect(ids(vm.visibleMetas)).toEqual(["live"]);
+
+    vm.showArchivedBots = true;
+    await nextTick();
+    expect(vm.archivedBotGroups.map((g) => g.botId)).toEqual(["bot", "gone"]);
+    expect(vm.archivedBotGroups.map((g) => g.deleted)).toEqual([false, true]);
+    expect(vm.archivedBotItems.map((i) => [i.key, (i as unknown as { group?: string }).group])).toEqual([
+      ["archived", "已归档"],
+      ["orphan", "已归档"],
+    ]);
+    // Rows of a deleted Bot stay visible in the archive view but stay out of the selection scope.
+    expect(ids(vm.visibleMetas)).toEqual(["archived"]);
+  });
+
+  it("previews six rows per Bot and keeps the rest behind a more item", async () => {
+    const list = seed("bot", 8);
+    const vm = mountSidebar();
+    const more = vm.botItems[vm.botItems.length - 1] as unknown as {
+      key: string; class: string; group?: string;
+      "data-more-group": string; "data-more-expanded": boolean; "data-more-remaining": number;
+    };
+    expect(vm.botItems.map((i) => i.key)).toEqual([...ids(list.slice(0, 6)), "__bot_more__:bot"]);
+    expect(more.class).toBe("xc-conv-more-item");
+    expect(more.group).toBe("bot");
+    expect(more["data-more-group"]).toBe("bot");
+    expect(more["data-more-expanded"]).toBe(false);
+    expect(more["data-more-remaining"]).toBe(2);
+    expect(vm.renderConvRow(more as unknown as ConversationItemType).children[0].children).toBe("展开全部 (还有 2 条)");
+
+    vm.onBotActiveChange("__bot_more__:bot");
+    await nextTick();
+    expect(vm.botItems.map((i) => i.key)).toEqual([...ids(list), "__bot_more__:bot"]);
+    expect(vm.renderConvRow(vm.botItems[vm.botItems.length - 1] as unknown as ConversationItemType).children[0].children).toBe("收起");
+  });
+
+  it("keeps an empty Bot group header behind a hidden row", async () => {
+    store.navMode = "bot";
+    store.settings!.bots = [bot()];
+    const vm = mountSidebar();
+    expect(vm.botGroupKeys).toEqual(["bot"]);
+    expect(vm.botItems.map((i) => i.key)).toEqual(["__bot_empty__:bot"]);
+    expect(vm.botItems[0].class).toBe("xc-conv-empty-item");
+    expect(vm.renderConvRow(vm.botItems[0]).type).toBe("span");
+
+    vm.onBotActiveChange("__bot_empty__:bot");
+    await nextTick();
+    expect(openBotChat).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("persists collapsed Bot groups across mounts", async () => {
+    seed("bot", 2);
+    const vm = mountSidebar();
+    expect(vm.expandedBotKeys).toEqual(["bot"]);
+    vm.onBotExpand([]);
+    await nextTick();
+    expect(vm.expandedBotKeys).toEqual([]);
+    expect(JSON.parse(storage.get("x-chat.collapsedBots") ?? "[]")).toEqual(["bot"]);
+
+    const reopened = mountSidebar();
+    expect(reopened.expandedBotKeys).toEqual([]);
+    reopened.onBotExpand(["bot"]);
+    await nextTick();
+    expect(reopened.expandedBotKeys).toEqual(["bot"]);
+    expect(JSON.parse(storage.get("x-chat.collapsedBots") ?? "[]")).toEqual([]);
+  });
+});
+
+describe("rows whose Bot was deleted", () => {
+  const orphan = () => meta("orphan", { botId: "gone", botName: "Gone", archived: true });
+  const item = (m: Meta) => ({ key: m.id, label: m.title, "data-meta": m }) as unknown as ConversationItemType;
+
+  it("renders the row as disabled", () => {
+    const m = orphan();
+    store.metas = { [m.id]: m };
+    const vm = mountSidebar();
+    expect(vm.isRowDisabled(m)).toBe(true);
+    const vnode = vm.renderConvRow(item(m));
+    expect(vnode.props["data-disabled"]).toBe("true");
+    expect(vnode.props["aria-disabled"]).toBe("true");
+  });
+
+  it("offers only delete and blocks opening, restoring, and selecting", async () => {
+    const m = orphan();
+    store.navMode = "bot";
+    store.metas = { [m.id]: m };
+    const vm = mountSidebar();
+    const menu = vm.menuFor(item(m));
+    expect(menu.items.map((i) => i.key)).toEqual(["delete"]);
+
+    menu.onClick({ key: "archive" });
+    await vm.toggleArchive(m);
+    expect(setArchived).not.toHaveBeenCalled();
+
+    vm.onBotActiveChange(m.id);
+    await nextTick();
+    expect(select).not.toHaveBeenCalled();
+
+    vm.enterSelectMode();
+    vm.toggleItemSelected(m.id);
+    expect(vm.selectedCount).toBe(0);
+  });
+});
+
+describe("Space archive view", () => {
+  const session = (id: string, extra: Partial<SpaceSession> = {}): SpaceSession =>
+    ({ id, name: id, createdAt: 0, updatedAt: 1, ...extra });
+  const space = (id: string, extra: Partial<Space> = {}): Space => ({
+    id, name: id, memberBotIds: [], createdAt: 0, updatedAt: 0, status: "idle", sessions: [], ...extra,
+  });
+
+  it("lists only live sessions in a space and moves archived ones into the archive view", async () => {
+    store.navMode = "space";
+    const live = space("live", {
+      sessions: [session("s1", { name: "Live", updatedAt: 5 }), session("s2", { name: "Old", archived: true, updatedAt: 9 })],
+    });
+    const old = space("old", { archived: true, sessions: [session("s3", { name: "Kept", updatedAt: 3 })] });
+    store.spaces = { live, old };
+    const vm = mountSidebar();
+
+    expect(vm.visibleSpaces.map((sp) => sp.id)).toEqual(["live"]);
+    expect(vm.activeSpaceSessions(live).map((s) => s.id)).toEqual(["s1"]);
+    expect(vm.archivedSpaceBadgeCount).toBe(2);
+
+    vm.showArchivedSpaces = true;
+    await nextTick();
+    expect(vm.visibleSpaces.map((sp) => sp.id)).toEqual(["live", "old"]);
+    expect(vm.visibleArchivedViewSessions(live).map((s) => s.id)).toEqual(["s2"]);
+    expect(vm.visibleArchivedViewSessions(old).map((s) => s.id)).toEqual(["s3"]);
+  });
+
+  it("ignores restore requests for a space that no longer exists", () => {
+    const vm = mountSidebar();
+    vm.onRestoreSpaceSession("gone", "s1");
+    expect(archiveSpaceSession).not.toHaveBeenCalled();
+  });
+});
+
+describe("command menu and notifications", () => {
+  const session = (id: string, extra: Partial<SpaceSession> = {}): SpaceSession =>
+    ({ id, name: id, createdAt: 0, updatedAt: 1, ...extra });
+  const space = (id: string, extra: Partial<Space> = {}): Space => ({
+    id, name: id, memberBotIds: [], createdAt: 0, updatedAt: 0, status: "idle", sessions: [], ...extra,
+  });
+  const pick = (list: CommandItem[], value: string) => {
+    const item = list.find((it) => it.value === value);
+    if (!item) throw new Error(`missing command ${value}`);
+    return item;
+  };
+
+  it("lists chat sessions with actions, tabs, suggestions and shortcuts", async () => {
+    const list = seed("project", 3);
+    store.metas[list[0].id].archived = true;
+    const vm = mountSidebar();
+    expect(vm.commandSessions.map((it) => [it.value, it.group])).toEqual([
+      ["conv:project-1", "project"],
+      ["conv:project-2", "project"],
+      ["conv:project-3", "project"],
+    ]);
+    expect(vm.commandSessions[0].description).toBe("已归档 · project · Agent");
+    expect(vm.commandSuggestions).toEqual(vm.commandSessions.map((it) => it.value));
+    expect(vm.commandItems.map((it) => it.value)).toEqual([
+      ...vm.commandSessions.map((it) => it.value),
+      ...vm.commandActions.map((it) => it.value),
+    ]);
+
+    vm.commandTab = "session";
+    await nextTick();
+    expect(vm.commandItems).toEqual(vm.commandSessions);
+    vm.commandTab = "action";
+    await nextTick();
+    expect(vm.commandItems).toEqual(vm.commandActions);
+
+    pick(vm.commandActions, "act:new-chat").onSelect?.();
+    expect(newConversation).toHaveBeenCalled();
+    pick(vm.commandActions, "act:settings").onSelect?.();
+    expect(store.settingsOpen).toBe(true);
+    pick(vm.commandActions, "act:archive-view").onSelect?.();
+    await nextTick();
+    expect(vm.showArchived).toBe(true);
+    expect(pick(vm.commandActions, "act:archive-view").label).toBe("返回列表");
+    pick(vm.commandActions, "act:mode-bot").onSelect?.();
+    expect(setNavMode).toHaveBeenCalledWith("bot");
+  });
+
+  it("groups Bot sessions by Bot and disables rows whose Bot was deleted", () => {
+    store.navMode = "bot";
+    store.metas = {
+      live: meta("live", { botId: "bot", updatedAt: 30 }),
+      orphan: meta("orphan", { botId: "gone", botName: "Gone", updatedAt: 20 }),
+    };
+    const vm = mountSidebar();
+    expect(vm.commandSessions.map((it) => [it.value, it.group, it.disabled])).toEqual([
+      ["conv:live", "bot", false],
+      ["conv:orphan", "Gone", true],
+    ]);
+    expect(vm.commandActions.map((it) => it.value)).toEqual([
+      "act:new-bot", "act:manage-bots", "act:archive-view", "act:settings", "act:theme",
+      "act:mode-chat", "act:mode-space",
+    ]);
+    pick(vm.commandActions, "act:new-bot").onSelect?.();
+    expect(openBots).toHaveBeenCalledWith("create");
+  });
+
+  it("lists space sessions grouped by space and opens the picked one", () => {
+    store.navMode = "space";
+    store.spaces = {
+      sp: space("sp", {
+        name: "Space",
+        sessions: [session("s1", { name: "Topic", updatedAt: 2 }), session("s2", { name: "Old", archived: true, updatedAt: 1 })],
+      }),
+    };
+    const vm = mountSidebar();
+    expect(vm.commandSessions.map((it) => [it.value, it.group, it.icon])).toEqual([
+      ["space:sp:s1", "Space", "lucide:hash"],
+      ["space:sp:s2", "Space", "lucide:archive"],
+    ]);
+    vm.commandSessions[0].onSelect?.();
+    expect(selectSpaceSession).toHaveBeenCalledWith("sp", "s1");
+    pick(vm.commandActions, "act:new-space").onSelect?.();
+    expect(openSpaceDialog).toHaveBeenCalledWith(null);
+  });
+
+  it("collects pending, failed and finished Bot sessions for the bell", () => {
+    store.navMode = "bot";
+    store.metas = {
+      need: meta("need", { botId: "bot", pending: 1, updatedAt: 3 }),
+      err: meta("err", { botId: "bot", updatedAt: 2 }),
+      done: meta("done", { botId: "bot", updatedAt: 1 }),
+    };
+    store.lives = { err: { status: "error" } } as never;
+    store.turnOutcome = { done: "unseen" };
+    const vm = mountSidebar();
+    expect(vm.panelNotifs.map((n) => [n.id, n.kind, n.status])).toEqual([
+      ["need", "need", "待确认"],
+      ["err", "err", "失败"],
+      ["done", "ok", "已完成"],
+    ]);
+
+    vm.markAllNotifsRead();
+    expect(store.turnOutcome.done).toBe("done");
+  });
+
+  it("opens a space session from its notification", () => {
+    store.navMode = "space";
+    store.spaces = { sp: space("sp", { sessions: [session("s1", { name: "Topic", updatedAt: 2 })] }) };
+    store.spaceOutcome = { s1: "unseen" };
+    const vm = mountSidebar();
+    expect(vm.panelNotifs.map((n) => [n.id, n.kind, n.status])).toEqual([["s1", "ok", "已完成"]]);
+
+    vm.openNotif(vm.panelNotifs[0]);
+    expect(selectSpaceSession).toHaveBeenCalledWith("sp", "s1");
   });
 });

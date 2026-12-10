@@ -86,6 +86,7 @@ func shouldImportLoginEnv(k string) bool {
 	switch k {
 	case "PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "NVM_DIR", "MISE_DATA_DIR", "VOLTA_HOME", "PNPM_HOME", "BUN_INSTALL",
 		"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "OPENAI_API_KEY", "OPENAI_BASE_URL", "CODEX_API_KEY",
+		"COMMAND_CODE_API_KEY",
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy", "ALL_PROXY", "all_proxy":
 		return true
 	}

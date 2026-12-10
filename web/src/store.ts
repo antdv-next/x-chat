@@ -81,8 +81,6 @@ const idleLive = (): LiveState => ({
 });
 
 const initialStoredCwd = localStorage.getItem("x-chat.cwd");
-// Older builds persisted a local user avatar here; nothing reads it anymore.
-localStorage.removeItem("x-chat.userAvatar");
 const initialNavMode = ((): NavMode => {
   const v = localStorage.getItem("x-chat.navMode");
   if (v === "bot" || v === "space") return v;
@@ -155,7 +153,8 @@ export const store = reactive({
   botsOpen: false,
   botsInitialMode: "list" as "list" | "create",
   botsInitialBotId: null as string | null,
-  search: "",
+  commandMenuOpen: false,
+  userAvatar: localStorage.getItem("x-chat.userAvatar") || "",
   /** Tracks turn completion outcomes per conversation for sidebar status badges. */
   turnOutcome: {} as Record<string, "done" | "unseen" | "error">,
   /** Cached ACP model lists per agentId so New Chat, Bot and Space can pick models before connecting. */
@@ -287,6 +286,15 @@ function captureModels(agentId: string | undefined, configOptions: ConfigOption[
     } catch {
       /* ignore quota errors */
     }
+  }
+}
+
+export function setUserAvatar(dataUrl: string) {
+  store.userAvatar = dataUrl;
+  if (dataUrl) {
+    localStorage.setItem("x-chat.userAvatar", dataUrl);
+  } else {
+    localStorage.removeItem("x-chat.userAvatar");
   }
 }
 
@@ -2183,4 +2191,41 @@ export async function saveSettings(patch: Partial<Settings>) {
       void refreshModels(id).catch(() => {});
     }
   }
+}
+
+function normalizeProjectDir(p: string): string {
+  const trimmed = p.trim().replace(/\\/g, "/");
+  if (!trimmed) return "";
+  if (trimmed === "/" || /^[a-zA-Z]:\/?$/.test(trimmed)) return trimmed.replace(/\/?$/, "/");
+  return trimmed.replace(/\/+$/, "");
+}
+
+// Settings writes race with the host's own `settings` pushes, so project edits
+// read the latest list when they run and never overlap each other.
+let projectWrite: Promise<unknown> = Promise.resolve();
+
+function queueProjectWrite(run: () => Promise<void>): Promise<void> {
+  const next = projectWrite.then(run, run);
+  projectWrite = next.catch(() => {});
+  return next;
+}
+
+export function addProjectDir(dir: string): Promise<void> {
+  const clean = normalizeProjectDir(dir);
+  if (!clean) return Promise.resolve();
+  return queueProjectWrite(async () => {
+    if (!store.settings) return;
+    const rest = (store.settings.recentDirs ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
+    await saveSettings({ recentDirs: [clean, ...rest] });
+  });
+}
+
+export function removeProjectDir(dir: string): Promise<void> {
+  const clean = normalizeProjectDir(dir);
+  if (!clean) return Promise.resolve();
+  return queueProjectWrite(async () => {
+    if (!store.settings) return;
+    const rest = (store.settings.recentDirs ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
+    await saveSettings({ recentDirs: rest });
+  });
 }

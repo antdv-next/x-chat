@@ -6,11 +6,13 @@ import { ForkOutlined, ReloadOutlined, WarningOutlined } from "@antdv-next/icons
 import { Image } from "antdv-next";
 import { computed, h, ref } from "vue";
 import { parseInjectedPrompt } from "../promptContext";
-import { activeMeta } from "../store";
+import { stateForTurn } from "../botAvatar";
+import { activeMeta, store } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
 import { answerText, splitSkillPrefix, userText, type Segment, type Turn } from "../transcript";
 import { extractTurnDiffs } from "../turnDiffs";
 import type { Block, PlanEntry } from "../types";
+import BotAvatar from "./BotAvatar.vue";
 import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import TaskDurationDivider, { type TaskRunStatus } from "./TaskDurationDivider.vue";
@@ -24,6 +26,7 @@ const props = defineProps<{
   agentId?: string;
   agentName?: string;
   botName?: string;
+  botAvatar?: string;
   live: boolean;
   isLast?: boolean;
   pendingPerm?: boolean;
@@ -76,6 +79,15 @@ const ended = computed(() => Boolean(props.turn.end));
 const streaming = computed(() => props.live && !ended.value);
 const failed = computed(
   () => Boolean(props.turn.end && props.turn.end.stopReason !== "end_turn" && props.turn.end.stopReason !== "cancelled"),
+);
+const botState = computed(() =>
+  stateForTurn({
+    turn: props.turn,
+    streaming: streaming.value,
+    failed: failed.value,
+    isLast: Boolean(props.isLast),
+    pendingPerm: Boolean(props.pendingPerm),
+  }),
 );
 const toolCallCount = computed(() =>
   props.turn.segments.reduce((n, seg) => (seg.kind === "tools" ? n + seg.calls.length : n), 0),
@@ -370,7 +382,7 @@ const actionItems = computed<ActionItemType[]>(() => {
       </div>
     </div>
 
-    <!-- User Bubble -->
+    <!-- User Bubble with local custom avatar -->
     <div v-if="turn.user" class="mine mb-3 animate-xc-bubble-in">
       <Bubble
         placement="end"
@@ -379,6 +391,26 @@ const actionItems = computed<ActionItemType[]>(() => {
         class="xc-user-bubble w-full"
         :content="displayUserPrompt || ' '"
       >
+        <template #avatar>
+          <div class="mt-[5px] w-8 h-8 rounded-full inline-flex items-center justify-center overflow-hidden flex-none bg-surface glass-sm border border-solid border-line-strong shadow-card text-ink-2">
+            <img v-if="store.userAvatar" :src="store.userAvatar" alt="用户头像" class="w-full h-full object-cover block" />
+            <!-- Lucide User -->
+            <svg
+              v-else
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              class="w-[15px] h-[15px]"
+            >
+              <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+          </div>
+        </template>
+
         <template #content>
           <div class="flex flex-col gap-2">
             <div v-if="userImages.length" class="xc-turn-imgs flex gap-[6px] flex-wrap justify-start">
@@ -443,6 +475,26 @@ const actionItems = computed<ActionItemType[]>(() => {
         class="xc-agent-bubble w-full"
         :content="text || ' '"
       >
+        <template #avatar>
+          <BotAvatar
+            v-if="botName"
+            :avatar="botAvatar"
+            :name="botName"
+            :size="32"
+            :state="botState"
+            :animated="streaming"
+            :halo="false"
+            interactive
+          />
+          <div
+            v-else
+            class="w-8 h-8 rounded-full inline-flex items-center justify-center overflow-hidden flex-none bg-surface glass-sm border border-solid border-line-strong shadow-card text-ink-2"
+            :title="agentName || 'Agent'"
+          >
+            <ProviderIcon :id="agentId || ''" :name="agentName" :size="17" />
+          </div>
+        </template>
+
         <template #header>
           <div class="flex items-center gap-[7px] h-8 leading-none">
             <span class="text-[12.5px] fw-580 text-ink-2">{{ botName || agentName || "Agent" }}</span>

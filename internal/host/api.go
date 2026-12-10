@@ -616,6 +616,7 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	if s.Agents == nil {
 		s.Agents = map[string]AgentOverride{}
 	}
+	s.RecentDirs = normalizeRecentDirs(s.RecentDirs)
 	if s.ConversationGroupBy != "project" {
 		s.ConversationGroupBy = "time"
 	}

@@ -16,7 +16,7 @@ import {
 } from "../store";
 import type { Block, ChatModelPref, WorktreeInfo } from "../types";
 import Composer from "./Composer.vue";
-import FolderPicker from "./FolderPicker.vue";
+import ProjectDialog from "./ProjectDialog.vue";
 import WindowControls from "./WindowControls.vue";
 
 const selected = ref<string>("");
@@ -681,7 +681,7 @@ const noAgent = computed(() => agents.value.length === 0);
       </p>
     </div>
 
-    <FolderPicker v-model:open="folderOpen" :path="cwd" @pick="pickDir" />
+    <ProjectDialog v-model:open="folderOpen" :value="cwd" @pick="pickDir" />
 
     <Modal
       :open="Boolean(deletingWt)"

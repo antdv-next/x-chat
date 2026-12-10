@@ -79,12 +79,7 @@ function onKey(e: KeyboardEvent) {
   } else if (key === "k") {
     e.preventDefault();
     store.sidebarCollapsed = false;
-    requestAnimationFrame(() => {
-      const id = store.navMode === "bot" ? "bot-search" : store.navMode === "space" ? "space-search" : "conv-search";
-      const el = document.getElementById(id);
-      const input = el instanceof HTMLInputElement ? el : el?.querySelector("input");
-      input?.focus();
-    });
+    store.commandMenuOpen = true;
   } else if (key === "b") {
     e.preventDefault();
     store.sidebarCollapsed = !store.sidebarCollapsed;

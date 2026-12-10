@@ -1,13 +1,11 @@
 <script setup lang="ts">
 import { Conversations } from "@antdv-next/x";
 import type { ConversationItemType } from "@antdv-next/x";
-import { CategorySearch, type CategorySearchOption, type CategorySearchRef, type CategorySearchValue } from "@antdv-next/pro";
 import {
-  ArrowLeftOutlined,
   CopyOutlined,
   DeleteOutlined,
   EditOutlined,
-  InboxOutlined,
+  InfoCircleOutlined,
   PushpinFilled,
   PushpinOutlined,
   SettingOutlined,
@@ -45,6 +43,7 @@ import {
   selectSpaceSession,
   setArchived,
   setNavMode,
+  setUserAvatar,
   sortedMetas,
   sortedSpaces,
   spaceOutcomeOf,
@@ -55,7 +54,8 @@ import {
 import { stateForLiveStatus } from "../botAvatar";
 import type { Meta, Space, SpaceSession } from "../types";
 import BotAvatar from "./BotAvatar.vue";
-import FolderPicker from "./FolderPicker.vue";
+import CommandMenu, { type CommandMenuItem } from "./CommandMenu.vue";
+import ProjectDialog from "./ProjectDialog.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import RemoteHostSwitcher from "./RemoteHostSwitcher.vue";
 import SpaceAvatarStack, { type SpaceStackAvatar } from "./SpaceAvatarStack.vue";
@@ -103,12 +103,24 @@ const deleteWithWorktree = ref(true);
 const deleteWithBranch = ref(false);
 const deleteBusy = ref(false);
 const showArchived = ref(false);
+const showArchivedBots = ref(false);
 
-// Chat toolbar: search row toggle, notification popover, section collapse
-const convSearchOpen = ref(false);
-const convSearchInput = ref<CategorySearchRef | null>(null);
-const convSearchPopupOpen = ref(false);
-const convTags = ref<CategorySearchValue>([]);
+// A row is unusable when the Bot that owns it is gone: settings.bots is the only
+// source of truth, and a removed Bot leaves its conversations behind.
+function isBotDeleted(botId?: string): boolean {
+  if (!botId || !store.settings) return false;
+  return !botById(botId);
+}
+
+function isRowDisabled(m?: Meta | null): boolean {
+  return Boolean(m?.botId) && isBotDeleted(m?.botId);
+}
+
+function isSpaceGone(spaceId: string): boolean {
+  return !store.spaces[spaceId];
+}
+
+// Chat toolbar: command menu trigger, notification popover, section collapse
 const bellOpen = ref(false);
 const collapsedSections = ref<Set<string>>(new Set());
 const projectPickerOpen = ref(false);
@@ -145,12 +157,12 @@ function onListContextMenu(e: MouseEvent) {
   const itemEl = target?.closest(".antd-conversations-item");
   const id = itemEl?.querySelector<HTMLElement>("[data-conv-id]")?.dataset.convId;
   if (!id) return;
-  const m = filtered.value.find((x) => x.id === id) ?? expandedBotMetas.value.find((x) => x.id === id);
+  const m = store.metas[id];
   if (!m) return;
   e.preventDefault();
   e.stopPropagation();
   const menuW = 152;
-  const menuH = isArchived(m.id) ? 128 : 160;
+  const menuH = isRowDisabled(m) ? 64 : isArchived(m.id) ? 128 : 160;
   convCtx.value = {
     open: true,
     x: Math.min(e.clientX, window.innerWidth - menuW - 8),
@@ -178,6 +190,7 @@ function exitSelectMode() {
 }
 
 function toggleItemSelected(id: string, range = false) {
+  if (isRowDisabled(store.metas[id])) return;
   const list = visibleMetas.value;
   const next = new Set(selectedIds.value);
   if (range && lastSelectedId.value) {
@@ -203,7 +216,7 @@ function onListClickCapture(e: MouseEvent) {
   if (!selecting.value && target?.closest(".antd-conversations-menu-icon")) return;
   const itemEl = target?.closest(".antd-conversations-item");
   const id = itemEl?.querySelector<HTMLElement>("[data-conv-id]")?.dataset.convId;
-  if (!id) return;
+  if (!id || isRowDisabled(store.metas[id])) return;
   const modKey = isMac.value ? e.metaKey : e.ctrlKey;
   if (selecting.value) {
     e.preventDefault();
@@ -228,6 +241,7 @@ function onConvCtxAction(action: "pin" | "rename" | "archive" | "delete" | "sele
   const m = convCtx.value.meta;
   closeConvCtx();
   if (!m) return;
+  if (action !== "delete" && isRowDisabled(m)) return;
   if (action === "select") {
     enterSelectMode(m.id);
     return;
@@ -240,19 +254,10 @@ function onConvCtxAction(action: "pin" | "rename" | "archive" | "delete" | "sele
 
 function onCtxKeydown(e: KeyboardEvent) {
   if (e.key === "Escape") {
+    const busy = Boolean(renaming.value || toDelete.value || batchArchiveOpen.value || batchDeleteOpen.value);
     if (convCtx.value.open) {
       closeConvCtx();
-    } else if (convSearchPopupOpen.value) {
-      convSearchPopupOpen.value = false;
-    } else if (
-      convSearchOpen.value &&
-      !renaming.value &&
-      !toDelete.value &&
-      !batchArchiveOpen.value &&
-      !batchDeleteOpen.value
-    ) {
-      closeConvSearch();
-    } else if (selecting.value && !renaming.value && !toDelete.value && !batchArchiveOpen.value && !batchDeleteOpen.value) {
+    } else if (!busy && selecting.value) {
       exitSelectMode();
     }
     return;
@@ -280,13 +285,16 @@ onBeforeUnmount(() => {
 const NO_PROJECT_KEY = "__no_project__";
 const BOT_GROUP_PREFIX = "__bot__:";
 const PROJECT_MORE_PREFIX = "__proj_more__:";
+const BOT_MORE_PREFIX = "__bot_more__:";
+const BOT_EMPTY_PREFIX = "__bot_empty__:";
+const ARCHIVE_GROUP = "已归档";
 const GROUP_PREVIEW_LIMIT = 6;
 const COLLAPSED_PROJECTS_KEY = "x-chat.collapsedProjects";
+const COLLAPSED_BOTS_KEY = "x-chat.collapsedBots";
 
 const expandedAllProjects = ref<Set<string>>(new Set());
 
 function isProjectShowAll(groupKey: string): boolean {
-  if (convFiltering.value) return true;
   return expandedAllProjects.value.has(groupKey);
 }
 
@@ -298,7 +306,7 @@ function toggleProjectShowAll(groupKey: string) {
 }
 
 function isSectionCollapsed(key: string) {
-  return !convFiltering.value && collapsedSections.value.has(key);
+  return collapsedSections.value.has(key);
 }
 
 function toggleSection(key: string) {
@@ -314,66 +322,90 @@ function collapseAllProjects() {
   persistCollapsedProjects(next);
 }
 
-function toggleConvSearch() {
-  if (convSearchOpen.value) {
-    closeConvSearch();
-    return;
-  }
-  convSearchOpen.value = true;
-  void nextTick(() => convSearchInput.value?.focus());
-}
-
-function closeConvSearch() {
-  store.search = "";
-  convTags.value = [];
-  convSearchPopupOpen.value = false;
-  convSearchOpen.value = false;
-}
-
-function clearConvFilters() {
-  store.search = "";
-  convTags.value = [];
-}
-
-interface ConvNotif {
+interface PanelNotif {
   id: string;
+  spaceId?: string;
   kind: "need" | "err" | "ok";
-  icon: string;
   title: string;
-  sub: string;
+  status: string;
+  at: number;
+  /** Leading icon mirrors the row it points at: agent logo in chat mode, Bot / leader avatar otherwise. */
+  agentId?: string;
+  agentName?: string;
+  avatar?: string;
+  avatarName?: string;
 }
 
-const convNotifs = computed<ConvNotif[]>(() => {
-  const out: ConvNotif[] = [];
-  for (const m of sortedMetas.value) {
-    if (m.botId || isArchived(m.id) || !hasConversationContent(m)) continue;
-    const status = store.lives[m.id]?.status ?? m.status;
-    const outcome = store.turnOutcome[m.id];
-    let kind: ConvNotif["kind"] | null = null;
-    if ((m.pending ?? 0) > 0) kind = "need";
-    else if (status === "error" || outcome === "error") kind = "err";
-    else if (outcome === "unseen") kind = "ok";
-    if (!kind) continue;
-    out.push({
-      id: m.id,
-      kind,
-      icon: kind === "need" ? "lucide:circle-alert" : kind === "err" ? "lucide:x" : "lucide:check",
-      title: `${kind === "need" ? "等待确认" : kind === "err" ? "失败" : "已完成"}：${m.title || "新对话"}`,
-      sub: `${shortDir(m.cwd) || "未关联目录"} · ${ago(m.updatedAt)}`,
-    });
-    if (out.length >= 12) break;
+const NOTIF_META: Record<PanelNotif["kind"], { status: string }> = {
+  need: { status: "待确认" },
+  err: { status: "失败" },
+  ok: { status: "已完成" },
+};
+
+function spaceLeaderAvatar(sp: Space): { avatar: string; avatarName: string } {
+  const dedicated = sp.leaderMode === "agent" || (!sp.leaderMode && Boolean(sp.leaderAgentId));
+  if (dedicated) return { avatar: sp.leaderAvatar || "", avatarName: sp.leaderName || "超管" };
+  const lead = botById(sp.leadBotId);
+  return { avatar: lead?.avatar || "", avatarName: lead?.name || "超管" };
+}
+
+const panelNotifs = computed<PanelNotif[]>(() => {
+  const out: PanelNotif[] = [];
+  if (store.navMode === "space") {
+    for (const sp of sortedSpaces.value) {
+      if (sp.archived) continue;
+      for (const s of activeSpaceSessions(sp)) {
+        const status = spaceSessionStatusKind(s);
+        if (status !== "need" && status !== "err" && status !== "unseen") continue;
+        const kind = status === "unseen" ? "ok" : status;
+        out.push({
+          id: s.id,
+          spaceId: sp.id,
+          kind,
+          ...NOTIF_META[kind],
+          title: s.name || "未命名会话",
+          at: s.updatedAt,
+          ...spaceLeaderAvatar(sp),
+        });
+      }
+    }
+  } else {
+    const wantBot = store.navMode === "bot";
+    for (const m of sortedMetas.value) {
+      if (Boolean(m.botId) !== wantBot || isArchived(m.id) || !hasConversationContent(m) || isRowDisabled(m)) continue;
+      const status = store.lives[m.id]?.status ?? m.status;
+      const outcome = store.turnOutcome[m.id];
+      const kind: PanelNotif["kind"] | null =
+        (m.pending ?? 0) > 0 ? "need" : status === "error" || outcome === "error" ? "err" : outcome === "unseen" ? "ok" : null;
+      if (!kind) continue;
+      const bot = wantBot ? botById(m.botId) : undefined;
+      out.push({
+        id: m.id,
+        kind,
+        ...NOTIF_META[kind],
+        title: m.title || "新对话",
+        at: m.updatedAt,
+        ...(bot
+          ? { avatar: bot.avatar || "", avatarName: bot.name }
+          : { agentId: m.agentId, agentName: m.agentName }),
+      });
+    }
   }
-  return out;
+  return out.sort((a, b) => b.at - a.at).slice(0, 12);
 });
 
-function openConvNotif(id: string) {
+function openNotif(n: PanelNotif) {
   bellOpen.value = false;
-  void select(id);
+  if (n.spaceId) void selectSpaceSession(n.spaceId, n.id);
+  else void select(n.id);
 }
 
-function markAllConvNotifsRead() {
+function markAllNotifsRead() {
   for (const [id, outcome] of Object.entries(store.turnOutcome)) {
     if (outcome === "unseen") store.turnOutcome[id] = "done";
+  }
+  for (const [id, outcome] of Object.entries(store.spaceOutcome)) {
+    if (outcome === "unseen") store.spaceOutcome[id] = "done";
   }
   bellOpen.value = false;
 }
@@ -441,6 +473,16 @@ const groupRank = (m: Meta) => {
 const groupName = (m: Meta) => ["置顶", "今天", "昨天", "近 7 天", "更早"][groupRank(m)];
 
 const archivedCount = computed(() => sortedMetas.value.filter((m) => !m.botId && isArchived(m.id)).length);
+const archivedBotCount = computed(() => sortedMetas.value.filter((m) => Boolean(m.botId) && isArchived(m.id)).length);
+
+const archiveViewOn = computed(() => (store.navMode === "bot" ? showArchivedBots.value : showArchived.value));
+const archiveViewCount = computed(() => (store.navMode === "bot" ? archivedBotCount.value : archivedCount.value));
+
+function exitArchiveViewIfEmpty() {
+  if (!archiveViewOn.value || archiveViewCount.value > 0) return;
+  if (store.navMode === "bot") showArchivedBots.value = false;
+  else showArchived.value = false;
+}
 
 function hasConversationContent(m: Meta): boolean {
   if (m.preview) return true;
@@ -453,79 +495,10 @@ function hasConversationContent(m: Meta): boolean {
 
 type ConvStatusKind = "need" | "run" | "err" | "unseen" | "done";
 
-function convStatusKind(m: Meta): ConvStatusKind {
-  const status = store.lives[m.id]?.status ?? m.status;
-  if ((m.pending ?? 0) > 0) return "need";
-  if (status === "running" || status === "connecting") return "run";
-  if (status === "error" || store.turnOutcome[m.id] === "error") return "err";
-  if (store.turnOutcome[m.id] === "unseen") return "unseen";
-  return "done";
-}
-
-const STATUS_FILTER_OPTIONS = [
-  { value: "need", label: "待确认" },
-  { value: "run", label: "运行中" },
-  { value: "err", label: "失败" },
-  { value: "unseen", label: "已完成未读" },
-];
-
-const convDimOptions = computed<CategorySearchOption[]>(() => {
-  const projects = new Map<string, string>();
-  const agents = new Set<string>();
-  for (const m of sortedMetas.value) {
-    if (m.botId) continue;
-    const key = projectKeyOf(m);
-    if (key !== NO_PROJECT_KEY && !projects.has(key)) projects.set(key, shortDir(m.worktreeRepo || m.cwd));
-    agents.add(m.agentName);
-  }
-  return [
-    {
-      label: "项目",
-      value: "project",
-      multiple: true,
-      children: [...projects].map(([value, label]) => ({ value, label })),
-    },
-    {
-      label: "Agent",
-      value: "agent",
-      multiple: true,
-      children: [...agents].map((value) => ({ value, label: value })),
-    },
-    { label: "状态", value: "status", multiple: true, children: STATUS_FILTER_OPTIONS },
-  ];
-});
-
-function matchesConvTags(m: Meta): boolean {
-  for (const tag of convTags.value) {
-    const values = (Array.isArray(tag.value) ? tag.value : [tag.value]).map(String).filter(Boolean);
-    if (!values.length) continue;
-    if (tag.key === "project") {
-      if (!values.includes(projectKeyOf(m))) return false;
-    } else if (tag.key === "agent") {
-      if (!values.includes(m.agentName)) return false;
-    } else if (tag.key === "status") {
-      if (!values.includes(convStatusKind(m))) return false;
-    }
-  }
-  return true;
-}
-
-const convFiltering = computed(() => Boolean(store.search.trim() || convTags.value.length));
-
 const filtered = computed(() => {
-  const q = store.search.trim().toLowerCase();
   const list = sortedMetas.value
     .filter((m) => !m.botId)
-    .filter((m) => (showArchived.value ? isArchived(m.id) : !isArchived(m.id) && hasConversationContent(m)))
-    .filter((m) => matchesConvTags(m))
-    .filter(
-      (m) =>
-        !q ||
-        m.title.toLowerCase().includes(q) ||
-        m.cwd.toLowerCase().includes(q) ||
-        (m.worktreeRepo ?? "").toLowerCase().includes(q) ||
-        m.agentName.toLowerCase().includes(q),
-    );
+    .filter((m) => (showArchived.value ? isArchived(m.id) : !isArchived(m.id) && hasConversationContent(m)));
 
   if (showArchived.value || groupMode.value === "project") {
     return list.sort((a, b) => b.updatedAt - a.updatedAt);
@@ -602,12 +575,10 @@ const projectGroupKeys = computed(() => {
 
 const expandedProjectKeys = computed(() => {
   if (!isProjectMode.value) return [];
-  if (convFiltering.value) return projectGroupKeys.value;
   return projectGroupKeys.value.filter((k) => !collapsedProjects.value.has(k));
 });
 
 function onProjectExpand(nextExpandedKeys: string[]) {
-  if (convFiltering.value) return;
   const expandedSet = new Set(nextExpandedKeys);
   const next = new Set(collapsedProjects.value);
   let showAllChanged = false;
@@ -635,7 +606,7 @@ function startNewInProject(groupKey: string) {
 }
 
 function renderProjectGroupLabel(group: string) {
-  const open = convFiltering.value || !collapsedProjects.value.has(group);
+  const open = !collapsedProjects.value.has(group);
   const displayName = projectMetaInfo.value.labelByKey.get(group) ?? shortDir(group);
   const canAdd = !selecting.value;
 
@@ -677,10 +648,17 @@ function renderTimeGroupLabel(group: string) {
   ]);
 }
 
+function renderArchiveGroupLabel(group: string) {
+  return h("div", { class: "xc-sec-head is-static" }, [
+    lucideIcon("lucide:archive", 11, "xc-sec-ic"),
+    h("span", { class: "xc-sec-title" }, group),
+  ]);
+}
+
 const groupableConfig = computed(() => {
   if (!isProjectMode.value) {
     return {
-      label: renderTimeGroupLabel,
+      label: showArchived.value ? renderArchiveGroupLabel : renderTimeGroupLabel,
       collapsible: false as const,
     };
   }
@@ -697,12 +675,11 @@ const items = computed<ConversationItemType[]>(() => {
     return filtered.value.map((m) => ({
       key: m.id,
       label: m.title,
-      group: showArchived.value ? "已归档" : groupName(m),
+      group: showArchived.value ? ARCHIVE_GROUP : groupName(m),
       "data-meta": m,
     }));
   }
   const out: ConversationItemType[] = [];
-  const filtering = convFiltering.value;
   for (const key of projectGroupKeys.value) {
     const list = projectBuckets.value.get(key) ?? [];
     const showAll = isProjectShowAll(key);
@@ -716,7 +693,7 @@ const items = computed<ConversationItemType[]>(() => {
         "data-meta": m,
       });
     }
-    if (hasMore && !filtering) {
+    if (hasMore) {
       const remaining = list.length - GROUP_PREVIEW_LIMIT;
       out.push({
         key: `${PROJECT_MORE_PREFIX}${key}`,
@@ -766,9 +743,16 @@ const recentSectionCount = computed(() => projectBuckets.value.get(NO_PROJECT_KE
 
 const visibleMetas = computed(() => {
   if (store.navMode === "bot") {
-    return expandedBotMetas.value;
+    if (showArchivedBots.value) return visibleArchivedBotMetas.value;
+    const out: Meta[] = [];
+    for (const key of botGroupKeys.value) {
+      if (collapsedBots.value.has(key)) continue;
+      const list = botBuckets.value.get(key) ?? [];
+      out.push(...(isBotShowAll(key) ? list : list.slice(0, GROUP_PREVIEW_LIMIT)));
+    }
+    return out;
   }
-  if (!isProjectMode.value || convFiltering.value) {
+  if (!isProjectMode.value) {
     return filtered.value;
   }
   const out: Meta[] = [];
@@ -823,8 +807,7 @@ const activeEligibleMeta = computed(() => {
   return m && !isArchived(m.id) && hasConversationContent(m) ? m : null;
 });
 
-// Rank inside the folder as rendered without filters, so a selection made while
-// searching still reveals its row once the filters are cleared.
+// Rank inside the folder as rendered, so selecting a row past the preview limit reveals it.
 function rankInProject(key: string, id: string): number {
   const list = sortedMetas.value
     .filter((m) => !m.botId && !isArchived(m.id) && hasConversationContent(m) && projectKeyOf(m) === key)
@@ -891,18 +874,14 @@ async function copyPath(path: string) {
   }
 }
 
-function statusNodeFor(m: Meta, chat = false) {
+function statusNodeFor(m: Meta) {
   const status = store.lives[m.id]?.status ?? m.status;
   const outcome = store.turnOutcome[m.id];
   const dot = () => h("i", { class: "st-dot" });
-  const check = () =>
-    h("svg", { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", "stroke-width": "2.4", "stroke-linecap": "round", "stroke-linejoin": "round", class: "st-check" }, [
-      h("polyline", { points: "20 6 9 17 4 12" }),
-    ]);
 
   // Key each status variant so Vue unmounts the old pill rather than patching
-  // the same <span> in place across .st-pill -> .st-done-ic transitions, which
-  // leaves stale pill background pixels in WKWebView when shrinking.
+  // the same <span> in place, which leaves stale pill background pixels in
+  // WKWebView when shrinking.
   // 1. Need you: waiting for user confirmation (highest priority)
   if ((m.pending ?? 0) > 0) {
     return h("span", { key: "need", class: "st-pill need", title: "需要你的确认" }, [dot(), "待确认"]);
@@ -910,131 +889,49 @@ function statusNodeFor(m: Meta, chat = false) {
   // 2. Running / connecting
   if (status === "running" || status === "connecting") {
     const label = status === "connecting" ? "连接中" : "运行中";
-    return h("span", { key: "run", class: "st-pill run", title: label }, [
-      chat ? dot() : h("i", { class: "st-spin" }),
-      label,
-    ]);
+    return h("span", { key: "run", class: "st-pill run", title: label }, [dot(), label]);
   }
   // 3. Error
   if (status === "error" || outcome === "error") {
-    return h("span", { key: "err", class: "st-pill err", title: "执行出错" }, chat ? [dot(), "失败"] : ["失败"]);
+    return h("span", { key: "err", class: "st-pill err", title: "执行出错" }, [dot(), "失败"]);
   }
   // 4. Newly completed in background (unseen success)
   if (outcome === "unseen") {
-    return h("span", { key: "unseen", class: "st-pill ok", title: "任务已完成" }, [chat ? dot() : check(), "已完成"]);
-  }
-  // 5. Completed / ready conversation with replies (subtle quiet check)
-  if (!chat && (outcome === "done" || Boolean(m.preview))) {
-    return h("span", { key: "done", class: "st-done-ic", title: "已完成" }, [check()]);
+    return h("span", { key: "unseen", class: "st-pill ok", title: "任务已完成" }, [dot(), "已完成"]);
   }
   return null;
 }
 
-function renderConvLabel(item: ConversationItemType, inBotGroup = false) {
-  const moreInfo = item as unknown as {
+// Single-line rows shared by every panel: agent icon, title, pin, status pill, time column.
+function renderConvRow(item: ConversationItemType) {
+  const extra = item as unknown as {
     "data-more-group"?: string;
     "data-more-expanded"?: boolean;
     "data-more-remaining"?: number;
+    "data-meta"?: Meta;
   };
-  if (moreInfo["data-more-group"]) {
-    const expanded = Boolean(moreInfo["data-more-expanded"]);
-    const remaining = moreInfo["data-more-remaining"] ?? 0;
-    // Wrap text in a child element so antdv-next Typography.Text's getTextByNode does not unwrap the wrapper span.
+  if (extra["data-more-group"]) {
     return h("div", { class: "xc-conv-more-label" }, [
-      h("span", expanded ? "收起" : `展开全部 (还有 ${remaining} 条)`),
+      h("span", extra["data-more-expanded"] ? "收起" : `展开全部 (还有 ${extra["data-more-remaining"] ?? 0} 条)`),
     ]);
   }
-  const m = (item as unknown as { "data-meta": Meta })["data-meta"];
+  const m = extra["data-meta"];
+  if (!m) return h("span");
   const checked = selecting.value && selectedIds.value.has(m.id);
-  const bot = !inBotGroup && m.botId ? botById(m.botId) : undefined;
-  const leading = selecting.value
-    ? h(
-        "span",
-        {
-          class: ["conv-check", { "is-checked": checked }],
-          role: "checkbox",
-          "aria-checked": checked,
-        },
-        checked ? [lucideIcon("lucide:check", 11, "conv-check-ic")] : [],
-      )
-    : !inBotGroup && m.botId
-      ? h(BotAvatar, {
-          avatar: bot?.avatar,
-          name: bot?.name || m.botName || "Bot",
-          size: 16,
-          state: stateForLiveStatus(store.lives[m.id]?.status ?? m.status),
-          class: "rounded-full conv-logo",
-        })
-      : h(ProviderIcon, { id: m.agentId, name: m.agentName, size: 13, class: "conv-logo" });
-
-  const showDirTag = !m.botId && Boolean(m.cwd) && (!isProjectMode.value || Boolean(m.pinned) || Boolean(m.worktree));
-
-  return h("div", { class: "conv", "data-conv-id": m.id, "data-selected": checked ? "true" : void 0 }, [
-    h("div", { class: "conv-row" }, [
-      leading,
-      h("span", { class: "conv-title" }, [
-        // The stored title stays untouched so it can still be renamed; the
-        // "Fork ·" marker is purely a display-layer prefix.
-        m.forkedFrom ? h("span", { class: "conv-fork-mark" }, "分叉 · ") : null,
-        m.title || "新对话",
-      ]),
-      statusNodeFor(m),
-    ]),
-    h("div", { class: "conv-meta" }, [
-      h("span", { class: "conv-sub" }, [
-        !inBotGroup && m.botId
-          ? h(
-              "span",
-              {
-                class: "inline-flex items-center px-[4px] h-[14px] rounded-[4px] bg-active text-ink-2 text-[9.5px] fw-560 leading-none flex-none",
-                title: `Bot：${m.botName || m.botId}`,
-              },
-              "BOT",
-            )
-          : null,
-        inBotGroup && m.pinned ? h(PushpinFilled, { class: "text-[10px] text-ink-3 flex-none" }) : null,
-        h("span", { class: "conv-agent" }, m.agentName),
-        showDirTag ? h("span", { class: "conv-sep" }, "·") : null,
-        showDirTag
-          ? h(
-              "span",
-              { class: "conv-dir mono" },
-              m.worktree ? `wt:${m.worktreeBranch || shortDir(m.cwd)}` : shortDir(m.cwd),
-            )
-          : null,
-      ]),
-      h("span", { class: "conv-time mono" }, ago(m.updatedAt)),
-    ]),
-  ]);
-}
-
-function botLabelRender(item: ConversationItemType) {
-  return renderConvLabel(item, true);
-}
-
-// Chat rows are single-line: agent icon, title, pin, status pill, time column.
-function chatLabelRender(item: ConversationItemType) {
-  const moreInfo = item as unknown as {
-    "data-more-group"?: string;
-    "data-more-expanded"?: boolean;
-    "data-more-remaining"?: number;
-  };
-  if (moreInfo["data-more-group"]) {
-    return h("div", { class: "xc-conv-more-label" }, [
-      h("span", moreInfo["data-more-expanded"] ? "收起" : `展开全部 (还有 ${moreInfo["data-more-remaining"] ?? 0} 条)`),
-    ]);
-  }
-  const m = (item as unknown as { "data-meta": Meta })["data-meta"];
-  const checked = selecting.value && selectedIds.value.has(m.id);
+  const disabled = isRowDisabled(m);
   const dir = m.worktree ? `wt:${m.worktreeBranch || shortDir(m.cwd)}` : shortDir(m.cwd);
 
   return h(
     "div",
     {
-      class: ["conv", "conv-line", { "is-unread": store.turnOutcome[m.id] === "unseen" }],
+      class: ["conv", "conv-line", { "is-unread": store.turnOutcome[m.id] === "unseen", "is-disabled": disabled }],
       "data-conv-id": m.id,
       "data-selected": checked ? "true" : void 0,
-      title: [m.agentName, dir, ago(m.updatedAt)].filter(Boolean).join(" · "),
+      "data-disabled": disabled ? "true" : void 0,
+      "aria-disabled": disabled ? "true" : void 0,
+      title: disabled
+        ? "所属 Bot 已删除，无法打开或恢复"
+        : [m.botName, m.agentName, dir, ago(m.updatedAt)].filter(Boolean).join(" · "),
     },
     [
       selecting.value
@@ -1048,18 +945,27 @@ function chatLabelRender(item: ConversationItemType) {
             checked ? [lucideIcon("lucide:check", 11, "conv-check-ic")] : [],
           )
         : h(ProviderIcon, { id: m.agentId, name: m.agentName, size: 13, class: "conv-logo" }),
+      m.pinned ? lucideIcon("lucide:pin", 11, "conv-pin") : null,
       h("span", { class: "conv-title" }, [
         m.forkedFrom ? h("span", { class: "conv-fork-mark" }, "分叉 · ") : null,
         m.title || "新对话",
       ]),
-      m.pinned ? lucideIcon("lucide:pin", 10, "conv-pin") : null,
-      statusNodeFor(m, true),
+      statusNodeFor(m),
       h("span", { class: "conv-time mono" }, ago(m.updatedAt)),
     ],
   );
 }
 
+// antd calls labelRender with (item, info), so the wrapper stays single-arg.
+function chatLabelRender(item: ConversationItemType) {
+  return renderConvRow(item);
+}
+
 async function toggleArchive(m: Meta) {
+  if (isRowDisabled(m)) {
+    message.warning("所属 Bot 已删除，无法恢复");
+    return;
+  }
   const next = !isArchived(m.id);
   try {
     await setArchived(m.id, next);
@@ -1067,12 +973,10 @@ async function toggleArchive(m: Meta) {
     message.error(e instanceof Error ? e.message : String(e));
     return;
   }
-  if (next && store.activeId === m.id && !showArchived.value) {
+  if (next && store.activeId === m.id && !archiveViewOn.value) {
     void select(null);
   }
-  if (!next && showArchived.value && archivedCount.value === 0) {
-    showArchived.value = false;
-  }
+  exitArchiveViewIfEmpty();
   message.success(next ? "已归档" : "已恢复到对话列表");
 }
 
@@ -1082,6 +986,7 @@ function menuFor(value: ConversationItemType) {
   const m = (value as unknown as { "data-meta"?: Meta })["data-meta"];
   if (!m) return undefined as never;
   const archived = isArchived(m.id);
+  const disabled = isRowDisabled(m);
   const item = (key: string, icon: () => unknown, label: string, danger = false) => ({
     key,
     danger,
@@ -1092,14 +997,23 @@ function menuFor(value: ConversationItemType) {
   });
   return {
     items: [
-      ...(archived ? [] : [item("pin", () => (m.pinned ? h(PushpinFilled) : h(PushpinOutlined)), m.pinned ? "取消置顶" : "置顶")]),
-      item("rename", () => h(EditOutlined), "重命名"),
-      item("archive", () => lucideIcon(archived ? "lucide:archive-arrow-up" : "lucide:archive-arrow-down", 13), archived ? "取消归档" : "归档"),
-      item("select", checkSquareIcon, "多选"),
-      { type: "divider" as const },
+      ...(disabled
+        ? []
+        : [
+            ...(archived ? [] : [item("pin", () => (m.pinned ? h(PushpinFilled) : h(PushpinOutlined)), m.pinned ? "取消置顶" : "置顶")]),
+            item("rename", () => h(EditOutlined), "重命名"),
+            item("archive", () => lucideIcon(archived ? "lucide:archive-arrow-up" : "lucide:archive-arrow-down", 13), archived ? "取消归档" : "归档"),
+            item("select", checkSquareIcon, "多选"),
+            { type: "divider" as const },
+          ]),
       item("delete", () => h(DeleteOutlined), "删除对话", true),
     ],
     onClick: ({ key }: { key: string }) => {
+      if (key === "delete") {
+        toDelete.value = m;
+        return;
+      }
+      if (disabled) return;
       if (key === "select") {
         enterSelectMode(m.id);
         return;
@@ -1107,7 +1021,6 @@ function menuFor(value: ConversationItemType) {
       if (key === "pin") void pin(m.id, !m.pinned);
       if (key === "rename") void startRename(m);
       if (key === "archive") void toggleArchive(m);
-      if (key === "delete") toDelete.value = m;
     },
   };
 }
@@ -1163,7 +1076,7 @@ async function confirmBatchArchive() {
   const ids = [...visibleSelectedIds.value];
   batchArchiveOpen.value = false;
   if (!ids.length || batchBusy.value) return;
-  const targetArchived = !showArchived.value;
+  const targetArchived = !archiveViewOn.value;
   batchBusy.value = true;
   try {
     const results = await Promise.allSettled(ids.map((id) => setArchived(id, targetArchived)));
@@ -1173,9 +1086,7 @@ async function confirmBatchArchive() {
       void select(null);
     }
     exitSelectMode();
-    if (!targetArchived && showArchived.value && archivedCount.value === 0) {
-      showArchived.value = false;
-    }
+    exitArchiveViewIfEmpty();
     if (failCount === 0) {
       message.success(targetArchived ? `已归档 ${okCount} 个对话` : `已恢复 ${okCount} 个对话`);
     } else {
@@ -1205,9 +1116,7 @@ async function confirmBatchDelete() {
     const okCount = results.filter((r) => r.status === "fulfilled").length;
     const failCount = results.length - okCount;
     exitSelectMode();
-    if (showArchived.value && archivedCount.value === 0) {
-      showArchived.value = false;
-    }
+    exitArchiveViewIfEmpty();
     if (failCount === 0) {
       message.success(`已删除 ${okCount} 个对话`);
     } else {
@@ -1222,13 +1131,106 @@ function toggleTheme() {
   void saveSettings({ theme: isDark.value ? "light" : "dark" });
 }
 
+async function onAvatarPick(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = "";
+  if (!file) return;
+  if (!file.type.startsWith("image/")) {
+    message.error("请选择图片文件");
+    return;
+  }
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const img = new window.Image();
+        img.onload = () => {
+          const size = 160;
+          const canvas = document.createElement("canvas");
+          canvas.width = size;
+          canvas.height = size;
+          const ctx = canvas.getContext("2d");
+          if (!ctx) {
+            resolve(String(reader.result));
+            return;
+          }
+          const side = Math.min(img.width, img.height);
+          const sx = (img.width - side) / 2;
+          const sy = (img.height - side) / 2;
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+          resolve(canvas.toDataURL("image/webp", 0.9));
+        };
+        img.onerror = reject;
+        img.src = String(reader.result);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(file);
+    });
+    setUserAvatar(dataUrl);
+    message.success("头像已保存到本地");
+  } catch {
+    message.error("读取头像图片失败");
+  }
+}
+
+const avatarMenu = computed(() => ({
+  items: [
+    {
+      key: "upload",
+      label: h(
+        "label",
+        {
+          for: "avatar-file-input",
+          class: "block cursor-pointer",
+          onClick: (event: MouseEvent) => event.stopPropagation(),
+        },
+        store.userAvatar ? "更换本地头像" : "上传本地头像",
+      ),
+      extra: h(
+        Tooltip,
+        {
+          title: "头像仅保存在本机",
+          placement: "top",
+          align: { offset: [0, -22] },
+          motion: { name: "" },
+          trigger: ["hover", "focus"],
+          mouseEnterDelay: 0.35,
+        },
+        {
+          default: () =>
+            h(
+              "span",
+              {
+                class: "inline-grid place-items-center text-ink-2 cursor-help",
+                tabindex: 0,
+                role: "img",
+                "aria-label": "头像仅保存在本机",
+                onClick: (event: MouseEvent) => event.stopPropagation(),
+              },
+              [h(InfoCircleOutlined, { "aria-hidden": "true" })],
+            ),
+        },
+      ),
+    },
+    ...(store.userAvatar ? [{ key: "reset", label: "恢复默认头像", danger: true }] : []),
+  ],
+  onClick: ({ key }: { key: string }) => {
+    if (key === "reset") {
+      setUserAvatar("");
+      message.success("已恢复默认头像");
+    }
+  },
+}));
+
 const needsNode = computed(() => Boolean(store.boot?.nodeError));
 const bots = computed(() => store.settings?.bots ?? []);
-const expandedBotIds = ref<Set<string>>(new Set());
-const botSearch = ref("");
-const spaceSearch = ref("");
 const showArchivedSpaces = ref(false);
 const spaceToDelete = ref<Space | null>(null);
+
+watch([showArchivedBots, showArchivedSpaces], () => {
+  if (selecting.value) exitSelectMode();
+});
 
 const navTabs: { mode: NavMode; icon: string; label: string }[] = [
   { mode: "chat", icon: "lucide:messages-circle", label: "普通对话" },
@@ -1272,32 +1274,39 @@ watch(
   () => store.navMode,
   () => {
     if (selecting.value) exitSelectMode();
+    bellOpen.value = false;
   },
 );
 
-function botMetasOf(botId: string, search = botSearch.value): Meta[] {
-  const q = search.trim().toLowerCase();
+function botMetasOf(botId: string): Meta[] {
   return sortedMetas.value
     .filter((m) => !isArchived(m.id) && m.botId === botId && hasConversationContent(m))
-    .filter((m) => !q || m.title.toLowerCase().includes(q) || (m.botName ?? "").toLowerCase().includes(q))
     .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
 }
 
-const filteredBots = computed(() => {
-  const q = botSearch.value.trim().toLowerCase();
-  if (!q) return bots.value;
-  return bots.value.filter(
-    (b) =>
-      b.name.toLowerCase().includes(q) ||
-      (b.description ?? "").toLowerCase().includes(q) ||
-      botMetasOf(b.id).length > 0,
-  );
-});
+// Bot folders mirror the chat project folders: collapsed groups persist, each group
+// previews six rows, and the rest sits behind a "展开全部" pseudo item.
+const collapsedBots = ref<Set<string>>((() => {
+  try {
+    const raw = JSON.parse(localStorage.getItem(COLLAPSED_BOTS_KEY) || "[]") as unknown;
+    return new Set(Array.isArray(raw) ? raw.filter((x): x is string => typeof x === "string") : []);
+  } catch {
+    return new Set<string>();
+  }
+})());
+
+function persistCollapsedBots(next: Set<string>) {
+  collapsedBots.value = next;
+  try {
+    localStorage.setItem(COLLAPSED_BOTS_KEY, JSON.stringify([...next]));
+  } catch {
+    /* ignore storage errors */
+  }
+}
 
 const expandedAllBotIds = ref<Set<string>>(new Set());
 
 function isBotShowAll(botId: string): boolean {
-  if (botSearch.value.trim()) return true;
   return expandedAllBotIds.value.has(botId);
 }
 
@@ -1308,29 +1317,120 @@ function toggleBotShowAll(botId: string) {
   expandedAllBotIds.value = next;
 }
 
-function visibleBotMetasOf(botId: string): Meta[] {
-  const all = botMetasOf(botId);
-  if (all.length <= GROUP_PREVIEW_LIMIT || isBotShowAll(botId)) return all;
-  return all.slice(0, GROUP_PREVIEW_LIMIT);
-}
+const botBuckets = computed(() => {
+  const buckets = new Map<string, Meta[]>();
+  for (const b of bots.value) buckets.set(b.id, botMetasOf(b.id));
+  return buckets;
+});
 
-function botItemsOf(botId: string): ConversationItemType[] {
-  return visibleBotMetasOf(botId).map((m) => ({
-    key: m.id,
-    label: m.title,
-    "data-meta": m,
-  }));
-}
+const botGroupKeys = computed(() => {
+  const latest = (list: Meta[]) => list.reduce((n, m) => Math.max(n, m.updatedAt), -1);
+  return [...botBuckets.value.entries()].sort((a, b) => latest(b[1]) - latest(a[1])).map(([key]) => key);
+});
 
-const expandedBotMetas = computed<Meta[]>(() => {
-  const res: Meta[] = [];
-  for (const b of filteredBots.value) {
-    if (isBotExpanded(b.id)) {
-      res.push(...visibleBotMetasOf(b.id));
+const expandedBotKeys = computed(() => botGroupKeys.value.filter((k) => !collapsedBots.value.has(k)));
+
+function onBotExpand(nextExpandedKeys: string[]) {
+  const expandedSet = new Set(nextExpandedKeys);
+  const next = new Set(collapsedBots.value);
+  let showAllChanged = false;
+  const nextShowAll = new Set(expandedAllBotIds.value);
+  for (const k of botGroupKeys.value) {
+    if (expandedSet.has(k)) {
+      next.delete(k);
+    } else {
+      next.add(k);
+      if (nextShowAll.delete(k)) showAllChanged = true;
     }
   }
-  return res;
+  persistCollapsedBots(next);
+  if (showAllChanged) expandedAllBotIds.value = nextShowAll;
+}
+
+const botItems = computed<ConversationItemType[]>(() => {
+  const out: ConversationItemType[] = [];
+  for (const key of botGroupKeys.value) {
+    const list = botBuckets.value.get(key) ?? [];
+    const showAll = isBotShowAll(key);
+    const hasMore = list.length > GROUP_PREVIEW_LIMIT;
+    const shown = hasMore && !showAll ? list.slice(0, GROUP_PREVIEW_LIMIT) : list;
+    for (const m of shown) {
+      out.push({ key: m.id, label: m.title, group: key, "data-meta": m });
+    }
+    if (hasMore) {
+      const remaining = list.length - GROUP_PREVIEW_LIMIT;
+      out.push({
+        key: `${BOT_MORE_PREFIX}${key}`,
+        label: showAll ? "收起" : `展开全部 (还有 ${remaining} 条)`,
+        group: key,
+        class: "xc-conv-more-item",
+        "data-more-group": key,
+        "data-more-expanded": showAll,
+        "data-more-remaining": remaining,
+      } as ConversationItemType);
+    }
+    // A group without items never renders its header, so an empty Bot keeps one hidden row.
+    if (!list.length) {
+      out.push({
+        key: `${BOT_EMPTY_PREFIX}${key}`,
+        label: "",
+        group: key,
+        class: "xc-conv-empty-item",
+      } as ConversationItemType);
+    }
+  }
+  return out;
 });
+
+interface ArchivedBotGroup {
+  botId: string;
+  name: string;
+  deleted: boolean;
+  metas: Meta[];
+}
+
+const archivedBotMetas = computed<Meta[]>(() =>
+  sortedMetas.value
+    .filter((m) => Boolean(m.botId) && isArchived(m.id))
+    .sort((a, b) => b.updatedAt - a.updatedAt),
+);
+
+const archivedBotGroups = computed<ArchivedBotGroup[]>(() => {
+  const byBot = new Map<string, Meta[]>();
+  for (const m of archivedBotMetas.value) {
+    const botId = m.botId as string;
+    const list = byBot.get(botId);
+    if (list) list.push(m);
+    else byBot.set(botId, [m]);
+  }
+  return [...byBot.entries()]
+    .map(([botId, metas]) => ({
+      botId,
+      name: botById(botId)?.name ?? metas[0].botName ?? "已删除的 Bot",
+      deleted: isBotDeleted(botId),
+      metas,
+    }))
+    .sort((a, b) => b.metas[0].updatedAt - a.metas[0].updatedAt);
+});
+
+const archivedBotItems = computed<ConversationItemType[]>(() =>
+  archivedBotMetas.value.map((m) => ({ key: m.id, label: m.title, group: ARCHIVE_GROUP, "data-meta": m })),
+);
+
+const visibleArchivedBotMetas = computed<Meta[]>(() =>
+  archivedBotGroups.value.filter((g) => !g.deleted).flatMap((g) => g.metas),
+);
+
+function onBotActiveChange(key: string) {
+  if (key.startsWith(BOT_MORE_PREFIX)) {
+    toggleBotShowAll(key.slice(BOT_MORE_PREFIX.length));
+    return;
+  }
+  if (key.startsWith(BOT_EMPTY_PREFIX)) return;
+  if (selecting.value) return;
+  if (isRowDisabled(store.metas[key])) return;
+  void select(key);
+}
 
 function botLiveBadge(botId: string): "need" | "run" | "unseen" | null {
   let hasRun = false;
@@ -1355,24 +1455,68 @@ function botAvatarState(botId: string) {
   return "idle";
 }
 
-function isBotExpanded(botId: string): boolean {
-  if (botSearch.value.trim()) return true;
-  return expandedBotIds.value.has(botId);
+function renderBotGroupLabel(group: string) {
+  const bot = botById(group);
+  const name = bot?.name ?? "已删除的 Bot";
+  const open = !collapsedBots.value.has(group);
+  const badge = botLiveBadge(group);
+
+  const act = (icon: `lucide:${string}`, label: string, onClick: () => void) =>
+    h(
+      Tooltip,
+      { title: label, mouseEnterDelay: 0.35 },
+      {
+        default: () =>
+          h(
+            "button",
+            {
+              type: "button",
+              class: "xc-conv-mini-btn",
+              "aria-label": label,
+              onClick: (e: MouseEvent) => {
+                e.stopPropagation();
+                e.preventDefault();
+                onClick();
+              },
+            },
+            [lucideIcon(icon, 12.5)],
+          ),
+      },
+    );
+
+  return h("div", { class: ["xc-folder-head", "xc-bot-head", { "is-open": open }], title: bot?.description || name }, [
+    h("span", { class: "xc-bot-ava" }, [
+      h(BotAvatar, { avatar: bot?.avatar, name, size: 20, state: botAvatarState(group), halo: false }),
+      badge ? h("i", { class: ["xc-bot-live", badge === "need" ? "is-need" : "is-run"] }) : null,
+    ]),
+    h("span", { class: "xc-folder-name" }, name),
+    selecting.value
+      ? null
+      : h("span", { class: "xc-folder-acts" }, [
+          act("lucide:plus", `与「${name}」新对话`, () => void startBotConversation(group)),
+          act("lucide:sliders-horizontal", `配置「${name}」`, () => openBots("list", group)),
+        ]),
+    lucideIcon("lucide:chevron-down", 11, open ? "xc-chevron is-open" : "xc-chevron"),
+  ]);
 }
 
-function toggleBotRow(botId: string) {
-  const next = new Set(expandedBotIds.value);
-  if (next.has(botId)) {
-    next.delete(botId);
-    if (expandedAllBotIds.value.has(botId)) {
-      const nextAll = new Set(expandedAllBotIds.value);
-      nextAll.delete(botId);
-      expandedAllBotIds.value = nextAll;
-    }
-  } else {
-    next.add(botId);
-  }
-  expandedBotIds.value = next;
+const botGroupableConfig = computed(() => ({
+  label: renderBotGroupLabel,
+  collapsible: true as const,
+  expandedKeys: expandedBotKeys.value,
+  onExpand: onBotExpand,
+}));
+
+const archivedBotGroupable = {
+  label: renderArchiveGroupLabel,
+  collapsible: false as const,
+};
+
+function rankInBot(botId: string, id: string): number {
+  return sortedMetas.value
+    .filter((m) => !isArchived(m.id) && m.botId === botId && hasConversationContent(m))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt)
+    .findIndex((m) => m.id === id);
 }
 
 watch(
@@ -1382,17 +1526,16 @@ watch(
       const m = activeEligibleMeta.value;
       return m?.botId && botById(m.botId) ? m.botId : null;
     },
-    () => store.ready && store.navMode === "bot",
+    () => store.ready && store.navMode === "bot" && !showArchivedBots.value,
   ],
   ([id, botId, visible]) => {
     if (!id || !botId || !visible) return;
-    if (!expandedBotIds.value.has(botId)) {
-      const next = new Set(expandedBotIds.value);
-      next.add(botId);
-      expandedBotIds.value = next;
+    if (collapsedBots.value.has(botId)) {
+      const next = new Set(collapsedBots.value);
+      next.delete(botId);
+      persistCollapsedBots(next);
     }
-    const idx = botMetasOf(botId, "").findIndex((m) => m.id === id);
-    if (idx >= GROUP_PREVIEW_LIMIT && !expandedAllBotIds.value.has(botId)) {
+    if (rankInBot(botId, id) >= GROUP_PREVIEW_LIMIT && !expandedAllBotIds.value.has(botId)) {
       const nextAll = new Set(expandedAllBotIds.value);
       nextAll.add(botId);
       expandedAllBotIds.value = nextAll;
@@ -1401,33 +1544,12 @@ watch(
   { immediate: true },
 );
 
-watch(
-  bots,
-  (list) => {
-    const valid = new Set(list.map((b) => b.id));
-    if (list.length === 0) {
-      expandedBotIds.value = new Set();
-      return;
-    }
-    const next = new Set<string>();
-    for (const id of expandedBotIds.value) {
-      if (valid.has(id)) next.add(id);
-    }
-    // Auto-expand first bot when nothing is expanded yet so Bot panel immediately feels alive
-    if (next.size === 0 && list.length > 0) {
-      for (const b of list.slice(0, 3)) next.add(b.id);
-    }
-    expandedBotIds.value = next;
-  },
-  { immediate: true },
-);
-
 async function startBotConversation(botId: string) {
   try {
-    if (!expandedBotIds.value.has(botId)) {
-      const next = new Set(expandedBotIds.value);
-      next.add(botId);
-      expandedBotIds.value = next;
+    if (collapsedBots.value.has(botId)) {
+      const next = new Set(collapsedBots.value);
+      next.delete(botId);
+      persistCollapsedBots(next);
     }
     await openBotChat(botId);
   } catch (e) {
@@ -1439,20 +1561,23 @@ async function startBotConversation(botId: string) {
 
 const archivedSpacesCount = computed(() => sortedSpaces.value.filter((s) => Boolean(s.archived)).length);
 
-const filteredSpaces = computed(() => {
-  const q = spaceSearch.value.trim().toLowerCase();
-  return sortedSpaces.value
-    .filter((sp) => (showArchivedSpaces.value ? Boolean(sp.archived) : !sp.archived))
-    .filter(
-      (sp) =>
-        !q ||
-        sp.name.toLowerCase().includes(q) ||
-        (sp.description ?? "").toLowerCase().includes(q) ||
-        (sp.cwd ?? "").toLowerCase().includes(q) ||
-        (sp.preview ?? "").toLowerCase().includes(q) ||
-        (sp.memberBotIds ?? []).some((bid) => (botById(bid)?.name ?? "").toLowerCase().includes(q)),
-    );
-});
+const archivedSpaceSessionsTotal = computed(() =>
+  sortedSpaces.value.reduce((n, sp) => n + archivedSpaceSessions(sp).length, 0),
+);
+
+const archivedSpaceBadgeCount = computed(() => archivedSpaceSessionsTotal.value + archivedSpacesCount.value);
+
+function exitSpaceArchiveViewIfEmpty() {
+  if (showArchivedSpaces.value && archivedSpaceBadgeCount.value === 0) showArchivedSpaces.value = false;
+}
+
+const visibleSpaces = computed(() =>
+  sortedSpaces.value.filter((sp) =>
+    showArchivedSpaces.value
+      ? Boolean(sp.archived) || archivedSpaceSessions(sp).length > 0
+      : !sp.archived,
+  ),
+);
 
 const openSpaceMenuId = ref<string | null>(null);
 
@@ -1478,14 +1603,6 @@ function spaceStackAvatars(sp: Space): SpaceStackAvatar[] {
     out.push({ avatar: bot?.avatar, name: bot?.name || bid });
   }
   return out;
-}
-
-function spaceNamePadClass(sp: Space): string {
-  if (openSpaceMenuId.value === sp.id) return "!pr-[42px]";
-  const hasDot = spaceHasStatusDot(sp);
-  if (sp.pinned && hasDot) return "pr-[26px]";
-  if (sp.pinned || hasDot) return "pr-[16px]";
-  return "";
 }
 
 function spaceMenuFor(sp: Space) {
@@ -1516,9 +1633,7 @@ function spaceMenuFor(sp: Space) {
         const nextArchived = !sp.archived;
         void archiveSpace(sp.id, nextArchived).then(() => {
           if (nextArchived && store.activeSpaceId === sp.id) void selectSpace(null, false);
-          if (!nextArchived && showArchivedSpaces.value && archivedSpacesCount.value === 0) {
-            showArchivedSpaces.value = false;
-          }
+          exitSpaceArchiveViewIfEmpty();
           message.success(nextArchived ? "已归档" : "已恢复");
         });
       }
@@ -1529,7 +1644,7 @@ function spaceMenuFor(sp: Space) {
 
 const spaceMenus = computed(() => {
   const map: Record<string, ReturnType<typeof spaceMenuFor>> = {};
-  for (const sp of filteredSpaces.value) {
+  for (const sp of visibleSpaces.value) {
     map[sp.id] = spaceMenuFor(sp);
   }
   return map;
@@ -1541,6 +1656,7 @@ async function confirmDeleteSpaceItem() {
   if (!sp) return;
   try {
     await deleteSpace(sp.id);
+    exitSpaceArchiveViewIfEmpty();
     message.success("已删除协作空间");
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
@@ -1551,15 +1667,12 @@ async function confirmDeleteSpaceItem() {
 
 const expandedSpaceIds = ref<Set<string>>(new Set());
 const expandedAllSpaceIds = ref<Set<string>>(new Set());
-const expandedArchivedSessionSpaces = ref<Set<string>>(new Set());
 
 function isSpaceExpanded(id: string): boolean {
-  if (spaceSearch.value.trim()) return true;
   return expandedSpaceIds.value.has(id);
 }
 
 function isSpaceShowAll(spaceId: string): boolean {
-  if (spaceSearch.value.trim()) return true;
   return expandedAllSpaceIds.value.has(spaceId);
 }
 
@@ -1595,6 +1708,16 @@ function hasSpaceSessionContent(s: SpaceSession): boolean {
   return false;
 }
 
+function spaceSessionStatusKind(s: SpaceSession): ConvStatusKind {
+  const members = store.spaceMembers[s.id] ?? [];
+  if (members.some((m) => (m.pending ?? 0) > 0) || (store.spacePendingDispatches[s.id] ?? []).length > 0) return "need";
+  if (members.some((m) => m.status === "running" || m.status === "connecting")) return "run";
+  const outcome = store.spaceOutcome[s.id];
+  if (outcome === "error") return "err";
+  if (outcome === "unseen") return "unseen";
+  return "done";
+}
+
 function rawActiveSpaceSessions(sp: Space) {
   return (sp.sessions ?? []).filter((s) => !s.archived);
 }
@@ -1617,13 +1740,29 @@ function archivedSpaceSessions(sp: Space) {
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-function toggleArchivedSpaceSessions(spaceId: string) {
-  const next = new Set(expandedArchivedSessionSpaces.value);
-  if (next.has(spaceId)) next.delete(spaceId);
-  else next.add(spaceId);
-  expandedArchivedSessionSpaces.value = next;
+// An archived space carries all of its sessions into the archive, so its live
+// sessions stay reachable there instead of disappearing with the group.
+function archivedViewSessions(sp: Space): SpaceSession[] {
+  return (sp.sessions ?? [])
+    .filter((s) => (s.archived ? true : Boolean(sp.archived) && hasSpaceSessionContent(s)))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
+function visibleArchivedViewSessions(sp: Space): SpaceSession[] {
+  const all = archivedViewSessions(sp);
+  if (all.length <= GROUP_PREVIEW_LIMIT || isSpaceShowAll(sp.id)) return all;
+  return all.slice(0, GROUP_PREVIEW_LIMIT);
+}
+
+function onSelectSpaceSession(spaceId: string, sessionId: string) {
+  if (isSpaceGone(spaceId)) return;
+  void selectSpaceSession(spaceId, sessionId);
+}
+
+function onRestoreSpaceSession(spaceId: string, sessionId: string) {
+  if (isSpaceGone(spaceId)) return;
+  void onToggleArchiveSpaceSession(spaceId, sessionId, false);
+}
 
 watch(
   [() => store.activeSpaceId, () => store.activeSpaceSessionId],
@@ -1657,6 +1796,7 @@ const spaceSessionToArchive = ref<{ spaceId: string; sessionId: string; name: st
 async function onToggleArchiveSpaceSession(spaceId: string, sessionId: string, nextArchived: boolean) {
   try {
     await archiveSpaceSession(spaceId, sessionId, nextArchived);
+    exitSpaceArchiveViewIfEmpty();
     message.success(nextArchived ? "已归档会话" : "已恢复会话");
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
@@ -1678,11 +1818,160 @@ async function confirmDeleteSpaceSession() {
   if (!target) return;
   try {
     await deleteSpaceSession(target.spaceId, target.sessionId);
+    exitSpaceArchiveViewIfEmpty();
     message.success("已删除会话");
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
   }
 }
+
+// ------------------------------------------------------ Command menu (⌘K)
+
+const COMMAND_TABS = [
+  { value: "all", label: "全部" },
+  { value: "session", label: "会话" },
+  { value: "action", label: "操作" },
+];
+const commandTab = ref("all");
+const commandMenuOpen = computed({
+  get: () => store.commandMenuOpen,
+  set: (open: boolean) => {
+    store.commandMenuOpen = open;
+  },
+});
+const modKey = (key: string) => (isMac.value ? `⌘${key}` : `Ctrl+${key}`);
+
+const commandSessions = computed<CommandMenuItem[]>(() => {
+  if (store.navMode === "space") {
+    return sortedSpaces.value
+      .flatMap((sp) => (sp.sessions ?? []).map((s) => ({ sp, s })))
+      .sort((a, b) => b.s.updatedAt - a.s.updatedAt)
+      .map(({ sp, s }) => {
+        const archived = Boolean(s.archived || sp.archived);
+        return {
+          value: `space:${sp.id}:${s.id}`,
+          label: s.name || "未命名会话",
+          description: [archived ? "已归档" : "", s.preview].filter(Boolean).join(" · "),
+          icon: archived ? "lucide:archive" : "lucide:hash",
+          trailing: ago(s.updatedAt),
+          keywords: [sp.name, sp.description ?? "", ...(sp.memberBotIds ?? []).map((id) => botById(id)?.name ?? "")],
+          group: sp.name,
+          onSelect: () => onSelectSpaceSession(sp.id, s.id),
+        };
+      });
+  }
+
+  const wantBot = store.navMode === "bot";
+  return sortedMetas.value
+    .filter((m) => Boolean(m.botId) === wantBot)
+    .filter((m) => isArchived(m.id) || hasConversationContent(m))
+    .map((m) => {
+      const archived = isArchived(m.id);
+      const dir = shortDir(m.worktreeRepo || m.cwd);
+      const botName = m.botId ? botById(m.botId)?.name ?? m.botName ?? "已删除的 Bot" : "";
+      return {
+        value: `conv:${m.id}`,
+        label: m.title || "新对话",
+        description: [archived ? "已归档" : "", wantBot ? botName : dir, m.agentName].filter(Boolean).join(" · "),
+        iconComponent: ProviderIcon,
+        iconProps: { id: m.agentId, name: m.agentName, size: 15 },
+        trailing: ago(m.updatedAt),
+        keywords: [m.cwd, m.worktreeRepo ?? "", m.agentName, botName],
+        group: wantBot ? botName : dir || "未关联项目",
+        disabled: isRowDisabled(m),
+        onSelect: () => void select(m.id),
+      };
+    });
+});
+
+const commandActions = computed<CommandMenuItem[]>(() => {
+  const out: CommandMenuItem[] = [];
+  if (store.navMode === "chat") {
+    out.push({
+      value: "act:new-chat",
+      label: "新对话",
+      description: "在默认目录开始",
+      icon: "lucide:square-pen",
+      shortcut: modKey("N"),
+      group: "操作",
+      onSelect: () => newConversation(),
+    });
+  } else if (store.navMode === "bot") {
+    out.push({
+      value: "act:new-bot",
+      label: "新建 Bot",
+      description: "创建一个人设",
+      icon: "lucide:bot",
+      group: "操作",
+      onSelect: () => openBots("create"),
+    });
+    out.push({
+      value: "act:manage-bots",
+      label: "管理全部 Bots",
+      icon: "lucide:sliders-horizontal",
+      group: "操作",
+      onSelect: () => openBots("list"),
+    });
+  } else {
+    out.push({
+      value: "act:new-space",
+      label: "新建协作空间",
+      icon: "lucide:orbit",
+      group: "操作",
+      onSelect: () => openSpaceDialog(null),
+    });
+  }
+
+  const archiveOn = store.navMode === "space" ? showArchivedSpaces.value : archiveViewOn.value;
+  out.push({
+    value: "act:archive-view",
+    label: archiveOn ? "返回列表" : "查看归档",
+    icon: "lucide:archive",
+    group: "操作",
+    onSelect: () => {
+      if (store.navMode === "space") showArchivedSpaces.value = !showArchivedSpaces.value;
+      else if (store.navMode === "bot") showArchivedBots.value = !showArchivedBots.value;
+      else showArchived.value = !showArchived.value;
+    },
+  });
+  out.push({
+    value: "act:settings",
+    label: "打开设置",
+    icon: "lucide:settings",
+    shortcut: modKey(","),
+    group: "操作",
+    onSelect: () => {
+      store.settingsOpen = true;
+    },
+  });
+  out.push({
+    value: "act:theme",
+    label: "切换主题",
+    description: isDark.value ? "当前深色" : "当前浅色",
+    icon: "lucide:moon",
+    group: "操作",
+    onSelect: toggleTheme,
+  });
+  for (const tab of navTabs) {
+    if (tab.mode === store.navMode) continue;
+    out.push({
+      value: `act:mode-${tab.mode}`,
+      label: `切换到${tab.label}`,
+      icon: tab.icon,
+      group: "切换模式",
+      onSelect: () => switchMode(tab.mode),
+    });
+  }
+  return out;
+});
+
+const commandItems = computed<CommandMenuItem[]>(() => {
+  if (commandTab.value === "session") return commandSessions.value;
+  if (commandTab.value === "action") return commandActions.value;
+  return [...commandSessions.value, ...commandActions.value];
+});
+
+const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map((it) => it.value));
 </script>
 
 <template>
@@ -1752,43 +2041,50 @@ async function confirmDeleteSpaceSession() {
       </div>
 
       <div class="xc-conv-toolbar">
-        <Tooltip title="搜索" :mouse-enter-delay="0.3">
+        <Tooltip :title="`搜索 (${isMac ? '⌘' : 'Ctrl'} K)`" :mouse-enter-delay="0.3">
           <Button
             type="text"
             class="xc-conv-tb"
-            :class="{ 'is-on': convSearchOpen }"
             aria-label="搜索"
-            @click="toggleConvSearch"
+            @click="commandMenuOpen = true"
           >
             <Icon icon="lucide:search" :width="15" :height="15" />
           </Button>
         </Tooltip>
 
-        <Popover v-model:open="bellOpen" trigger="click" placement="bottomRight" :arrow="false">
+        <Popover
+          v-if="store.settings?.notifyInApp !== false"
+          v-model:open="bellOpen"
+          trigger="click"
+          placement="bottomRight"
+          :arrow="false"
+        >
           <template #content>
             <div class="xc-notifs">
               <div class="xc-notifs-title">通知</div>
-              <div v-if="!convNotifs.length" class="xc-notifs-empty">没有新通知</div>
+              <div v-if="!panelNotifs.length" class="xc-notifs-empty">没有新通知</div>
               <button
-                v-for="n in convNotifs"
+                v-for="n in panelNotifs"
                 :key="n.id"
                 type="button"
                 class="xc-ntf"
-                @click="openConvNotif(n.id)"
+                @click="openNotif(n)"
               >
-                <span class="xc-ntf-ic" :class="n.kind"><Icon :icon="n.icon" :width="13" :height="13" /></span>
-                <span class="xc-ntf-body">
-                  <span class="xc-ntf-t">{{ n.title }}</span>
-                  <span class="xc-ntf-s">{{ n.sub }}</span>
+                <span class="xc-ntf-ic">
+                  <ProviderIcon v-if="n.agentId" :id="n.agentId" :name="n.agentName" :size="13" />
+                  <BotAvatar v-else :avatar="n.avatar" :name="n.avatarName" :size="16" :halo="false" />
                 </span>
+                <span class="xc-ntf-t">{{ n.title }}</span>
+                <span class="xc-ntf-st" :class="n.kind"><i class="xc-ntf-dot" />{{ n.status }}</span>
+                <span class="xc-ntf-time mono">{{ ago(n.at) }}</span>
               </button>
               <div class="xc-notifs-div" />
-              <button type="button" class="xc-notifs-action" @click="markAllConvNotifsRead">全部标为已读</button>
+              <button type="button" class="xc-notifs-action" @click="markAllNotifsRead">全部标为已读</button>
             </div>
           </template>
           <Button type="text" class="xc-conv-tb" aria-label="通知">
             <Icon icon="lucide:bell" :width="15" :height="15" />
-            <span v-if="convNotifs.length" class="xc-conv-badge">{{ convNotifs.length }}</span>
+            <span v-if="panelNotifs.length" class="xc-conv-badge">{{ panelNotifs.length }}</span>
           </Button>
         </Popover>
 
@@ -1804,25 +2100,6 @@ async function confirmDeleteSpaceSession() {
             <span v-if="archivedCount" class="xc-conv-badge is-soft">{{ archivedCount }}</span>
           </Button>
         </Tooltip>
-      </div>
-
-      <div class="xc-collapse" :class="{ 'is-open': convSearchOpen }">
-        <div class="xc-collapse-inner">
-          <div class="xc-conv-search-row">
-            <CategorySearch
-              id="conv-search"
-              ref="convSearchInput"
-              v-model:value="convTags"
-              v-model:search-value="store.search"
-              v-model:open="convSearchPopupOpen"
-              class="xc-conv-search"
-              :options="convDimOptions"
-              placeholder="搜索或添加筛选条件…"
-              allow-clear
-              @focus="convSearchOpen = true"
-            />
-          </div>
-        </div>
       </div>
 
       <div v-if="selecting" class="flex-none flex items-center gap-[5px] pl-[18px] pr-[10px] pt-[2px] pb-[6px]">
@@ -1842,15 +2119,15 @@ async function confirmDeleteSpaceSession() {
         </button>
         <span class="text-[11px] text-ink-3 font-mono">{{ selectedCount }}/{{ visibleMetas.length }}</span>
         <div class="ml-auto inline-flex items-center gap-[2px]">
-          <Tooltip :title="showArchived ? `取消归档 (${selectedCount})` : `归档 (${selectedCount})`" :mouse-enter-delay="0.3">
+          <Tooltip :title="archiveViewOn ? `取消归档 (${selectedCount})` : `归档 (${selectedCount})`" :mouse-enter-delay="0.3">
             <button
               type="button"
               class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-2 text-[13px] cursor-pointer transition-colors duration-140 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-35 disabled:cursor-not-allowed"
               :disabled="selectedCount === 0 || batchBusy"
-              :aria-label="showArchived ? '取消归档' : '归档'"
+              :aria-label="archiveViewOn ? '取消归档' : '归档'"
               @click="batchArchiveOpen = true"
             >
-              <Icon v-if="showArchived" icon="lucide:archive-arrow-up" :width="13.5" :height="13.5" />
+              <Icon v-if="archiveViewOn" icon="lucide:archive-arrow-up" :width="13.5" :height="13.5" />
               <Icon v-else icon="lucide:archive-arrow-down" :width="13.5" :height="13.5" />
             </button>
           </Tooltip>
@@ -1883,7 +2160,7 @@ async function confirmDeleteSpaceSession() {
         @scroll="closeConvCtx"
       >
         <template v-if="isProjectMode && items.length">
-          <div v-if="!(convFiltering && projectSectionCount === 0)" class="xc-sec">
+          <div class="xc-sec">
             <div class="xc-sec-head is-projects" @click="toggleSection('projects')">
               <Icon
                 icon="lucide:chevron-down"
@@ -1925,7 +2202,7 @@ async function confirmDeleteSpaceSession() {
             </div>
           </div>
 
-          <div v-if="!(convFiltering && recentSectionCount === 0)" class="xc-sec">
+          <div class="xc-sec">
             <div class="xc-sec-head" @click="toggleSection('recent')">
               <Icon
                 icon="lucide:chevron-down"
@@ -1985,20 +2262,12 @@ async function confirmDeleteSpaceSession() {
         >
           <Empty :image="Empty.PRESENTED_IMAGE_SIMPLE" :description="false" class="xc-conv-empty" />
           <div class="text-[12.5px] text-ink-3">
-            {{ convFiltering ? "没有匹配的会话" : showArchived ? "还没有归档的对话" : "还没有对话记录" }}
+            {{ showArchived ? "还没有归档的对话" : "还没有对话记录" }}
           </div>
-          <Button
-            v-if="convFiltering"
-            size="small"
-            class="xc-conv-empty-btn"
-            @click="clearConvFilters"
-          >
-            清空筛选
-          </Button>
         </div>
       </div>
 
-      <FolderPicker v-model:open="projectPickerOpen" @pick="onPickProjectDir" />
+      <ProjectDialog v-model:open="projectPickerOpen" @pick="onPickProjectDir" />
     </template>
 
     <!-- ==================== MODE 2: AI BOT PANEL ==================== -->
@@ -2025,30 +2294,68 @@ async function confirmDeleteSpaceSession() {
             </button>
           </Tooltip>
         </div>
+      </div>
 
-        <label
-          class="group/search h-8 flex items-center gap-[7px] px-[9px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_3.8%,transparent)] cursor-text transition-all duration-160 ease-xc hover:bg-surface-2 hover:border-line focus-within:bg-surface focus-within:border-line-strong focus-within:shadow-card"
-          for="bot-search"
-        >
-          <Icon icon="lucide:search" :width="13.5" :height="13.5" class="text-ink-3 flex-none" />
-          <input
-            id="bot-search"
-            v-model="botSearch"
+      <div class="xc-conv-toolbar">
+        <Tooltip :title="`搜索 (${isMac ? '⌘' : 'Ctrl'} K)`" :mouse-enter-delay="0.3">
+          <Button
             type="text"
-            class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12.5px] leading-[18px] p-0 placeholder:text-ink-3 focus-visible:shadow-none"
-            placeholder="搜索 Bot 或会话…"
-            @keydown.esc="botSearch = ''"
-          />
-          <button
-            v-if="botSearch"
-            type="button"
-            class="inline-grid place-items-center w-4 h-4 border-0 rounded-full bg-hover text-ink-3 cursor-pointer flex-none p-0 hover:bg-active hover:text-ink"
-            aria-label="清空搜索"
-            @click.prevent="botSearch = ''"
+            class="xc-conv-tb"
+            aria-label="搜索"
+            @click="commandMenuOpen = true"
           >
-            <Icon icon="lucide:x" :width="10" :height="10" />
-          </button>
-        </label>
+            <Icon icon="lucide:search" :width="15" :height="15" />
+          </Button>
+        </Tooltip>
+
+        <Popover
+          v-if="store.settings?.notifyInApp !== false"
+          v-model:open="bellOpen"
+          trigger="click"
+          placement="bottomRight"
+          :arrow="false"
+        >
+          <template #content>
+            <div class="xc-notifs">
+              <div class="xc-notifs-title">通知</div>
+              <div v-if="!panelNotifs.length" class="xc-notifs-empty">没有新通知</div>
+              <button
+                v-for="n in panelNotifs"
+                :key="n.id"
+                type="button"
+                class="xc-ntf"
+                @click="openNotif(n)"
+              >
+                <span class="xc-ntf-ic">
+                  <ProviderIcon v-if="n.agentId" :id="n.agentId" :name="n.agentName" :size="13" />
+                  <BotAvatar v-else :avatar="n.avatar" :name="n.avatarName" :size="16" :halo="false" />
+                </span>
+                <span class="xc-ntf-t">{{ n.title }}</span>
+                <span class="xc-ntf-st" :class="n.kind"><i class="xc-ntf-dot" />{{ n.status }}</span>
+                <span class="xc-ntf-time mono">{{ ago(n.at) }}</span>
+              </button>
+              <div class="xc-notifs-div" />
+              <button type="button" class="xc-notifs-action" @click="markAllNotifsRead">全部标为已读</button>
+            </div>
+          </template>
+          <Button type="text" class="xc-conv-tb" aria-label="通知">
+            <Icon icon="lucide:bell" :width="15" :height="15" />
+            <span v-if="panelNotifs.length" class="xc-conv-badge">{{ panelNotifs.length }}</span>
+          </Button>
+        </Popover>
+
+        <Tooltip :title="showArchivedBots ? '返回 Bot' : '归档'" :mouse-enter-delay="0.3">
+          <Button
+            type="text"
+            class="xc-conv-tb"
+            :class="{ 'is-on': showArchivedBots }"
+            :aria-label="showArchivedBots ? '返回 Bot' : '归档'"
+            @click="showArchivedBots = !showArchivedBots"
+          >
+            <Icon icon="lucide:archive" :width="15" :height="15" />
+            <span v-if="archivedBotCount" class="xc-conv-badge is-soft">{{ archivedBotCount }}</span>
+          </Button>
+        </Tooltip>
       </div>
 
       <div v-if="selecting" class="flex-none flex items-center gap-[5px] pl-[18px] pr-[10px] pt-[2px] pb-[6px]">
@@ -2065,6 +2372,18 @@ async function confirmDeleteSpaceSession() {
         </button>
         <span class="text-[11px] text-ink-3 font-mono">{{ selectedCount }}/{{ visibleMetas.length }}</span>
         <div class="ml-auto inline-flex items-center gap-[2px]">
+          <Tooltip :title="archiveViewOn ? `取消归档 (${selectedCount})` : `归档 (${selectedCount})`" :mouse-enter-delay="0.3">
+            <button
+              type="button"
+              class="inline-grid place-items-center w-[24px] h-[24px] border-0 p-0 rounded-[6px] bg-transparent text-ink-2 text-[13px] cursor-pointer transition-colors duration-140 hover:not-disabled:bg-hover hover:not-disabled:text-ink disabled:opacity-35 disabled:cursor-not-allowed"
+              :disabled="selectedCount === 0 || batchBusy"
+              :aria-label="archiveViewOn ? '取消归档' : '归档'"
+              @click="batchArchiveOpen = true"
+            >
+              <Icon v-if="archiveViewOn" icon="lucide:archive-arrow-up" :width="13.5" :height="13.5" />
+              <Icon v-else icon="lucide:archive-arrow-down" :width="13.5" :height="13.5" />
+            </button>
+          </Tooltip>
           <Tooltip :title="`删除 (${selectedCount})`" :mouse-enter-delay="0.3">
             <button
               type="button"
@@ -2087,138 +2406,54 @@ async function confirmDeleteSpaceSession() {
 
       <div
         class="xc-sidebar-scroll flex-1 min-h-0 px-2 pb-[10px]"
-        :class="{ 'flex flex-col': filteredBots.length === 0 }"
+        :class="{ 'flex flex-col': showArchivedBots ? archivedBotGroups.length === 0 : bots.length === 0 }"
         @click.capture="onListClickCapture"
         @contextmenu="onListContextMenu"
         @scroll="closeConvCtx"
       >
-        <div v-if="filteredBots.length > 0" class="flex flex-col gap-1">
-          <div v-for="b in filteredBots" :key="b.id">
-            <div
-              role="button"
-              tabindex="0"
-              class="group/bothead relative min-h-[36px] px-[7px] py-[5px] rounded-[9px] flex items-center gap-[6px] text-[12.5px] fw-550 text-ink-2 cursor-pointer select-none transition-colors duration-140 hover:bg-hover hover:text-ink"
-              :aria-expanded="isBotExpanded(b.id)"
-              @click="toggleBotRow(b.id)"
-              @keydown.enter.prevent="toggleBotRow(b.id)"
+        <template v-if="showArchivedBots">
+          <Conversations
+            v-if="archivedBotItems.length"
+            :items="archivedBotItems"
+            :active-key="selecting ? undefined : (store.activeId ?? undefined)"
+            :label-render="chatLabelRender"
+            :menu="selecting ? undefined : menuFor"
+            :groupable="archivedBotGroupable"
+            class="xc-convs xc-chat-convs"
+            :class="{ 'is-selecting': selecting }"
+            @active-change="onBotActiveChange"
+          />
+
+          <div v-else class="flex-1 flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center">
+            <Icon icon="lucide:archive" :width="22" :height="22" class="text-ink-3 opacity-50" />
+            <div class="text-[12.5px] text-ink-3">还没有归档的 Bot 会话</div>
+          </div>
+        </template>
+
+        <template v-else>
+          <Conversations
+            v-if="bots.length > 0"
+            :items="botItems"
+            :active-key="selecting ? undefined : (store.activeId ?? undefined)"
+            :label-render="chatLabelRender"
+            :menu="selecting ? undefined : menuFor"
+            :groupable="botGroupableConfig"
+            class="xc-convs xc-chat-convs is-project-mode"
+            :class="{ 'is-selecting': selecting }"
+            @active-change="onBotActiveChange"
+          />
+
+          <div v-else class="flex-1 flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center">
+            <Icon icon="lucide:bot" :width="22" :height="22" class="text-ink-3 opacity-50" />
+            <div class="text-[12.5px] text-ink-3">还没有创建任何 Bot</div>
+            <button
+              class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[4px] cursor-pointer hover:text-ink hover:border-line-strong"
+              @click="openBots('create')"
             >
-              <span class="w-[14px] h-[14px] inline-grid place-items-center text-ink-3 flex-none">
-                <Icon
-                  icon="lucide:chevron-down"
-                  :width="11"
-                  :height="11"
-                  class="xc-chevron"
-                  :class="{ 'is-open': isBotExpanded(b.id) }"
-                />
-              </span>
-              <div class="relative flex-none">
-                <span class="w-[24px] h-[24px] rounded-[7px] bg-surface border border-solid border-line grid place-items-center">
-                  <BotAvatar :avatar="b.avatar" :name="b.name" :size="20" :state="botAvatarState(b.id)" :halo="false" />
-                </span>
-                <span
-                  v-if="botLiveBadge(b.id)"
-                  class="absolute -right-[2px] -bottom-[2px] w-[7px] h-[7px] rounded-full border border-solid border-[var(--bg)]"
-                  :class="botLiveBadge(b.id) === 'need' ? 'bg-warn' : 'bg-ok'"
-                />
-              </div>
-              <div
-                class="flex-1 min-w-0 transition-[padding] duration-140 group-hover/bothead:pr-[48px] group-focus-within/bothead:pr-[48px]"
-                :class="botMetasOf(b.id).length > 0 ? 'pr-[24px]' : ''"
-              >
-                <div class="truncate leading-tight" :class="isBotExpanded(b.id) ? 'text-ink' : ''">{{ b.name }}</div>
-                <div v-if="b.description" class="text-[10.5px] fw-400 text-ink-3 truncate mt-[1px]">
-                  {{ b.description }}
-                </div>
-              </div>
-              <span
-                v-if="botMetasOf(b.id).length > 0"
-                class="absolute right-[7px] top-1/2 -translate-y-1/2 w-[22px] text-center text-[10.5px] font-mono text-ink-3 opacity-75 pointer-events-none group-hover/bothead:opacity-0 group-focus-within/bothead:opacity-0 transition-opacity duration-140"
-              >
-                {{ botMetasOf(b.id).length }}
-              </span>
-              <div class="absolute right-[6px] top-1/2 -translate-y-1/2 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/bothead:opacity-100 group-hover/bothead:pointer-events-auto group-focus-within/bothead:opacity-100 group-focus-within/bothead:pointer-events-auto transition-opacity duration-140">
-                <Tooltip :title="`与「${b.name}」新对话`" :mouse-enter-delay="0.3">
-                  <button
-                    type="button"
-                    class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-2 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
-                    :aria-label="`与 ${b.name} 新对话`"
-                    @click.stop="startBotConversation(b.id)"
-                  >
-                    <Icon icon="lucide:plus" :width="12.5" :height="12.5" />
-                  </button>
-                </Tooltip>
-                <Tooltip :title="`配置「${b.name}」`" :mouse-enter-delay="0.3">
-                  <button
-                    type="button"
-                    class="w-[22px] h-[22px] border-0 p-0 rounded-[6px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
-                    :aria-label="`配置 ${b.name}`"
-                    @click.stop="openBots('list', b.id)"
-                  >
-                    <Icon icon="lucide:sliders-horizontal" :width="12" :height="12" />
-                  </button>
-                </Tooltip>
-              </div>
-            </div>
-
-            <div class="xc-collapse" :class="{ 'is-open': isBotExpanded(b.id) }">
-              <div class="xc-collapse-inner pt-[4px] pb-[4px]">
-                <template v-if="botItemsOf(b.id).length">
-                  <Conversations
-                    :items="botItemsOf(b.id)"
-                    :active-key="selecting ? undefined : (store.activeId ?? undefined)"
-                    :label-render="botLabelRender"
-                    :menu="selecting ? undefined : menuFor"
-                    class="xc-convs xc-bot-convs"
-                    :class="{ 'is-selecting': selecting }"
-                    @active-change="(key: string) => { if (!selecting) void select(key); }"
-                  />
-                  <button
-                    v-if="!botSearch.trim() && botMetasOf(b.id).length > GROUP_PREVIEW_LIMIT"
-                    type="button"
-                    class="xc-group-more-btn"
-                    @click.stop="toggleBotShowAll(b.id)"
-                  >
-                    {{
-                      isBotShowAll(b.id)
-                        ? "收起"
-                        : `展开全部 (还有 ${botMetasOf(b.id).length - GROUP_PREVIEW_LIMIT} 条)`
-                    }}
-                  </button>
-                </template>
-                <button
-                  v-else
-                  type="button"
-                  class="w-full border-0 bg-transparent pl-[28px] pr-[10px] py-[7px] rounded-[9px] flex items-center gap-2 text-[12px] text-ink-3 text-left cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink"
-                  @click="startBotConversation(b.id)"
-                >
-                  <Icon icon="lucide:message-square-plus" :width="13" :height="13" class="flex-none opacity-75" />
-                  <span class="truncate">开始新对话…</span>
-                </button>
-              </div>
-            </div>
+              + 创建第一个 Bot
+            </button>
           </div>
-        </div>
-
-        <div v-else class="flex-1 flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center">
-          <Icon icon="lucide:bot" :width="22" :height="22" class="text-ink-3 opacity-50" />
-          <div class="text-[12.5px] text-ink-3">
-            {{ botSearch ? "没有匹配的 Bot" : "还没有创建任何 Bot" }}
-          </div>
-          <button
-            v-if="botSearch"
-            class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[3px] cursor-pointer hover:text-ink"
-            @click="botSearch = ''"
-          >
-            清空搜索
-          </button>
-          <button
-            v-else
-            class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[4px] cursor-pointer hover:text-ink hover:border-line-strong"
-            @click="openBots('create')"
-          >
-            + 创建第一个 Bot
-          </button>
-        </div>
+        </template>
       </div>
     </template>
 
@@ -2234,49 +2469,81 @@ async function confirmDeleteSpaceSession() {
           <span>新建协作空间</span>
           <Icon icon="lucide:plus" :width="13" :height="13" class="ml-auto text-ink-3" />
         </button>
-
-        <label
-          class="group/search h-8 flex items-center gap-[7px] px-[9px] rounded-[9px] border border-solid border-transparent bg-[color-mix(in_srgb,var(--ink)_3.8%,transparent)] cursor-text transition-all duration-160 ease-xc hover:bg-surface-2 hover:border-line focus-within:bg-surface focus-within:border-line-strong focus-within:shadow-card"
-          for="space-search"
-        >
-          <Icon icon="lucide:search" :width="13.5" :height="13.5" class="text-ink-3 flex-none" />
-          <input
-            id="space-search"
-            v-model="spaceSearch"
-            type="text"
-            class="flex-1 min-w-0 border-0 outline-none bg-transparent text-ink text-[12.5px] leading-[18px] p-0 placeholder:text-ink-3 focus-visible:shadow-none"
-            placeholder="搜索协作空间…"
-            @keydown.esc="spaceSearch = ''"
-          />
-          <button
-            v-if="spaceSearch"
-            type="button"
-            class="inline-grid place-items-center w-4 h-4 border-0 rounded-full bg-hover text-ink-3 cursor-pointer flex-none p-0 hover:bg-active hover:text-ink"
-            aria-label="清空搜索"
-            @click.prevent="spaceSearch = ''"
-          >
-            <Icon icon="lucide:x" :width="10" :height="10" />
-          </button>
-        </label>
       </div>
 
-      <div v-if="showArchivedSpaces" class="flex-none flex items-center justify-between px-[10px] pt-1 pb-[6px]">
-        <button
-          class="inline-flex items-center gap-[6px] border-0 bg-transparent text-ink-2 text-[12px] fw-520 px-[6px] py-[3px] rounded-[7px] cursor-pointer transition-colors hover:bg-hover hover:text-ink"
-          @click="showArchivedSpaces = false"
+      <div class="xc-conv-toolbar">
+        <Tooltip :title="`搜索 (${isMac ? '⌘' : 'Ctrl'} K)`" :mouse-enter-delay="0.3">
+          <Button
+            type="text"
+            class="xc-conv-tb"
+            aria-label="搜索"
+            @click="commandMenuOpen = true"
+          >
+            <Icon icon="lucide:search" :width="15" :height="15" />
+          </Button>
+        </Tooltip>
+
+        <Popover
+          v-if="store.settings?.notifyInApp !== false"
+          v-model:open="bellOpen"
+          trigger="click"
+          placement="bottomRight"
+          :arrow="false"
         >
-          <ArrowLeftOutlined />
-          <span>返回协作空间</span>
-        </button>
-        <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedSpacesCount }}</span>
+          <template #content>
+            <div class="xc-notifs">
+              <div class="xc-notifs-title">通知</div>
+              <div v-if="!panelNotifs.length" class="xc-notifs-empty">没有新通知</div>
+              <button
+                v-for="n in panelNotifs"
+                :key="n.id"
+                type="button"
+                class="xc-ntf"
+                @click="openNotif(n)"
+              >
+                <span class="xc-ntf-ic">
+                  <ProviderIcon v-if="n.agentId" :id="n.agentId" :name="n.agentName" :size="13" />
+                  <BotAvatar v-else :avatar="n.avatar" :name="n.avatarName" :size="16" :halo="false" />
+                </span>
+                <span class="xc-ntf-t">{{ n.title }}</span>
+                <span class="xc-ntf-st" :class="n.kind"><i class="xc-ntf-dot" />{{ n.status }}</span>
+                <span class="xc-ntf-time mono">{{ ago(n.at) }}</span>
+              </button>
+              <div class="xc-notifs-div" />
+              <button type="button" class="xc-notifs-action" @click="markAllNotifsRead">全部标为已读</button>
+            </div>
+          </template>
+          <Button type="text" class="xc-conv-tb" aria-label="通知">
+            <Icon icon="lucide:bell" :width="15" :height="15" />
+            <span v-if="panelNotifs.length" class="xc-conv-badge">{{ panelNotifs.length }}</span>
+          </Button>
+        </Popover>
+
+        <Tooltip :title="showArchivedSpaces ? '返回协作空间' : '归档'" :mouse-enter-delay="0.3">
+          <Button
+            type="text"
+            class="xc-conv-tb"
+            :class="{ 'is-on': showArchivedSpaces }"
+            :aria-label="showArchivedSpaces ? '返回协作空间' : '归档'"
+            @click="showArchivedSpaces = !showArchivedSpaces"
+          >
+            <Icon icon="lucide:archive" :width="15" :height="15" />
+            <span v-if="archivedSpaceBadgeCount" class="xc-conv-badge is-soft">{{ archivedSpaceBadgeCount }}</span>
+          </Button>
+        </Tooltip>
       </div>
 
       <div
         class="xc-sidebar-scroll flex-1 min-h-0 px-2 pb-[10px]"
-        :class="{ 'flex flex-col': filteredSpaces.length === 0 }"
+        :class="{ 'flex flex-col': visibleSpaces.length === 0 }"
       >
-        <div v-if="filteredSpaces.length > 0" class="flex flex-col gap-1.5">
-          <div v-for="sp in filteredSpaces" :key="sp.id" class="flex flex-col gap-[2px]">
+        <div class="xc-sec" :class="{ 'flex flex-col flex-1': visibleSpaces.length === 0 }">
+        <div v-if="showArchivedSpaces && visibleSpaces.length > 0" class="xc-sec-head is-static">
+          <Icon icon="lucide:archive" :width="11" :height="11" class="xc-sec-ic" />
+          <span class="xc-sec-title">{{ ARCHIVE_GROUP }}</span>
+        </div>
+        <div v-if="visibleSpaces.length > 0" class="flex flex-col gap-1.5">
+          <div v-for="sp in visibleSpaces" :key="sp.id" class="flex flex-col gap-[2px]">
             <!-- Space Group Header: Stacked Bot Avatars + Name (full row toggles collapse) -->
             <div
               role="button"
@@ -2291,21 +2558,15 @@ async function confirmDeleteSpaceSession() {
               @click="toggleSpaceRow(sp.id)"
               @keydown.enter.prevent="toggleSpaceRow(sp.id)"
             >
-              <span class="w-[14px] h-[14px] inline-grid place-items-center text-ink-3 flex-none">
-                <Icon
-                  icon="lucide:chevron-down"
-                  :width="11"
-                  :height="11"
-                  class="xc-chevron"
-                  :class="{ 'is-open': isSpaceExpanded(sp.id) }"
-                />
-              </span>
-
               <SpaceAvatarStack :avatars="spaceStackAvatars(sp)" :max="3" :size="20" />
 
               <div
-                class="flex-1 min-w-0 flex flex-col group-hover/sp:pr-[42px] group-focus-within/sp:pr-[42px]"
-                :class="spaceNamePadClass(sp)"
+                class="flex-1 min-w-0 flex flex-col"
+                :class="
+                  openSpaceMenuId === sp.id
+                    ? '!pr-[44px]'
+                    : 'group-hover/sp:pr-[44px] group-focus-within/sp:pr-[44px]'
+                "
               >
                 <span
                   class="truncate text-[12.5px] fw-600 leading-[1.3]"
@@ -2325,7 +2586,7 @@ async function confirmDeleteSpaceSession() {
               <!-- Compact Pin & Status Indicator (fades out on hover / open menu; never uses display:none) -->
               <div
                 v-if="sp.pinned || spaceHasStatusDot(sp)"
-                class="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1 pointer-events-none transition-opacity duration-140 group-hover/sp:opacity-0 group-focus-within/sp:opacity-0"
+                class="flex-none flex items-center gap-1 pointer-events-none transition-opacity duration-140 group-hover/sp:opacity-0 group-focus-within/sp:opacity-0"
                 :class="{ 'opacity-0': openSpaceMenuId === sp.id }"
               >
                 <PushpinFilled v-if="sp.pinned" class="text-[10px] text-ink-3 flex-none" />
@@ -2346,9 +2607,19 @@ async function confirmDeleteSpaceSession() {
                 />
               </div>
 
+              <span class="w-[14px] h-[14px] inline-grid place-items-center text-ink-3 flex-none">
+                <Icon
+                  icon="lucide:chevron-down"
+                  :width="11"
+                  :height="11"
+                  class="xc-chevron"
+                  :class="{ 'is-open': isSpaceExpanded(sp.id) }"
+                />
+              </span>
+
               <!-- Hover Actions: always mounted in layout so Tooltip & Dropdown anchors never collapse to (0,0) -->
               <div
-                class="absolute right-[6px] top-1/2 -translate-y-1/2 flex items-center gap-[1px] transition-opacity duration-140"
+                class="absolute right-[26px] top-1/2 -translate-y-1/2 flex items-center gap-[1px] transition-opacity duration-140"
                 :class="
                   openSpaceMenuId === sp.id
                     ? 'opacity-100 pointer-events-auto'
@@ -2388,21 +2659,90 @@ async function confirmDeleteSpaceSession() {
             <!-- Space Sessions List -->
             <div class="xc-collapse" :class="{ 'is-open': isSpaceExpanded(sp.id) }">
               <div class="xc-collapse-inner pl-2.5 pt-[2px] pb-[2px] flex flex-col gap-[1px]">
-                <template v-if="activeSpaceSessions(sp).length > 0">
-                  <div
-                    v-for="s in visibleActiveSpaceSessions(sp)"
-                    :key="s.id"
-                    role="button"
-                    tabindex="0"
-                    class="group/ss ss-row has-actions relative w-full border-0 pl-2.5 pr-2 py-[6px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-colors duration-130"
-                    :class="
-                      store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
-                        ? 'bg-surface text-ink shadow-card border border-solid border-line'
-                        : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink border border-solid border-transparent'
-                    "
-                    @click.stop="selectSpaceSession(sp.id, s.id)"
-                  >
-                    <div class="relative flex items-center gap-1.5 min-w-0">
+                <template v-if="showArchivedSpaces">
+                  <template v-if="archivedViewSessions(sp).length > 0">
+                    <div
+                      v-for="s in visibleArchivedViewSessions(sp)"
+                      :key="s.id"
+                      role="button"
+                      tabindex="0"
+                      class="group/ss ss-row has-actions relative w-full border-0 pl-3 pr-2 h-[26px] rounded-[8px] flex items-center gap-1.5 text-left cursor-pointer transition-[color,background-color,border-color,opacity] duration-130 opacity-75 hover:opacity-100"
+                      :class="
+                        store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
+                          ? 'bg-surface text-ink shadow-card border border-solid border-line opacity-100'
+                          : 'bg-transparent text-ink-3 hover:bg-hover hover:text-ink border border-solid border-transparent'
+                      "
+                      :title="s.preview ? `${s.name} — ${s.preview}` : s.name"
+                      @click.stop="onSelectSpaceSession(sp.id, s.id)"
+                    >
+                      <Icon
+                        :icon="s.archived ? 'lucide:archive' : 'lucide:hash'"
+                        :width="11"
+                        :height="11"
+                        class="flex-none text-ink-3/70"
+                      />
+                      <span class="ss-title flex-1 min-w-0 truncate text-[12px]">{{ s.name }}</span>
+                      <span v-if="s.preview" class="ss-preview flex-none max-w-[44%] truncate text-[10px] text-ink-3">
+                        {{ s.preview }}
+                      </span>
+                      <span class="font-mono text-[10px] text-ink-3 flex-none">
+                        {{ ago(s.updatedAt) }}
+                      </span>
+                      <div class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/ss:opacity-100 group-hover/ss:pointer-events-auto transition-opacity">
+                        <Tooltip v-if="s.archived" title="恢复会话" :mouse-enter-delay="0.3">
+                          <button
+                            type="button"
+                            class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
+                            aria-label="恢复会话"
+                            @click.stop="onRestoreSpaceSession(sp.id, s.id)"
+                          >
+                            <Icon icon="lucide:archive-restore" :width="11.5" :height="11.5" />
+                          </button>
+                        </Tooltip>
+                        <Tooltip title="删除会话" :mouse-enter-delay="0.3">
+                          <button
+                            type="button"
+                            class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-err-soft hover:text-err"
+                            aria-label="删除会话"
+                            @click.stop="spaceSessionToDelete = { spaceId: sp.id, sessionId: s.id, name: s.name }"
+                          >
+                            <Icon icon="lucide:trash-2" :width="11.5" :height="11.5" />
+                          </button>
+                        </Tooltip>
+                      </div>
+                    </div>
+                    <button
+                      v-if="archivedViewSessions(sp).length > GROUP_PREVIEW_LIMIT"
+                      type="button"
+                      class="xc-group-more-btn"
+                      @click.stop="toggleSpaceShowAll(sp.id)"
+                    >
+                      {{
+                        isSpaceShowAll(sp.id)
+                          ? "收起"
+                          : `展开全部 (还有 ${archivedViewSessions(sp).length - GROUP_PREVIEW_LIMIT} 条)`
+                      }}
+                    </button>
+                  </template>
+                  <div v-else class="xc-sec-empty">这个空间没有归档的会话</div>
+                </template>
+
+                <template v-else>
+                  <template v-if="activeSpaceSessions(sp).length > 0">
+                    <div
+                      v-for="s in visibleActiveSpaceSessions(sp)"
+                      :key="s.id"
+                      role="button"
+                      tabindex="0"
+                      class="group/ss ss-row has-actions relative w-full border-0 pl-2.5 pr-2 h-[26px] rounded-[8px] flex items-center gap-1.5 text-left cursor-pointer transition-colors duration-130"
+                      :class="
+                        store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
+                          ? 'bg-surface text-ink shadow-card border border-solid border-line'
+                          : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink border border-solid border-transparent'
+                      "
+                      :title="s.preview ? `${s.name} — ${s.preview}` : s.name"
+                      @click.stop="onSelectSpaceSession(sp.id, s.id)"
+                    >
                       <Icon
                         icon="lucide:hash"
                         :width="12"
@@ -2416,9 +2756,10 @@ async function confirmDeleteSpaceSession() {
                       >
                         {{ s.name }}
                       </span>
-                      <span
-                        class="font-mono text-[10px] text-ink-3 flex-none transition-opacity duration-120 group-hover/ss:opacity-0"
-                      >
+                      <span v-if="s.preview" class="ss-preview flex-none max-w-[44%] truncate text-[10.5px] text-ink-3">
+                        {{ s.preview }}
+                      </span>
+                      <span class="font-mono text-[10px] text-ink-3 flex-none">
                         {{ ago(s.updatedAt) }}
                       </span>
                       <div
@@ -2446,101 +2787,20 @@ async function confirmDeleteSpaceSession() {
                         </Tooltip>
                       </div>
                     </div>
-                    <span v-if="s.preview" class="ss-preview pl-[18px] text-[10.5px] text-ink-3 truncate">{{
-                      s.preview
-                    }}</span>
-                  </div>
-                  <button
-                    v-if="!spaceSearch.trim() && activeSpaceSessions(sp).length > GROUP_PREVIEW_LIMIT"
-                    type="button"
-                    class="xc-group-more-btn"
-                    @click.stop="toggleSpaceShowAll(sp.id)"
-                  >
-                    {{
-                      isSpaceShowAll(sp.id)
-                        ? "收起"
-                        : `展开全部 (还有 ${activeSpaceSessions(sp).length - GROUP_PREVIEW_LIMIT} 条)`
-                    }}
-                  </button>
-                </template>
-                <button
-                  v-else
-                  type="button"
-                  class="w-full border-0 bg-transparent pl-2.5 pr-2 py-[6px] rounded-[8px] flex items-center gap-2 text-[12px] text-ink-3 text-left cursor-pointer transition-colors duration-140 hover:bg-hover hover:text-ink"
-                  @click.stop="onNewSpaceSession(sp)"
-                >
-                  <Icon icon="lucide:message-square-plus" :width="13" :height="13" class="flex-none opacity-75" />
-                  <span class="truncate">开始新对话…</span>
-                </button>
-
-                <!-- Collapsible Archived Sessions for this Space -->
-                <div v-if="archivedSpaceSessions(sp).length > 0" class="mt-0.5">
-                  <button
-                    type="button"
-                    class="w-full border-0 bg-transparent pl-2 pr-2 py-[4px] rounded-[7px] flex items-center gap-1.5 text-[11px] text-ink-3 cursor-pointer transition-colors hover:bg-hover hover:text-ink-2"
-                    @click.stop="toggleArchivedSpaceSessions(sp.id)"
-                  >
-                    <Icon
-                      icon="lucide:chevron-down"
-                      :width="10.5"
-                      :height="10.5"
-                      class="xc-chevron flex-none"
-                      :class="{ 'is-open': expandedArchivedSessionSpaces.has(sp.id) }"
-                    />
-                    <Icon icon="lucide:archive" :width="11" :height="11" class="flex-none opacity-75" />
-                    <span>已归档</span>
-                    <span class="ml-auto font-mono text-[10px] opacity-75">{{ archivedSpaceSessions(sp).length }}</span>
-                  </button>
-
-                  <div v-if="expandedArchivedSessionSpaces.has(sp.id)" class="flex flex-col gap-[1px] mt-[1px]">
-                    <div
-                      v-for="s in archivedSpaceSessions(sp)"
-                      :key="s.id"
-                      role="button"
-                      tabindex="0"
-                      class="group/ss ss-row has-actions relative w-full border-0 pl-3 pr-2 py-[5px] rounded-[8px] flex flex-col gap-[1px] text-left cursor-pointer transition-[color,background-color,border-color,opacity] duration-130 opacity-75 hover:opacity-100"
-                      :class="
-                        store.activeSpaceId === sp.id && store.activeSpaceSessionId === s.id
-                          ? 'bg-surface text-ink shadow-card border border-solid border-line opacity-100'
-                          : 'bg-transparent text-ink-3 hover:bg-hover hover:text-ink border border-solid border-transparent'
-                      "
-                      @click.stop="selectSpaceSession(sp.id, s.id)"
+                    <button
+                      v-if="activeSpaceSessions(sp).length > GROUP_PREVIEW_LIMIT"
+                      type="button"
+                      class="xc-group-more-btn"
+                      @click.stop="toggleSpaceShowAll(sp.id)"
                     >
-                      <div class="relative flex items-center gap-1.5 min-w-0">
-                        <Icon icon="lucide:archive" :width="11" :height="11" class="flex-none text-ink-3/70" />
-                        <span class="ss-title flex-1 min-w-0 truncate text-[12px]">{{ s.name }}</span>
-                        <span class="font-mono text-[10px] text-ink-3 flex-none transition-opacity duration-120 group-hover/ss:opacity-0">
-                          {{ ago(s.updatedAt) }}
-                        </span>
-                        <div class="absolute right-0 top-1/2 -translate-y-1/2 flex items-center gap-[1px] opacity-0 pointer-events-none group-hover/ss:opacity-100 group-hover/ss:pointer-events-auto transition-opacity">
-                          <Tooltip title="恢复会话" :mouse-enter-delay="0.3">
-                            <button
-                              type="button"
-                              class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-active hover:text-ink"
-                              aria-label="恢复会话"
-                              @click.stop="onToggleArchiveSpaceSession(sp.id, s.id, false)"
-                            >
-                              <Icon icon="lucide:archive-restore" :width="11.5" :height="11.5" />
-                            </button>
-                          </Tooltip>
-                          <Tooltip title="删除会话" :mouse-enter-delay="0.3">
-                            <button
-                              type="button"
-                              class="w-[20px] h-[20px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 inline-grid place-items-center cursor-pointer transition-colors hover:bg-err-soft hover:text-err"
-                              aria-label="删除会话"
-                              @click.stop="spaceSessionToDelete = { spaceId: sp.id, sessionId: s.id, name: s.name }"
-                            >
-                              <Icon icon="lucide:trash-2" :width="11.5" :height="11.5" />
-                            </button>
-                          </Tooltip>
-                        </div>
-                      </div>
-                      <span v-if="s.preview" class="ss-preview pl-[17px] text-[10px] text-ink-3 truncate">{{
-                        s.preview
-                      }}</span>
-                    </div>
-                  </div>
-                </div>
+                      {{
+                        isSpaceShowAll(sp.id)
+                          ? "收起"
+                          : `展开全部 (还有 ${activeSpaceSessions(sp).length - GROUP_PREVIEW_LIMIT} 条)`
+                      }}
+                    </button>
+                  </template>
+                </template>
               </div>
             </div>
           </div>
@@ -2549,34 +2809,18 @@ async function confirmDeleteSpaceSession() {
         <div v-else class="flex-1 flex flex-col items-center justify-center gap-2 py-10 px-[14px] text-center">
           <Icon icon="lucide:orbit" :width="22" :height="22" class="text-ink-3 opacity-50" />
           <div class="text-[12.5px] text-ink-3">
-            {{ spaceSearch ? "没有匹配的协作空间" : showArchivedSpaces ? "还没有归档的协作空间" : "还没有协作空间" }}
+            {{ showArchivedSpaces ? "还没有归档的协作空间或会话" : "还没有协作空间" }}
           </div>
           <button
-            v-if="spaceSearch"
-            class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[3px] cursor-pointer hover:text-ink"
-            @click="spaceSearch = ''"
-          >
-            清空搜索
-          </button>
-          <button
-            v-else-if="!showArchivedSpaces"
+            v-if="!showArchivedSpaces"
             class="border border-solid border-line bg-surface text-ink-2 text-[11.5px] rounded-[7px] px-[10px] py-[4px] cursor-pointer hover:text-ink hover:border-line-strong"
             @click="openSpaceDialog(null)"
           >
             + 创建协作空间
           </button>
         </div>
-      </div>
+        </div>
 
-      <div v-if="!showArchivedSpaces && archivedSpacesCount > 0" class="flex-none px-[10px] pt-1 pb-[6px]">
-        <button
-          class="w-full h-[30px] flex items-center gap-[7px] px-[9px] border border-solid border-transparent rounded-[8px] bg-transparent text-ink-3 text-[12px] cursor-pointer transition-colors duration-140 hover:bg-hover hover:border-line hover:text-ink"
-          @click="showArchivedSpaces = true"
-        >
-          <InboxOutlined class="text-[13px]" />
-          <span>已归档</span>
-          <span class="ml-auto text-[11px] text-ink-3 px-[6px] leading-[17px] rounded-full bg-hover font-mono">{{ archivedSpacesCount }}</span>
-        </button>
       </div>
     </template>
 
@@ -2621,7 +2865,43 @@ async function confirmDeleteSpaceSession() {
         <span class="w-[6px] h-[6px] rounded-full flex-none bg-err" />
         <span>未检测到 Node.js</span>
       </button>
-      <div class="flex items-center justify-end gap-[5px]">
+      <div class="flex items-center gap-[5px]">
+        <Dropdown :menu="avatarMenu" :trigger="['click']" placement="topLeft" root-class="xc-avatar-dropdown">
+          <button
+            class="group/avatar relative w-7 h-7 p-0 rounded-full border border-solid border-line-strong bg-surface text-ink-2 grid place-items-center overflow-hidden cursor-pointer flex-none shadow-card transition-colors duration-140 ease-xc hover:border-ink-solid"
+            aria-label="用户头像"
+          >
+            <img v-if="store.userAvatar" :src="store.userAvatar" alt="用户头像" class="w-full h-full object-cover block" />
+            <!-- Lucide User -->
+            <svg
+              v-else
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              class="w-[14px] h-[14px]"
+            >
+              <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+            <span
+              class="absolute inset-0 grid place-items-center bg-[rgba(15,23,42,0.56)] text-white opacity-0 transition-opacity duration-140 group-hover/avatar:opacity-100"
+              aria-hidden="true"
+            >
+              <!-- Lucide Camera -->
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-3 h-3">
+                <path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z" />
+                <circle cx="12" cy="13" r="3" />
+              </svg>
+            </span>
+          </button>
+        </Dropdown>
+        <input id="avatar-file-input" type="file" accept="image/*" hidden @change="onAvatarPick" />
+
+        <span class="flex-1" />
+
         <RemoteHostSwitcher />
 
         <Tooltip
@@ -2769,10 +3049,10 @@ async function confirmDeleteSpaceSession() {
     </Modal>
     <Modal
       :open="batchArchiveOpen"
-      :title="showArchived ? `取消归档选中的 ${selectedCount} 个对话？` : `归档选中的 ${selectedCount} 个对话？`"
+      :title="archiveViewOn ? `取消归档选中的 ${selectedCount} 个对话？` : `归档选中的 ${selectedCount} 个对话？`"
       :width="380"
       centered
-      :ok-text="showArchived ? '取消归档' : '归档'"
+      :ok-text="archiveViewOn ? '取消归档' : '归档'"
       cancel-text="取消"
       :confirm-loading="batchBusy"
       @ok="confirmBatchArchive"
@@ -2780,7 +3060,7 @@ async function confirmDeleteSpaceSession() {
     >
       <div class="flex flex-col gap-2">
         <p class="text-ink-2 m-0">
-          {{ showArchived ? '这些对话会恢复到主对话列表。' : '归档后会从主对话列表隐藏，可随时在「已归档」中恢复。' }}
+          {{ archiveViewOn ? '这些对话会恢复到主对话列表。' : '归档后会从主对话列表隐藏，可随时在「已归档」中恢复。' }}
         </p>
         <ul v-if="selectedMetasPreview.length" class="m-0 pl-4 text-[12px] text-ink-3 flex flex-col gap-[3px]">
           <li v-for="m in selectedMetasPreview" :key="m.id" class="truncate">{{ m.title || '新对话' }}</li>
@@ -2922,5 +3202,13 @@ async function confirmDeleteSpaceSession() {
         </button>
       </div>
     </Teleport>
+
+    <CommandMenu
+      v-model:open="commandMenuOpen"
+      v-model:tab="commandTab"
+      :items="commandItems"
+      :tabs="COMMAND_TABS"
+      :suggestions="commandSuggestions"
+    />
   </aside>
 </template>

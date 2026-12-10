@@ -467,6 +467,8 @@ export interface Settings {
   notifyTurnDone: boolean;
   /** play sound with desktop notifications */
   notifySound: boolean;
+  /** collect pending/finished sessions in the sidebar bell */
+  notifyInApp: boolean;
   /** agent of new conversations */
   defaultAgent: string;
   chatModels?: Record<string, ChatModelPref>;

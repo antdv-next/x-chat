@@ -226,6 +226,16 @@ func auDefaultAgents() []auAgentSpec {
 			MiseTools:  []string{"npm:@deepseek-ai/dsh"},
 			NpmPackage: "@deepseek-ai/dsh",
 		},
+		{
+			// Windows 上 `cmd` 是系统 shell，探测与更新统一用 `command-code` 这个 bin。
+			ID:           "command-code",
+			Name:         "Command Code",
+			Bin:          "command-code",
+			MiseTools:    []string{"npm:command-code"},
+			NpmPackage:   "command-code",
+			NativeUpdate: []string{"command-code", "update"},
+			NativeDirs:   []string{localBin},
+		},
 	}
 }
 

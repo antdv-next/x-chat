@@ -308,18 +308,29 @@ function onTabStripWheel(e: WheelEvent) {
   }
 }
 
+// Closing every visible tab leaves nothing to show, so the panel itself collapses.
+// Hidden tabs (Bots outside space mode) must not keep it open.
+function closesEveryVisibleTab(ids: string[]): boolean {
+  const visible = visibleTabs.value;
+  return visible.length > 0 && visible.every((t) => ids.includes(t.id));
+}
+
 function commitCloseTabs(tabsToClose: WorkspacePanelTab[]) {
   if (!tabsToClose.length) return;
+  const ids = tabsToClose.map((t) => t.id);
+  const closesAll = closesEveryVisibleTab(ids);
   const filePaths = tabsToClose
     .filter((t) => t.kind === "file" && t.filePath)
     .map((t) => t.filePath!);
   if (filePaths.length) {
     removeEditorTabs(filePaths);
   }
-  closePanelTabs(tabsToClose.map((t) => t.id));
+  closePanelTabs(ids);
+  if (closesAll) emit("close");
 }
 
 function requestCloseTab(tab: WorkspacePanelTab) {
+  const closesAll = closesEveryVisibleTab([tab.id]);
   if (tab.kind === "file" && tab.filePath) {
     const ed = editorTabByPath.value.get(tab.filePath);
     if (ed && isTabDirty(ed)) {
@@ -333,6 +344,7 @@ function requestCloseTab(tab: WorkspacePanelTab) {
         onOk: () => {
           removeEditorTab(tab.filePath!);
           closePanelTab(tab.id);
+          if (closesAll) emit("close");
         },
       });
       return;
@@ -340,6 +352,7 @@ function requestCloseTab(tab: WorkspacePanelTab) {
     removeEditorTab(tab.filePath);
   }
   closePanelTab(tab.id);
+  if (closesAll) emit("close");
 }
 
 function requestCloseTabsBatch(tabsToClose: WorkspacePanelTab[], title: string, content: string) {
@@ -366,6 +379,7 @@ function requestCloseAllTabs() {
     const filePaths = visibleTabs.value.filter((t) => t.kind === "file" && t.filePath).map((t) => t.filePath!);
     if (filePaths.length) removeEditorTabs(filePaths);
     closeAllPanelTabs();
+    emit("close");
     return;
   }
   modal.confirm({
@@ -379,6 +393,7 @@ function requestCloseAllTabs() {
       const filePaths = visibleTabs.value.filter((t) => t.kind === "file" && t.filePath).map((t) => t.filePath!);
       if (filePaths.length) removeEditorTabs(filePaths);
       closeAllPanelTabs();
+      emit("close");
     },
   });
 }

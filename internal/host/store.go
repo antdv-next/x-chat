@@ -813,6 +813,7 @@ func loadSettings(dir string) Settings {
 		NotifyNeedYou:       true,
 		NotifyTurnDone:      true,
 		NotifySound:         true,
+		NotifyInApp:         true,
 		Agents:              map[string]AgentOverride{},
 		ChatModels:          map[string]ChatModelPref{},
 		Bots:                []Bot{},

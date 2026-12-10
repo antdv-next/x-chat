@@ -364,6 +364,7 @@ export interface Settings {
   notifyNeedYou: boolean;
   notifyTurnDone: boolean;
   notifySound: boolean;
+  notifyInApp: boolean;
   defaultAgent: string;
   chatModels?: Record<string, ChatModelPref>;
   recentDirs: string[] | null;

@@ -4,8 +4,8 @@ import type { SenderPasteInfo, SenderProps, SenderRef } from "@antdv-next/x";
 type SkillType = NonNullable<SenderProps["skill"]>;
 type SlotConfigType = NonNullable<SenderProps["slotConfig"]>[number];
 import { CopyOutlined, DeleteOutlined } from "@antdv-next/icons";
-import { Checkbox, Dropdown, Input, Modal, Popover, Tooltip, message } from "antdv-next";
-import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { Checkbox, Dropdown, Input, Modal, Popover, Select, Tooltip, message } from "antdv-next";
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch, type VNode } from "vue";
 import { api } from "../api";
 import { effortTierOf, findThoughtOption, flattenThoughtOptions, type EffortKey } from "../modelOptions";
 import {
@@ -722,7 +722,64 @@ function nicePath(p: string) {
   return p;
 }
 
-const cwdLabel = computed(() => (props.cwd ? nicePath(props.cwd) : "无工作目录"));
+function projectName(p: string): string {
+  const parts = p.split("/").filter(Boolean);
+  return parts[parts.length - 1] || p;
+}
+
+const cwdSelectOpen = ref(false);
+
+const projectOptions = computed(() => {
+  const seen = new Set<string>();
+  const list: { value: string; label: string; path: string }[] = [];
+  for (const raw of [...(props.recentDirs ?? []), props.cwd]) {
+    const dir = raw.trim().replace(/\/+$/, "") || raw.trim();
+    if (!dir || seen.has(dir)) continue;
+    seen.add(dir);
+    list.push({ value: dir, label: projectName(dir), path: dir });
+  }
+  return list;
+});
+
+function filterProject(input: string, option: { label?: string; path?: string }) {
+  const q = input.trim().toLowerCase();
+  if (!q) return true;
+  return Boolean(option.label?.toLowerCase().includes(q) || option.path?.toLowerCase().includes(q));
+}
+
+function onProjectChange(value: string) {
+  emit("update:cwd", value);
+}
+
+function clearProject() {
+  cwdSelectOpen.value = false;
+  emit("update:cwd", "");
+}
+
+function openProjectDialog() {
+  cwdSelectOpen.value = false;
+  emit("cwd");
+}
+
+function renderProjectPopup(menu: VNode) {
+  const item = (label: string, onClick: () => void) =>
+    h(
+      "button",
+      {
+        type: "button",
+        class: "xc-cwd-popup-item",
+        onMousedown: (e: MouseEvent) => e.preventDefault(),
+        onClick,
+      },
+      label,
+    );
+  return h("div", { class: "xc-cwd-popup" }, [
+    menu,
+    h("div", { class: "xc-cwd-popup-divider" }),
+    item("不使用项目", clearProject),
+    item("添加项目", openProjectDialog),
+  ]);
+}
 
 function submit(msgFromSender?: string, _slotConfig?: SlotConfigType[], skillFromSender?: SkillType) {
   if (!canSend.value) return;
@@ -1404,41 +1461,44 @@ defineExpose({ addFiles });
       <template v-if="!hideCwd">
         <span class="w-[1px] h-3 bg-line-strong mx-[2px]" />
 
-        <div class="group/cwd inline-flex items-center flex-[0_1_auto] min-w-0 max-w-[230px]">
-          <button
-            type="button"
-            class="inline-flex items-center gap-[5px] h-6 px-2 border border-solid border-transparent rounded-[7px] bg-transparent text-[11.5px] flex-[0_1_auto] min-w-0 transition-colors duration-140"
-            :class="[
-              cwd ? 'text-ink-2' : 'text-ink-3',
-              cwdLocked ? 'cursor-default opacity-65' : 'cursor-pointer hover:bg-surface-2 hover:border-line hover:text-ink',
-            ]"
-            :title="cwdLocked ? (cwd ? '对话开始后不能改工作目录' : '当前对话未指定工作目录') : cwd || '点击选择工作目录（可选）'"
+        <span
+          class="inline-flex items-center flex-[0_1_auto] min-w-0 max-w-[230px]"
+          :title="cwdLocked ? (cwd ? '对话开始后不能改工作目录' : '当前对话未指定工作目录') : cwd || '选择项目（可选）'"
+        >
+          <Select
+            :value="cwd || undefined"
+            :open="cwdSelectOpen"
+            :options="projectOptions"
             :disabled="cwdLocked"
-            @click="emit('cwd')"
+            :filter-option="filterProject"
+            :list-height="200"
+            :virtual="false"
+            :popup-render="renderProjectPopup"
+            :classes="{ popup: { root: 'xc-cwd-select-popup' } }"
+            show-search
+            placement="bottomLeft"
+            variant="borderless"
+            size="small"
+            :suffix="null"
+            class="xc-cwd-select"
+            placeholder="无工作目录"
+            @open-change="(v: boolean) => (cwdSelectOpen = v)"
+            @change="onProjectChange"
           >
-            <!-- Lucide Folder -->
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" class="w-[12.5px] h-[12.5px] flex-none">
-              <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
-            </svg>
-            <span class="truncate" :class="cwd ? 'font-mono' : ''">{{ cwdLabel }}</span>
-            <svg v-if="!cwdLocked" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-[11px] h-[11px] opacity-65 flex-none">
-              <polyline points="6 9 12 15 18 9" />
-            </svg>
-          </button>
-          <Tooltip v-if="cwd && !cwdLocked" title="不使用工作目录" :mouse-enter-delay="0.35">
-            <button
-              type="button"
-              class="inline-grid place-items-center w-[18px] h-[18px] -ml-[2px] border-0 p-0 rounded-[5px] bg-transparent text-ink-3 cursor-pointer flex-none opacity-0 transition-all duration-120 group-hover/cwd:opacity-75 hover:!opacity-100 hover:bg-hover hover:text-ink focus-visible:opacity-100"
-              aria-label="不使用工作目录"
-              @click="emit('update:cwd', '')"
-            >
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-[10.5px] h-[10.5px]">
-                <path d="M18 6 6 18" />
-                <path d="m6 6 12 12" />
+            <template #prefix>
+              <!-- Lucide Folder -->
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" class="w-[12.5px] h-[12.5px] flex-none">
+                <path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z" />
               </svg>
-            </button>
-          </Tooltip>
-        </div>
+            </template>
+            <template #optionRender="{ option }">
+              <div class="flex flex-col min-w-0 leading-[1.35]">
+                <span class="truncate text-[12px]">{{ option.data.label }}</span>
+                <span class="truncate text-[10.5px] font-mono text-ink-3">{{ option.data.path }}</span>
+              </div>
+            </template>
+          </Select>
+        </span>
       </template>
 
       <template v-if="!hideCwd && isGitRepo">

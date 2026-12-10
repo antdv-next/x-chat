@@ -7,8 +7,9 @@ const props = defineProps<{
   size?: number;
 }>();
 
-const kind = computed<"claude" | "codex" | "antigravity" | "opencode" | "codebuddy" | "qoder" | "grok" | "pi" | "omp" | "deepseek" | "acp">(() => {
+const kind = computed<"claude" | "codex" | "antigravity" | "opencode" | "codebuddy" | "qoder" | "grok" | "pi" | "omp" | "deepseek" | "commandcode" | "acp">(() => {
   const s = `${props.id} ${props.name ?? ""}`.toLowerCase();
+  if (s.includes("command-code") || s.includes("command code") || s.includes("commandcode") || /\bcmdc\b/.test(s)) return "commandcode";
   if (/\bopen[ -]?code\b/.test(s)) return "opencode";
   if (s.includes("claude")) return "claude";
   if (s.includes("codebuddy")) return "codebuddy";
@@ -34,6 +35,7 @@ const colorClass = computed(() => {
     case "opencode":
     case "grok":
     case "pi":
+    case "commandcode":
       return "text-ink";
     case "codebuddy":
       return "text-brand-codebuddy";
@@ -106,6 +108,11 @@ const colorClass = computed(() => {
     <svg v-else-if="kind === 'omp'" viewBox="0 0 24 24" fill="currentColor">
       <path d="M2.5 6h12.5v3.6H7.2V20.5H3.5V9.6h-1V6zm9.5 3.6h3.6V17h4.2v3.5H12V9.6z" />
       <path d="M18.2 3l1.05 2.35L21.6 6.4l-2.35 1.05L18.2 9.8l-1.05-2.35L14.8 6.4l2.35-1.05L18.2 3z" />
+    </svg>
+
+    <!-- LobeHub Command Code icon (mono, padded so it matches the optical size of the other marks) -->
+    <svg v-else-if="kind === 'commandcode'" viewBox="-2.4 -2.4 28.8 28.8" fill="currentColor" fill-rule="evenodd" clip-rule="evenodd">
+      <path d="M19.334 0a4.67 4.67 0 0 0-4.666 4.668v2H9.334v-2A4.67 4.67 0 0 0 4.668 0 4.67 4.67 0 0 0 0 4.668a4.67 4.67 0 0 0 4.668 4.665h2v5.334h-2A4.67 4.67 0 0 0 0 19.334 4.67 4.67 0 0 0 4.668 24a4.67 4.67 0 0 0 4.666-4.666v-2h5.334v2A4.67 4.67 0 0 0 19.334 24 4.67 4.67 0 0 0 24 19.334a4.67 4.67 0 0 0-4.666-4.667h-2V9.333h2A4.67 4.67 0 0 0 24 4.668 4.673 4.673 0 0 0 19.334 0m-2 6.666v-2c0-1.107.893-2 2-2s2 .893 2 2-.893 2-2 2zm-12.668 0c-1.107 0-2-.893-2-2s.893-2 2-2 2 .893 2 2v2zm4.666 8V9.334h5.334v5.334zm10.002 6.667c-1.107 0-2-.893-2-2v-2h2c1.107 0 2 .892 2 2 0 1.107-.893 2-2 2m-14.668 0c-1.107 0-2-.893-2-2 0-1.108.893-2 2-2h2v2c0 1.107-.893 2-2 2" />
     </svg>
 
     <!-- LobeHub DeepSeek icon (24x24 optical center) -->

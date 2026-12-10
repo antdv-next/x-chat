@@ -137,6 +137,7 @@ const MANAGED_AGENT_SPECS = [
   { id: "qoder", agent: "Qoder" },
   { id: "grok", agent: "Grok Build" },
   { id: "dsh", agent: "DeepSeek Harness" },
+  { id: "command-code", agent: "Command Code" },
 ];
 
 const agents = computed(() => store.agents);
@@ -689,7 +690,7 @@ const navGroups = [
     items: [
       { key: "general", label: "通用", desc: "会话分组、文件预览、发送快捷键与运行环境", icon: SettingOutlined },
       { key: "appearance", label: "外观", desc: "浅色深色、背景质感与会话宽度", icon: BgColorsOutlined },
-      { key: "notify", label: "通知", desc: "待确认提醒、会话完成通知与提示音", icon: BellOutlined },
+      { key: "notify", label: "通知", desc: "站内汇总、待确认提醒、会话完成通知与提示音", icon: BellOutlined },
       { key: "remote", label: "远程控制", desc: "零服务器端到端加密远程访问、扫码配对与手机审批通知", icon: CloudServerOutlined },
       { key: "about", label: "关于", desc: "版本信息与软件更新", icon: InfoCircleOutlined },
     ],
@@ -1533,6 +1534,13 @@ const activeNav = computed(() => {
 
           <!-- Notifications -->
           <div v-else-if="tab === 'notify' && local" class="flex flex-col gap-1">
+            <section class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
+              <div class="flex-1 min-w-0">
+                <div class="text-[13px] fw-530">站内通知</div>
+                <div class="text-[11.5px] text-ink-3 mt-[1px]">在侧栏铃铛里汇总待确认、失败与已完成的会话，关闭后不再显示铃铛</div>
+              </div>
+              <Switch v-model:checked="local.notifyInApp" size="small" />
+            </section>
           <template v-if="store.boot?.mode === 'desktop'">
             <section class="flex items-center gap-[14px] py-[10px] border-0 border-b border-solid border-line last-of-type:border-b-0">
               <div class="flex-1 min-w-0">

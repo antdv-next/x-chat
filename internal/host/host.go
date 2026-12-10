@@ -573,14 +573,49 @@ func (h *Host) rememberRecentDir(dir string) {
 	h.opts.Push(Push{Kind: "settings", Settings: &s})
 }
 
-func prependRecentDir(existing []string, dir string) []string {
-	dirs := []string{dir}
-	for _, d := range existing {
-		if d != "" && d != dir && len(dirs) < 8 {
-			dirs = append(dirs, d)
+// maxRecentDirs bounds the remembered project list. The page keeps the
+// projects the user added here, so a conversation start must not drop them.
+const maxRecentDirs = 32
+
+var driveRootRe = regexp.MustCompile(`^[a-zA-Z]:/?$`)
+
+func normalizeRecentDir(dir string) string {
+	dir = strings.TrimSpace(strings.ReplaceAll(dir, "\\", "/"))
+	if dir == "" {
+		return ""
+	}
+	if dir == "/" || driveRootRe.MatchString(dir) {
+		return strings.TrimSuffix(dir, "/") + "/"
+	}
+	return strings.TrimRight(dir, "/")
+}
+
+func normalizeRecentDirs(dirs []string) []string {
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		d = normalizeRecentDir(d)
+		if d == "" {
+			continue
+		}
+		seen := false
+		for _, kept := range out {
+			if kept == d {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			out = append(out, d)
 		}
 	}
-	return dirs
+	if len(out) > maxRecentDirs {
+		out = out[:maxRecentDirs]
+	}
+	return out
+}
+
+func prependRecentDir(existing []string, dir string) []string {
+	return normalizeRecentDirs(append([]string{dir}, existing...))
 }
 
 // connect makes sure the conversation has a live agent session.

@@ -53,7 +53,7 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 const agent: AgentInfo = { id: "agent", name: "Agent", command: "agent", args: [], description: "", probe: "agent", available: true };
-const settings = (): Settings => ({ theme: "system", sendKey: "enter", autoAllow: false, notifyNeedYou: true, notifyTurnDone: true, notifySound: false, defaultAgent: "agent", recentDirs: [], agents: {}, customAgents: [] });
+const settings = (): Settings => ({ theme: "system", sendKey: "enter", autoAllow: false, notifyNeedYou: true, notifyTurnDone: true, notifySound: false, notifyInApp: true, defaultAgent: "agent", recentDirs: [], agents: {}, customAgents: [] });
 const meta = (id = "chat"): Meta => ({ id, agentId: "agent", agentName: "Agent", cwd: "/project", title: "Chat", createdAt: 0, updatedAt: 0, status: "idle" });
 const live = (status: LiveState["status"] = "running"): LiveState => ({ status, configOptions: [], agentInfo: null, capabilities: { loadSession: false, image: false, audio: false, embeddedContext: false }, modes: null, commands: [], resumed: false });
 const user: HostEvent = { type: "user_message", id: "u1", blocks: [{ type: "text", text: "hi" }] };
@@ -665,5 +665,24 @@ describe("new Chat model defaults", () => {
     expect(mocks.api.setConfig).not.toHaveBeenCalled();
     expect(mocks.api.send).not.toHaveBeenCalled();
     expect(mod.store.settings?.chatModels).toBeUndefined();
+  });
+});
+
+describe("project directories", () => {
+  it("adds a project once, keeps order and removes it again", async () => {
+    await mod.addProjectDir("/repo/one/");
+    expect(mod.store.settings?.recentDirs).toEqual(["/repo/one"]);
+
+    await mod.addProjectDir("/repo/two");
+    await mod.addProjectDir("/repo/one");
+    expect(mod.store.settings?.recentDirs).toEqual(["/repo/one", "/repo/two"]);
+
+    await mod.removeProjectDir("/repo/two");
+    expect(mod.store.settings?.recentDirs).toEqual(["/repo/one"]);
+  });
+
+  it("ignores empty directories", async () => {
+    await mod.addProjectDir("   ");
+    expect(mocks.api.saveSettings).not.toHaveBeenCalled();
   });
 });

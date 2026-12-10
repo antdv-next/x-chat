@@ -58,7 +58,7 @@ import type { Block, PermissionOption, WorktreeStatus } from "../types";
 import AsyncSkeleton from "./AsyncSkeleton.vue";
 import BotAvatar from "./BotAvatar.vue";
 import Composer from "./Composer.vue";
-import FolderPicker from "./FolderPicker.vue";
+import ProjectDialog from "./ProjectDialog.vue";
 import ForkDivider from "./ForkDivider.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import TurnView from "./TurnView.vue";
@@ -992,6 +992,7 @@ async function changeDir(path: string) {
               :agent-id="turn.agentId || meta.agentId"
               :agent-name="turn.agentName || meta.agentName"
               :bot-name="meta.botId ? botDisplayName : undefined"
+              :bot-avatar="meta.botId ? botAvatar : undefined"
               :live="i === visibleTurns.length - 1 && (running || live.status === 'connecting')"
               :is-last="i === visibleTurns.length - 1"
               :pending-perm="i === visibleTurns.length - 1 && pendingPerms.length > 0"
@@ -1025,6 +1026,7 @@ async function changeDir(path: string) {
             :persist-chat-effort="!meta.botId"
             :cwd="meta.cwd"
             :cwd-locked="turns.length > 0"
+            :recent-dirs="store.settings?.recentDirs ?? []"
             :hide-cwd="Boolean(meta.botId)"
             :sending="running"
             :disabled="live.status === 'connecting'"
@@ -1083,7 +1085,7 @@ async function changeDir(path: string) {
         </div>
       </div>
 
-      <FolderPicker v-model:open="folderOpen" :path="meta.cwd" @pick="changeDir" />
+      <ProjectDialog v-model:open="folderOpen" :value="meta.cwd" @pick="changeDir" />
 
       <Modal
         :open="deleting"

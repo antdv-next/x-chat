@@ -18,6 +18,7 @@ type Settings struct {
 	NotifyNeedYou       bool                     `json:"notifyNeedYou"`                 // notify when an agent waits for user confirmation
 	NotifyTurnDone      bool                     `json:"notifyTurnDone"`                // notify when a conversation turn finishes
 	NotifySound         bool                     `json:"notifySound"`                   // play sound with desktop notifications
+	NotifyInApp         bool                     `json:"notifyInApp"`                   // collect pending/finished sessions in the sidebar bell
 	DefaultAgent        string                   `json:"defaultAgent"`                  // agent of new conversations
 	ChatModels          map[string]ChatModelPref `json:"chatModels,omitempty"`
 	RecentDirs          []string                 `json:"recentDirs"`

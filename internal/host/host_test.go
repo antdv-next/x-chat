@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -202,6 +203,7 @@ func TestSidecarAgentCatalog(t *testing.T) {
 	var agentIDs []string
 	var openCode AgentInfo
 	var grok AgentInfo
+	var commandCode AgentInfo
 	for _, agent := range NewAPI(h).Agents() {
 		agentIDs = append(agentIDs, agent.ID)
 		if agent.ID == "opencode" {
@@ -210,8 +212,11 @@ func TestSidecarAgentCatalog(t *testing.T) {
 		if agent.ID == "grok" {
 			grok = agent
 		}
+		if agent.ID == "command-code" {
+			commandCode = agent
+		}
 	}
-	want := []string{"claude-code", "codex", "antigravity", "opencode", "codebuddy", "qoder", "grok", "oh-my-pi", "pi", "dsh"}
+	want := []string{"claude-code", "codex", "antigravity", "opencode", "codebuddy", "qoder", "grok", "oh-my-pi", "pi", "dsh", "command-code"}
 	if !slices.Equal(agentIDs, want) {
 		t.Fatalf("agent IDs = %v, want %v", agentIDs, want)
 	}
@@ -220,6 +225,9 @@ func TestSidecarAgentCatalog(t *testing.T) {
 	}
 	if grok.Command != "grok" || grok.Probe != "grok" || !slices.Equal(grok.Args, []string{"agent", "stdio"}) || grok.LoginCommand != "grok login" {
 		t.Fatalf("Grok launch = %q %q (probe %q, login %q), want grok agent stdio", grok.Command, grok.Args, grok.Probe, grok.LoginCommand)
+	}
+	if commandCode.Command != "command-code" || commandCode.Probe != "command-code" || !slices.Equal(commandCode.Args, []string{"acp"}) || commandCode.LoginCommand != "command-code login" {
+		t.Fatalf("Command Code launch = %q %q (probe %q, login %q), want command-code acp", commandCode.Command, commandCode.Args, commandCode.Probe, commandCode.LoginCommand)
 	}
 }
 
@@ -536,5 +544,25 @@ func TestListDirCanonicalizesCwd(t *testing.T) {
 	abs, err := listDir(dir)
 	if err != nil || !filepath.IsAbs(abs.Path) {
 		t.Fatalf("listDir did not return an absolute path: %q, %v", abs.Path, err)
+	}
+}
+
+func TestPrependRecentDirNormalizesDedupsAndCaps(t *testing.T) {
+	got := prependRecentDir([]string{"/a/", "", "/b", "/a"}, "  /c/  ")
+	want := []string{"/c", "/a", "/b"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("prependRecentDir = %v, want %v", got, want)
+	}
+
+	existing := make([]string, 0, maxRecentDirs+4)
+	for i := 0; i < maxRecentDirs+4; i++ {
+		existing = append(existing, fmt.Sprintf("/dir-%d", i))
+	}
+	capped := prependRecentDir(existing, "/newest")
+	if len(capped) != maxRecentDirs {
+		t.Fatalf("prependRecentDir kept %d dirs, want %d", len(capped), maxRecentDirs)
+	}
+	if capped[0] != "/newest" || capped[1] != "/dir-0" {
+		t.Fatalf("prependRecentDir order = %v", capped[:2])
 	}
 }

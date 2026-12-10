@@ -1038,7 +1038,8 @@ async function onStopAll() {
                         v-else
                         class="mt-[5px] w-8 h-8 rounded-full inline-flex items-center justify-center overflow-hidden flex-none bg-surface border border-solid border-line-strong shadow-card text-ink-2"
                       >
-                        <Icon v-if="turn.promptFrom === 'system'" icon="lucide:git-merge" :width="14" :height="14" />
+                        <img v-if="turn.promptFrom === 'user' && store.userAvatar" :src="store.userAvatar" alt="我" class="w-full h-full object-cover block" />
+                        <Icon v-else-if="turn.promptFrom === 'system'" icon="lucide:git-merge" :width="14" :height="14" />
                         <Icon v-else icon="lucide:user" :width="15" :height="15" />
                       </div>
                     </template>
