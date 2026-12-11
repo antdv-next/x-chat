@@ -292,6 +292,7 @@ onBeforeUnmount(() => {
 const NO_PROJECT_KEY = "__no_project__";
 const BOT_GROUP_PREFIX = "__bot__:";
 const PROJECT_MORE_PREFIX = "__proj_more__:";
+const PROJECT_EMPTY_PREFIX = "__proj_empty__:";
 const BOT_MORE_PREFIX = "__bot_more__:";
 const BOT_EMPTY_PREFIX = "__bot_empty__:";
 const ARCHIVE_GROUP = "已归档";
@@ -514,6 +515,27 @@ const filtered = computed(() => {
   return list.sort((a, b) => groupRank(a) - groupRank(b) || b.updatedAt - a.updatedAt);
 });
 
+// Folders pinned/chatted before the 项目 list existed still belong to the section.
+const pinnedProjects = computed(
+  () => new Set((store.settings?.pinnedProjects ?? []).map(normalizeProjectPath)),
+);
+const hiddenProjects = computed(
+  () => new Set((store.settings?.hiddenProjects ?? []).map(normalizeProjectPath)),
+);
+
+// Projects added in the 项目 dialog; they stay listed even with no chats yet.
+const addedProjectDirs = computed(() => {
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const raw of store.settings?.recentDirs ?? []) {
+    const key = normalizeProjectPath(raw);
+    if (!key || hiddenProjects.value.has(key) || seen.has(key)) continue;
+    seen.add(key);
+    list.push(raw.trim());
+  }
+  return list;
+});
+
 const projectMetaInfo = computed(() => {
   const rawPathByKey = new Map<string, string>();
   for (const m of filtered.value) {
@@ -524,6 +546,10 @@ const projectMetaInfo = computed(() => {
     if (!rawPathByKey.has(key)) {
       rawPathByKey.set(key, raw);
     }
+  }
+  for (const raw of addedProjectDirs.value) {
+    const key = normalizeProjectPath(raw);
+    if (!rawPathByKey.has(key)) rawPathByKey.set(key, raw);
   }
   const keys = [...rawPathByKey.keys()];
   const baseCount = new Map<string, number>();
@@ -554,13 +580,6 @@ const projectMetaInfo = computed(() => {
 });
 
 // Project folders: pinned chats stay inside their folder and sort first, like the playground.
-const pinnedProjects = computed(
-  () => new Set((store.settings?.pinnedProjects ?? []).map(normalizeProjectPath)),
-);
-const hiddenProjects = computed(
-  () => new Set((store.settings?.hiddenProjects ?? []).map(normalizeProjectPath)),
-);
-
 const projectSort = computed<ProjectSort>(() => (store.settings?.projectSort === "manual" ? "manual" : "recent"));
 const projectOrderRank = computed(() => {
   const rank = new Map<string, number>();
@@ -588,6 +607,10 @@ const projectBuckets = computed(() => {
       buckets.set(key, bucket);
     }
     bucket.push(m);
+  }
+  for (const raw of addedProjectDirs.value) {
+    const key = normalizeProjectPath(raw);
+    if (!buckets.has(key)) buckets.set(key, []);
   }
   for (const bucket of buckets.values()) {
     bucket.sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
@@ -618,9 +641,15 @@ const projectGroupKeys = computed(() => {
     .map(([key]) => key);
 });
 
+function projectHasChats(key: string): boolean {
+  return (projectBuckets.value.get(key)?.length ?? 0) > 0;
+}
+
+// Folders that only hold an added project (no chats yet) stay closed: there is
+// nothing to reveal, and an open icon would promise rows that are not there.
 const expandedProjectKeys = computed(() => {
   if (!isProjectMode.value) return [];
-  return projectGroupKeys.value.filter((k) => !collapsedProjects.value.has(k));
+  return projectGroupKeys.value.filter((k) => !collapsedProjects.value.has(k) && projectHasChats(k));
 });
 
 function onProjectExpand(nextExpandedKeys: string[]) {
@@ -817,7 +846,7 @@ async function persistProjectOrder(keys: string[]) {
 }
 
 function renderProjectGroupLabel(group: string) {
-  const open = !collapsedProjects.value.has(group);
+  const open = projectHasChats(group) && !collapsedProjects.value.has(group);
   const displayName = projectMetaInfo.value.labelByKey.get(group) ?? shortDir(group);
   const canAdd = !selecting.value;
   const pinned = isProjectPinned(group);
@@ -954,6 +983,15 @@ const items = computed<ConversationItemType[]>(() => {
         "data-more-remaining": remaining,
       } as ConversationItemType);
     }
+    // A group without items never renders its header, so a fresh project keeps one hidden row.
+    if (!list.length) {
+      out.push({
+        key: `${PROJECT_EMPTY_PREFIX}${key}`,
+        label: "",
+        group: key,
+        class: "xc-conv-empty-item",
+      } as ConversationItemType);
+    }
   }
   for (const m of projectBuckets.value.get(NO_PROJECT_KEY) ?? []) {
     out.push({
@@ -971,6 +1009,7 @@ function onConvActiveChange(key: string) {
     toggleProjectShowAll(key.slice(PROJECT_MORE_PREFIX.length));
     return;
   }
+  if (key.startsWith(PROJECT_EMPTY_PREFIX)) return;
   if (!selecting.value) void select(key);
 }
 
