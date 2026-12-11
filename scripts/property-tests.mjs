@@ -256,6 +256,24 @@ await property("Empty turn notice names the agent, keeps the stderr tail bounded
 });
 
 // ---------------------------------------------------------------------------
+await property("Follow-up prompts wait out the agent's post-cancel teardown", () => {
+  const settle = sidecar.CANCEL_SETTLE_MS;
+  assert.ok(settle >= 500, `settle window too short: ${settle}`);
+  // No cancel yet, or an old one: the prompt goes out immediately.
+  assert.equal(sidecar.cancelSettleMs(0, 1_000_000), 0);
+  assert.equal(sidecar.cancelSettleMs(1000, 1000 + settle), 0);
+  assert.equal(sidecar.cancelSettleMs(1000, 1000 + settle + 50_000), 0);
+  // Inside the window the remainder is waited, and the wait shrinks over time.
+  assert.equal(sidecar.cancelSettleMs(1000, 1000), settle);
+  assert.equal(sidecar.cancelSettleMs(1000, 1000 + settle / 2), settle / 2);
+  for (let elapsed = 0; elapsed < settle; elapsed += 37) {
+    const wait = sidecar.cancelSettleMs(1000, 1000 + elapsed);
+    assert.equal(wait, settle - elapsed);
+    assert.ok(wait > 0 && wait <= settle, `wait out of range: ${wait}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
 // 3c. pi swallows post-preflight failures: recover them from pi's session file
 // ---------------------------------------------------------------------------
 await property("pi turn errors are recovered from pi's own session file", () => {

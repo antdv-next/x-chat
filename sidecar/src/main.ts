@@ -385,6 +385,10 @@ interface Live {
   promptSeq: number;
   /** Grace timer set on cancel() to force-stop a hung prompt if the agent ignores session/cancel. */
   cancelTimer: NodeJS.Timeout | null;
+  /** Bumped by every cancel(); a prompt that sees it change was cancelled by the user. */
+  cancelGen: number;
+  /** Wall clock of the last cancel, so a follow-up prompt can wait out the agent's abort. */
+  lastCancelAt: number;
   /** Two-stage silence watchdog while a turn is in flight (see armWatchdog). */
   watchdog: { timer: NodeJS.Timeout; stage: 1 | 2 } | null;
   /** True between an accepted prompt and its turn_end, for the silence watchdog. */
@@ -851,6 +855,35 @@ function runAgentTurnLocked<T>(agentKey: string, fn: () => Promise<T>): Promise<
       release();
     }
   });
+}
+
+// --------------------------------------------------- cancel settle window
+
+/**
+ * CodeBuddy tears a cancelled turn down asynchronously and leaves its per-turn
+ * abort flag set for a moment: a prompt that lands inside that window is
+ * answered with stopReason "cancelled" and no output, and a prompt that starts
+ * just before the flag clears can end as "cancelled" even after a full reply.
+ * x-chat's 立即发送 (steer) cancels the running turn and sends the queued
+ * message the moment the turn_end arrives, so that message fell inside the
+ * window and looked lost — the user had to send it a second time. Hold the
+ * follow-up until the agent has settled, and repair a turn nobody cancelled.
+ */
+export const CANCEL_SETTLE_MS = 1000;
+/** A cancel-shaped result this fast cannot have done any work of its own. */
+const CANCEL_POISON_MS = 2000;
+
+export function cancelSettleMs(lastCancelAt: number, at: number): number {
+  if (!lastCancelAt) return 0;
+  const since = at - lastCancelAt;
+  return since >= CANCEL_SETTLE_MS ? 0 : CANCEL_SETTLE_MS - since;
+}
+
+const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+async function settleAfterCancel(live: Live): Promise<void> {
+  const wait = cancelSettleMs(live.lastCancelAt, Date.now());
+  if (wait > 0) await delay(wait);
 }
 
 // ------------------------------------------------------ silence watchdog
@@ -1347,6 +1380,8 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
         pendingPermissions: new Set(),
         promptSeq: 0,
         cancelTimer: null,
+        cancelGen: 0,
+        lastCancelAt: 0,
         watchdog: null,
         turnActive: false,
         turnOutput: 0,
@@ -1391,16 +1426,38 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       live.cancelTimer = null;
     }
     const seq = ++live.promptSeq;
+    const cancelGen = live.cancelGen;
     const rawConn = live.agentEntry.adapter.rawConnection;
     // The request itself is only SENT once this turn's slot on the shared agent
     // process is acquired — creating the promise inside the lock is the point.
     // The silence watchdog starts on send too, not while queued on the lock.
-    void runAgentTurnLocked(live.agentKey, () => {
-      live.turnActive = true;
-      live.turnOutput = 0;
-      live.turnStartedAt = Date.now();
-      armWatchdog(live, 1);
-      return rawConn ? rawConn.prompt(live.session.id, blocks) : live.session.prompt(blocks);
+    void runAgentTurnLocked(live.agentKey, async () => {
+      const send = () => (rawConn ? rawConn.prompt(live.session.id, blocks) : live.session.prompt(blocks));
+      const begin = () => {
+        live.turnActive = true;
+        live.turnOutput = 0;
+        live.turnStartedAt = Date.now();
+        armWatchdog(live, 1);
+      };
+      await settleAfterCancel(live);
+      // Stop pressed while we were waiting: honour it instead of sending.
+      if (live.cancelGen !== cancelGen) return { stopReason: "cancelled" };
+      // CodeBuddy keeps the per-turn abort flag set after session/cancel, so the
+      // next prompt can come back "cancelled" with nobody cancelling it — either
+      // at once with no output, or after a reply that finished normally. Wait out
+      // the teardown and retry an empty turn once; a turn that did produce output
+      // counts as finished instead of surfacing a bogus cancel.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        begin();
+        const started = Date.now();
+        const result = await send();
+        if (result?.stopReason !== "cancelled" || live.cancelGen !== cancelGen) return result;
+        if (live.turnOutput > 0) return { ...result, stopReason: "end_turn" };
+        if (attempt > 0 || Date.now() - started >= CANCEL_POISON_MS) return result;
+        await delay(CANCEL_SETTLE_MS);
+        if (live.cancelGen !== cancelGen) return { stopReason: "cancelled" };
+      }
+      return { stopReason: "cancelled" };
     })
       .then((result) => {
         if (live.promptSeq !== seq) return;
@@ -1453,6 +1510,8 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       enqueue(live, { type: "permission_resolved", requestId, optionId: null } as never);
     }
     live.pendingPermissions.clear();
+    live.cancelGen += 1;
+    live.lastCancelAt = Date.now();
     // Second click while already cancelling immediately force-stops the hung session.
     if (live.cancelTimer) {
       forceCancel(live);
