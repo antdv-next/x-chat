@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -456,6 +457,38 @@ func TestConversationGroupBySettingPersists(t *testing.T) {
 	}
 	if normalized.ConversationGroupBy != "time" {
 		t.Fatalf("invalid ConversationGroupBy normalized to %q, want time", normalized.ConversationGroupBy)
+	}
+}
+
+func TestProjectFolderPrefsPersist(t *testing.T) {
+	dir := t.TempDir()
+	h := &Host{
+		opts:     Options{DataDir: dir, Push: func(Push) {}},
+		settings: loadSettings(dir),
+		lives:    map[string]*live{},
+	}
+	api := NewAPI(h)
+
+	s := h.settings
+	s.PinnedProjects = []string{"/repo/a/", "", "/repo/b"}
+	s.HiddenProjects = []string{"/repo/old", "/repo/old"}
+	saved, err := api.SaveSettings(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.Join(saved.PinnedProjects, ","), "/repo/a,/repo/b"; got != want {
+		t.Fatalf("PinnedProjects = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(saved.HiddenProjects, ","), "/repo/old"; got != want {
+		t.Fatalf("HiddenProjects = %q, want %q", got, want)
+	}
+
+	reloaded := loadSettings(dir)
+	if got, want := strings.Join(reloaded.PinnedProjects, ","), "/repo/a,/repo/b"; got != want {
+		t.Fatalf("reloaded PinnedProjects = %q, want %q", got, want)
+	}
+	if got, want := strings.Join(reloaded.HiddenProjects, ","), "/repo/old"; got != want {
+		t.Fatalf("reloaded HiddenProjects = %q, want %q", got, want)
 	}
 }
 

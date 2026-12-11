@@ -2216,7 +2216,8 @@ export function addProjectDir(dir: string): Promise<void> {
   return queueProjectWrite(async () => {
     if (!store.settings) return;
     const rest = (store.settings.recentDirs ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
-    await saveSettings({ recentDirs: [clean, ...rest] });
+    const hidden = (store.settings.hiddenProjects ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
+    await saveSettings({ recentDirs: [clean, ...rest], hiddenProjects: hidden });
   });
 }
 
@@ -2227,5 +2228,30 @@ export function removeProjectDir(dir: string): Promise<void> {
     if (!store.settings) return;
     const rest = (store.settings.recentDirs ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
     await saveSettings({ recentDirs: rest });
+  });
+}
+
+export function pinProjectDir(dir: string, pinned: boolean): Promise<void> {
+  const clean = normalizeProjectDir(dir);
+  if (!clean) return Promise.resolve();
+  return queueProjectWrite(async () => {
+    if (!store.settings) return;
+    const rest = (store.settings.pinnedProjects ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
+    await saveSettings({ pinnedProjects: pinned ? [clean, ...rest] : rest });
+  });
+}
+
+// Hiding keeps the folder's chats in the sidebar: the page regroups them under 最近.
+export function hideProjectDir(dir: string): Promise<void> {
+  const clean = normalizeProjectDir(dir);
+  if (!clean) return Promise.resolve();
+  return queueProjectWrite(async () => {
+    if (!store.settings) return;
+    const drop = (list?: string[] | null) => (list ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
+    await saveSettings({
+      hiddenProjects: [clean, ...drop(store.settings.hiddenProjects)],
+      recentDirs: drop(store.settings.recentDirs),
+      pinnedProjects: drop(store.settings.pinnedProjects),
+    });
   });
 }

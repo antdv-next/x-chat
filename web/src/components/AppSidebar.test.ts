@@ -32,6 +32,7 @@ vi.mock("../store", async () => {
     archiveSpace: vi.fn(), archiveSpaceSession: vi.fn(), deleteSpace: vi.fn(), deleteSpaceSession: vi.fn(),
     newConversation: vi.fn(), newConversationInDir: vi.fn(), newSpaceSession: vi.fn(), openBotChat: vi.fn(),
     openBots: vi.fn(), openSpaceDialog: vi.fn(), pin: vi.fn(), pinSpace: vi.fn(), remove: vi.fn(),
+    pinProjectDir: vi.fn(), hideProjectDir: vi.fn(),
     removeWorktree: vi.fn(), rename: vi.fn(), saveSettings: vi.fn(), selectSpace: vi.fn(), selectSpaceSession: vi.fn(),
     setArchived: vi.fn(), setUserAvatar: vi.fn(), spaceOutcomeOf: vi.fn(), switchToRemoteHost: vi.fn(),
   };
@@ -58,8 +59,8 @@ vi.mock("./RemoteHostSwitcher.vue", () => ({ default: {} }));
 vi.mock("./SpaceAvatarStack.vue", () => ({ default: {} }));
 
 import {
-  archiveSpaceSession, newConversation, openBotChat, openBots, openSpaceDialog, remove, select,
-  selectSpaceSession, setArchived, setNavMode, store,
+  archiveSpaceSession, hideProjectDir, newConversation, openBotChat, openBots, openSpaceDialog, pinProjectDir, remove,
+  select, selectSpaceSession, setArchived, setNavMode, store,
 } from "../store";
 import AppSidebar from "./AppSidebar.vue";
 
@@ -89,6 +90,7 @@ type Sidebar = {
   expandedAllProjects: Set<string>;
   expandedAllBotIds: Set<string>;
   expandedProjectKeys: string[];
+  projectGroupKeys: string[];
   expandedBotKeys: string[];
   botGroupKeys: string[];
   botItems: ConversationItemType[];
@@ -117,6 +119,9 @@ type Sidebar = {
   toggleSpaceShowAll: (id: string) => void;
   renderConvRow: (item: ConversationItemType) => any;
   renderProjectGroupLabel: (group: string, info: { groupInfo: { data: unknown[] } }) => any;
+  projectMenuFor: (group: string, displayName: string) => { items: { key?: string }[]; onClick: (info: { key: string }) => void };
+  toggleProjectPin: (group: string, displayName: string) => Promise<void>;
+  removeProjectFolder: (group: string, displayName: string) => Promise<void>;
   commandMenuOpen: boolean;
   commandTab: string;
   commandItems: CommandItem[];
@@ -227,6 +232,45 @@ describe("fork marker", () => {
     store.metas[plain.id] = plain;
     const vm = mountSidebar();
     expect(forkMark(vm.renderConvRow(item(plain)))).toBeUndefined();
+  });
+});
+
+describe("project folder actions", () => {
+  const seedProjects = () => {
+    store.navMode = "chat";
+    store.metas = {
+      a: meta("a", { cwd: "/a", updatedAt: 10 }),
+      b: meta("b", { cwd: "/b", updatedAt: 20 }),
+    };
+  };
+
+  it("sorts a pinned folder above recently updated ones", async () => {
+    seedProjects();
+    const vm = mountSidebar();
+    expect(vm.projectGroupKeys).toEqual(["/b", "/a"]);
+    store.settings!.pinnedProjects = ["/a"];
+    await nextTick();
+    expect(vm.projectGroupKeys).toEqual(["/a", "/b"]);
+  });
+
+  it("moves a removed folder's chats into 最近 and hides the folder", async () => {
+    seedProjects();
+    const vm = mountSidebar();
+    store.settings!.hiddenProjects = ["/a"];
+    await nextTick();
+    expect(vm.projectGroupKeys).toEqual(["/b"]);
+    expect(ids(vm.visibleMetas)).toContain("a");
+  });
+
+  it("offers pin and remove in the folder menu", () => {
+    seedProjects();
+    const vm = mountSidebar();
+    const menu = vm.projectMenuFor("/a", "a");
+    expect(menu.items.map((i) => i.key)).toEqual(["pin", undefined, "remove"]);
+    menu.onClick({ key: "pin" });
+    expect(pinProjectDir).toHaveBeenCalledWith("/a", true);
+    menu.onClick({ key: "remove" });
+    expect(hideProjectDir).toHaveBeenCalledWith("/a");
   });
 });
 

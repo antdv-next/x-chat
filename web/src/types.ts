@@ -368,6 +368,8 @@ export interface Settings {
   defaultAgent: string;
   chatModels?: Record<string, ChatModelPref>;
   recentDirs: string[] | null;
+  pinnedProjects?: string[] | null;
+  hiddenProjects?: string[] | null;
   nodePath?: string;
   agents: Record<string, AgentOverride>;
   customAgents: CustomAgent[] | null;

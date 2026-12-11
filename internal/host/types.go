@@ -22,6 +22,8 @@ type Settings struct {
 	DefaultAgent        string                   `json:"defaultAgent"`                  // agent of new conversations
 	ChatModels          map[string]ChatModelPref `json:"chatModels,omitempty"`
 	RecentDirs          []string                 `json:"recentDirs"`
+	PinnedProjects      []string                 `json:"pinnedProjects,omitempty"` // project folders pinned to the top of the sidebar
+	HiddenProjects      []string                 `json:"hiddenProjects,omitempty"` // project folders removed from the sidebar; their chats fall back to 最近
 	NodePath            string                   `json:"nodePath,omitempty"`
 	Agents              map[string]AgentOverride `json:"agents"`
 	CustomAgents        []CustomAgent            `json:"customAgents"`

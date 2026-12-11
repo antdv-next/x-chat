@@ -506,6 +506,13 @@
   }
 }
 
+/* The chat list scrollport carries no top padding so a pinned section head sits
+   flush against the top edge — a padding there leaves a strip above it that
+   scrolled rows show through. Keep the resting 2px offset on the first block. */
+.xc-chat-scroll > :first-child {
+  margin-top: 2px;
+}
+
 /* AppSidebar Conversations & Dropdown menu overrides */
 .xc-convs {
   background: transparent !important;
@@ -678,7 +685,11 @@
 }
 .xc-collapse > .xc-collapse-inner {
   min-height: 0;
-  overflow: hidden;
+  min-width: 0;
+  /* clip-path keeps the open/close animation clipped without turning this box
+     into a scroll container, which would pin sticky folder heads to itself */
+  overflow: visible;
+  clip-path: inset(0);
 }
 .xc-chevron {
   transition: transform 0.18s var(--ease), color 0.14s var(--ease);
@@ -699,6 +710,26 @@
 }
 .ss-row.has-actions:hover {
   padding-right: 46px;
+}
+/* Space panel: each space header pins to the top of the list while its sessions
+   scroll underneath. */
+.xc-space-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.xc-space-head.is-stuck {
+  /* Opaque base + translucent tint on top: a translucent fill alone lets the
+     rows ghost through while pinned. */
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--hover), var(--hover));
+  /* Pinned against the scrollport's top edge — square the joining edge. */
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.xc-space-head.is-stuck.is-active,
+.xc-space-head.is-stuck:hover {
+  background-image: linear-gradient(var(--active), var(--active));
 }
 .xc-convs .proj-group-head {
   flex: 1;
@@ -1054,6 +1085,54 @@
   line-height: normal;
   transition: background-color 0.14s var(--ease);
 }
+/* Project folder heads pin right below the 项目 section head while their group
+   scrolls; the pill only turns into glass once it is actually pinned. The antdx
+   root ul ships overflowY:auto, which makes it the sticky heads' scroll
+   container — since it never scrolls internally the heads would just ride the
+   natural flow away. Let the sidebar list own the scrolling instead. */
+.xc-convs.is-sticky-groups {
+  overflow-y: visible !important;
+}
+.xc-convs.is-sticky-groups .antd-conversations-group-title-collapsible {
+  position: sticky;
+  /* Flush against the stuck section head (26px tall, no margin below it while
+     stuck) — any gap here lets rows show through between the two heads. */
+  top: 26px;
+  z-index: 2;
+}
+.xc-convs.is-sticky-groups .antd-conversations-group-title.is-stuck .xc-folder-head {
+  /* Opaque on purpose: a translucent fill + backdrop blur still lets the rows
+     scrolling underneath ghost through in WKWebView. */
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--hover), var(--hover));
+  /* Flush against the section head above — square the joining edge. */
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.xc-convs.is-sticky-groups .antd-conversations-group-title.is-stuck:hover .xc-folder-head {
+  background-image: linear-gradient(var(--active), var(--active));
+}
+/* Bot panel: each bot head pins to the top of the list while its conversations
+   scroll underneath. Same antdx overflow fix as the project folders above. */
+.xc-convs.is-sticky-bots {
+  overflow-y: visible !important;
+}
+.xc-convs.is-sticky-bots .antd-conversations-group-title-collapsible {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+.xc-convs.is-sticky-bots .antd-conversations-group-title.is-stuck .xc-folder-head {
+  /* Opaque on purpose: a translucent fill lets the rows ghost through. */
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--hover), var(--hover));
+  /* Pinned against the scrollport's top edge — square the joining edge. */
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.xc-convs.is-sticky-bots .antd-conversations-group-title.is-stuck:hover .xc-folder-head {
+  background-image: linear-gradient(var(--active), var(--active));
+}
 .xc-convs.xc-chat-convs .antd-conversations-group-title:hover .xc-folder-head,
 .xc-convs.xc-chat-convs .antd-conversations-group-title:focus-within .xc-folder-head {
   background: var(--hover);
@@ -1082,6 +1161,13 @@
   display: none;
   gap: 1px;
   align-items: center;
+}
+.xc-folder-acts.is-open {
+  display: flex;
+}
+.xc-folder-pin {
+  flex: none;
+  color: var(--text-3);
 }
 .xc-convs.xc-chat-convs .antd-conversations-group-title:hover .xc-folder-acts,
 .xc-convs.xc-chat-convs .antd-conversations-group-title:focus-within .xc-folder-acts {
@@ -1176,6 +1262,40 @@
 .xc-sec-head:hover {
   background: var(--hover);
   color: var(--text-2);
+}
+/* 项目 / 最近 heads pin to the top of the list; the glass backdrop only shows
+   while pinned so scrolled rows never bleed through the label. */
+.xc-sec-head.is-sticky {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+}
+.xc-sec-head.is-stuck {
+  /* Opaque on purpose: a translucent fill + backdrop blur still lets the rows
+     scrolling underneath ghost through in WKWebView. */
+  background-color: var(--bg);
+  background-image: linear-gradient(var(--hover), var(--hover));
+  color: var(--text-2);
+  /* No breathing room below a stuck head — the stuck folder head pins flush
+     against it, and a margin here would leave a see-through strip. Square the
+     joining edge so the two heads meet without triangular corner gaps. */
+  margin-bottom: 0;
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+.xc-sec-head.is-stuck:hover {
+  background-image: linear-gradient(var(--active), var(--active));
+  color: var(--text);
+}
+/* Collapsing a section shrinks its box to the head's height: the head would be
+   pushed out of its own box and stuck folder heads would escape the collapse
+   clip. Drop sticky entirely while collapsed. */
+.xc-sec.is-collapsed-sec .xc-sec-head.is-sticky {
+  position: static;
+}
+.xc-sec.is-collapsed-sec .xc-convs.is-sticky-groups .antd-conversations-group-title-collapsible {
+  position: static;
+  display: none;
 }
 .xc-sec-head.is-static {
   margin: 10px 0 2px;

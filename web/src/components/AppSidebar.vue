@@ -23,6 +23,7 @@ import {
   deleteSpace,
   deleteSpaceSession,
   hasTrafficLights,
+  hideProjectDir,
   isArchived,
   isDark,
   isMac,
@@ -33,6 +34,7 @@ import {
   openBots,
   openSpaceDialog,
   pin,
+  pinProjectDir,
   pinSpace,
   remove,
   removeWorktree,
@@ -513,7 +515,8 @@ const projectMetaInfo = computed(() => {
     if (m.botId) continue;
     const raw = (m.worktreeRepo || m.cwd || "").trim();
     const key = normalizeProjectPath(raw);
-    if (key && !rawPathByKey.has(key)) {
+    if (!key || hiddenProjects.value.has(key)) continue;
+    if (!rawPathByKey.has(key)) {
       rawPathByKey.set(key, raw);
     }
   }
@@ -546,11 +549,24 @@ const projectMetaInfo = computed(() => {
 });
 
 // Project folders: pinned chats stay inside their folder and sort first, like the playground.
+const pinnedProjects = computed(
+  () => new Set((store.settings?.pinnedProjects ?? []).map(normalizeProjectPath)),
+);
+const hiddenProjects = computed(
+  () => new Set((store.settings?.hiddenProjects ?? []).map(normalizeProjectPath)),
+);
+
+// A removed folder keeps its chats reachable: they fall back to the 最近 section.
+function projectBucketKeyOf(m: Meta): string {
+  const key = projectKeyOf(m);
+  return key !== NO_PROJECT_KEY && hiddenProjects.value.has(key) ? NO_PROJECT_KEY : key;
+}
+
 const projectBuckets = computed(() => {
   const buckets = new Map<string, Meta[]>();
   if (!isProjectMode.value) return buckets;
   for (const m of filtered.value) {
-    const key = projectKeyOf(m);
+    const key = projectBucketKeyOf(m);
     let bucket = buckets.get(key);
     if (!bucket) {
       bucket = [];
@@ -569,7 +585,12 @@ const projectGroupKeys = computed(() => {
   const latest = (list: Meta[]) => list.reduce((n, m) => Math.max(n, m.updatedAt), -1);
   return [...projectBuckets.value.entries()]
     .filter(([key]) => key !== NO_PROJECT_KEY)
-    .sort((a, b) => latest(b[1]) - latest(a[1]) || a[0].localeCompare(b[0]))
+    .sort(
+      (a, b) =>
+        Number(pinnedProjects.value.has(b[0])) - Number(pinnedProjects.value.has(a[0])) ||
+        latest(b[1]) - latest(a[1]) ||
+        a[0].localeCompare(b[0]),
+    )
     .map(([key]) => key);
 });
 
@@ -605,16 +626,67 @@ function startNewInProject(groupKey: string) {
   newConversationInDir(dir);
 }
 
+const openProjectMenuKey = ref<string | null>(null);
+
+function isProjectPinned(group: string): boolean {
+  return pinnedProjects.value.has(group);
+}
+
+function projectMenuFor(group: string, displayName: string) {
+  const pinned = isProjectPinned(group);
+  const item = (key: string, icon: () => unknown, label: string, danger = false) => ({
+    key,
+    danger,
+    label: h("span", { class: "menu-item" }, [
+      h("span" as never, { class: ["menu-icon", { "menu-icon-danger": danger }] }, [icon() as never]),
+      label,
+    ]),
+  });
+  return {
+    items: [
+      item("pin", () => (pinned ? h(PushpinFilled) : h(PushpinOutlined)), pinned ? "取消置顶" : "置顶到最顶部"),
+      { type: "divider" as const },
+      item("remove", () => h(DeleteOutlined), "移除项目文件夹", true),
+    ],
+    onClick: ({ key }: { key: string }) => {
+      if (openProjectMenuKey.value === group) openProjectMenuKey.value = null;
+      if (key === "pin") void toggleProjectPin(group, displayName);
+      if (key === "remove") void removeProjectFolder(group, displayName);
+    },
+  };
+}
+
+async function toggleProjectPin(group: string, displayName: string) {
+  const next = !isProjectPinned(group);
+  try {
+    await pinProjectDir(group, next);
+    message.success(next ? `已置顶 ${displayName}` : `已取消置顶 ${displayName}`);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function removeProjectFolder(group: string, displayName: string) {
+  try {
+    await hideProjectDir(group);
+    message.success(`已移除 ${displayName}，对话保留在「最近」中`);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
 function renderProjectGroupLabel(group: string) {
   const open = !collapsedProjects.value.has(group);
   const displayName = projectMetaInfo.value.labelByKey.get(group) ?? shortDir(group);
   const canAdd = !selecting.value;
+  const pinned = isProjectPinned(group);
 
   return h("div", { class: ["xc-folder-head", { "is-open": open }], title: formatDisplayPath(group) }, [
     lucideIcon(open ? "lucide:folder-open" : "lucide:folder", 14, "xc-folder-ic"),
     h("span", { class: "xc-folder-name" }, displayName),
+    pinned ? lucideIcon("lucide:pin", 10, "xc-folder-pin") : null,
     canAdd
-      ? h("span", { class: "xc-folder-acts" }, [
+      ? h("span", { class: ["xc-folder-acts", { "is-open": openProjectMenuKey.value === group }] }, [
           h(
             Tooltip,
             { title: `在 ${displayName} 中新建对话`, mouseEnterDelay: 0.35 },
@@ -633,6 +705,35 @@ function renderProjectGroupLabel(group: string) {
                     },
                   },
                   [lucideIcon("lucide:plus", 12.5)],
+                ),
+            },
+          ),
+          h(
+            Dropdown,
+            {
+              menu: projectMenuFor(group, displayName),
+              trigger: ["click"],
+              placement: "bottomRight",
+              destroyOnHidden: true,
+              onOpenChange: (next: boolean) => {
+                if (next) openProjectMenuKey.value = group;
+                else if (openProjectMenuKey.value === group) openProjectMenuKey.value = null;
+              },
+            },
+            {
+              default: () =>
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    class: "xc-conv-mini-btn",
+                    "aria-label": `管理 ${displayName}`,
+                    onClick: (e: MouseEvent) => {
+                      e.stopPropagation();
+                      e.preventDefault();
+                    },
+                  },
+                  [lucideIcon("lucide:ellipsis", 12.5)],
                 ),
             },
           ),
@@ -741,6 +842,68 @@ const projectSectionCount = computed(() =>
 
 const recentSectionCount = computed(() => projectBuckets.value.get(NO_PROJECT_KEY)?.length ?? 0);
 
+// Sticky list heads: in the chat panel the 项目 / 最近 heads pin to the top and
+// each project folder head pins right beneath the section head; in the bot and
+// space panels the group head itself pins to the top. Only pinned heads get the
+// glass backdrop — painting it on every head would tint the whole list.
+const chatScrollEl = ref<HTMLElement | null>(null);
+const botScrollEl = ref<HTMLElement | null>(null);
+const spaceScrollEl = ref<HTMLElement | null>(null);
+let stuckFrame = 0;
+
+function refreshStuckHeads() {
+  // A sticky head sits above its own containing block once pinned, which is a
+  // cheaper and more exact test than comparing against the scrollport top.
+  const isStuck = (el: HTMLElement) => {
+    const box = el.parentElement;
+    if (!box) return false;
+    const style = getComputedStyle(box);
+    const restTop =
+      box.getBoundingClientRect().top +
+      (parseFloat(style.borderTopWidth) || 0) +
+      (parseFloat(style.paddingTop) || 0);
+    return el.getBoundingClientRect().top > restTop + 0.5;
+  };
+  for (const scroller of [chatScrollEl.value, botScrollEl.value, spaceScrollEl.value]) {
+    if (!scroller) continue;
+    for (const head of scroller.querySelectorAll<HTMLElement>(".xc-sec-head.is-sticky")) {
+      head.classList.toggle("is-stuck", isStuck(head));
+    }
+    for (const title of scroller.querySelectorAll<HTMLElement>(
+      ".xc-convs.is-sticky-groups .antd-conversations-group-title, .xc-convs.is-sticky-bots .antd-conversations-group-title",
+    )) {
+      title.classList.toggle("is-stuck", isStuck(title));
+    }
+    for (const head of scroller.querySelectorAll<HTMLElement>(".xc-space-head")) {
+      head.classList.toggle("is-stuck", isStuck(head));
+    }
+  }
+}
+
+function scheduleStuckRefresh() {
+  if (stuckFrame) return;
+  stuckFrame = requestAnimationFrame(() => {
+    stuckFrame = 0;
+    refreshStuckHeads();
+  });
+}
+
+function onChatListScroll() {
+  closeConvCtx();
+  scheduleStuckRefresh();
+}
+
+function onBotListScroll() {
+  closeConvCtx();
+  scheduleStuckRefresh();
+}
+
+function onSpaceListScroll() {
+  scheduleStuckRefresh();
+}
+
+onMounted(() => nextTick(refreshStuckHeads));
+
 const visibleMetas = computed(() => {
   if (store.navMode === "bot") {
     if (showArchivedBots.value) return visibleArchivedBotMetas.value;
@@ -821,7 +984,7 @@ watch(
     () => store.activeId,
     () => {
       const m = activeEligibleMeta.value;
-      return m && !m.botId ? projectKeyOf(m) : null;
+      return m && !m.botId ? projectBucketKeyOf(m) : null;
     },
     () => store.ready && store.navMode === "chat" && isProjectMode.value,
   ],
@@ -1972,6 +2135,27 @@ const commandItems = computed<CommandMenuItem[]>(() => {
 });
 
 const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map((it) => it.value));
+
+// Recompute pinned heads when list contents or expansion change (mode switch,
+// group collapse, archived views) — scroll events alone miss those.
+watch(
+  () => [
+    store.navMode,
+    projectSectionItems.value.length,
+    recentSectionItems.value.length,
+    expandedProjectKeys.value.join("|"),
+    [...collapsedSections.value].join("|"),
+    botItems.value.length,
+    expandedBotKeys.value.join("|"),
+    [...collapsedBots.value].join("|"),
+    visibleSpaces.value.length,
+    [...expandedSpaceIds.value].join("|"),
+    showArchivedSpaces.value,
+    showArchivedBots.value,
+  ],
+  refreshStuckHeads,
+  { flush: "post" },
+);
 </script>
 
 <template>
@@ -2153,15 +2337,16 @@ const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map(
       </div>
 
       <div
-        class="xc-sidebar-scroll flex-1 min-h-0 pl-[10px] pr-[3px] pt-[2px] pb-[12px]"
+        ref="chatScrollEl"
+        class="xc-sidebar-scroll xc-chat-scroll flex-1 min-h-0 pl-[10px] pr-[3px] pb-[12px]"
         :class="{ 'flex flex-col': !items.length }"
         @click.capture="onListClickCapture"
         @contextmenu="onListContextMenu"
-        @scroll="closeConvCtx"
+        @scroll="onChatListScroll"
       >
         <template v-if="isProjectMode && items.length">
-          <div class="xc-sec">
-            <div class="xc-sec-head is-projects" @click="toggleSection('projects')">
+          <div class="xc-sec" :class="{ 'is-collapsed-sec': isSectionCollapsed('projects') }">
+            <div class="xc-sec-head is-projects is-sticky" @click="toggleSection('projects')">
               <Icon
                 icon="lucide:chevron-down"
                 :width="11"
@@ -2193,7 +2378,7 @@ const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map(
                   :label-render="chatLabelRender"
                   :menu="selecting ? undefined : menuFor"
                   :groupable="groupableConfig"
-                  class="xc-convs xc-chat-convs is-project-mode"
+                  class="xc-convs xc-chat-convs is-project-mode is-sticky-groups"
                   :class="{ 'is-selecting': selecting }"
                   @active-change="onConvActiveChange"
                 />
@@ -2202,8 +2387,8 @@ const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map(
             </div>
           </div>
 
-          <div class="xc-sec">
-            <div class="xc-sec-head" @click="toggleSection('recent')">
+          <div class="xc-sec" :class="{ 'is-collapsed-sec': isSectionCollapsed('recent') }">
+            <div class="xc-sec-head is-sticky" @click="toggleSection('recent')">
               <Icon
                 icon="lucide:chevron-down"
                 :width="11"
@@ -2405,11 +2590,12 @@ const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map(
       </div>
 
       <div
+        ref="botScrollEl"
         class="xc-sidebar-scroll flex-1 min-h-0 px-2 pb-[10px]"
         :class="{ 'flex flex-col': showArchivedBots ? archivedBotGroups.length === 0 : bots.length === 0 }"
         @click.capture="onListClickCapture"
         @contextmenu="onListContextMenu"
-        @scroll="closeConvCtx"
+        @scroll="onBotListScroll"
       >
         <template v-if="showArchivedBots">
           <Conversations
@@ -2438,7 +2624,7 @@ const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map(
             :label-render="chatLabelRender"
             :menu="selecting ? undefined : menuFor"
             :groupable="botGroupableConfig"
-            class="xc-convs xc-chat-convs is-project-mode"
+            class="xc-convs xc-chat-convs is-project-mode is-sticky-bots"
             :class="{ 'is-selecting': selecting }"
             @active-change="onBotActiveChange"
           />
@@ -2534,8 +2720,10 @@ const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map(
       </div>
 
       <div
+        ref="spaceScrollEl"
         class="xc-sidebar-scroll flex-1 min-h-0 px-2 pb-[10px]"
         :class="{ 'flex flex-col': visibleSpaces.length === 0 }"
+        @scroll="onSpaceListScroll"
       >
         <div class="xc-sec" :class="{ 'flex flex-col flex-1': visibleSpaces.length === 0 }">
         <div v-if="showArchivedSpaces && visibleSpaces.length > 0" class="xc-sec-head is-static">
@@ -2548,12 +2736,13 @@ const commandSuggestions = computed(() => commandSessions.value.slice(0, 3).map(
             <div
               role="button"
               tabindex="0"
-              class="group/sp relative min-h-[34px] px-2 py-1.5 rounded-[9px] flex items-center gap-1.5 cursor-pointer select-none transition-colors duration-140"
-              :class="
+              class="xc-space-head group/sp min-h-[34px] px-2 py-1.5 rounded-[9px] flex items-center gap-1.5 cursor-pointer select-none transition-colors duration-140"
+              :class="[
                 store.activeSpaceId === sp.id || openSpaceMenuId === sp.id
                   ? 'bg-hover/90 text-ink'
-                  : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink'
-              "
+                  : 'bg-transparent text-ink-2 hover:bg-hover hover:text-ink',
+                { 'is-active': store.activeSpaceId === sp.id || openSpaceMenuId === sp.id },
+              ]"
               :aria-expanded="isSpaceExpanded(sp.id)"
               @click="toggleSpaceRow(sp.id)"
               @keydown.enter.prevent="toggleSpaceRow(sp.id)"
