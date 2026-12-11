@@ -17,7 +17,6 @@
   "scripts": {
     "dev": "mygo dev",
     "dev:web": "pnpm build:sidecar && vite",
-    "dev:playground": "vite",
     "build": "mygo build",
     "build:web": "pnpm build:sidecar && vite build",
     "build:sidecar": "node scripts/build-sidecar.mjs",
