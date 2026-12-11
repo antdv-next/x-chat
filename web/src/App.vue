@@ -15,6 +15,7 @@ import AppSidebar from "./components/AppSidebar.vue";
 import ChatView from "./components/ChatView.vue";
 import NewChat from "./components/NewChat.vue";
 import RemotePairToast from "./components/RemotePairToast.vue";
+import SplashLogo from "./components/SplashLogo.vue";
 import { api, inApp } from "./api";
 import { openEditRemoteHost, remoteState } from "./remote/hosts";
 import {
@@ -53,6 +54,9 @@ const spaceDialogMounted = ref(store.spaceDialogOpen);
 const workspaceMounted = ref(store.workspaceOpen);
 const pairModalMounted = ref(remoteState.pairModalOpen);
 const editHostModalMounted = ref(Boolean(remoteState.editingHostId));
+// A fast boot never shows the logo: it would flash for a frame and cut the draw short.
+const splashShown = ref(false);
+let splashTimer: ReturnType<typeof setTimeout> | undefined;
 watch(() => store.settingsOpen, (open) => { if (open) settingsMounted.value = true; });
 watch(() => store.botsOpen, (open) => { if (open) botsMounted.value = true; });
 watch(() => store.spaceDialogOpen, (open) => { if (open) spaceDialogMounted.value = true; });
@@ -240,6 +244,7 @@ onMounted(() => {
   window.addEventListener("click", onLinkClick, true);
   window.addEventListener("pointerdown", closeCtxMenu);
   window.addEventListener("blur", closeCtxMenu);
+  splashTimer = setTimeout(() => { splashShown.value = true; }, 180);
   void init();
 });
 onBeforeUnmount(() => {
@@ -249,6 +254,7 @@ onBeforeUnmount(() => {
   }
   window.removeEventListener("pointerdown", closeCtxMenu);
   window.removeEventListener("blur", closeCtxMenu);
+  clearTimeout(splashTimer);
   dispose();
 });
 </script>
@@ -339,22 +345,15 @@ onBeforeUnmount(() => {
                   </Button>
                 </div>
               </div>
-              <div v-else-if="!store.ready" class="flex-1 relative z-1 grid place-content-center justify-items-center gap-3">
-                <div
-                  class="w-[42px] h-[42px] rounded-[12px] grid place-items-center bg-surface glass border border-solid border-line-strong shadow-card text-ink animate-xc-pulse"
-                  aria-hidden="true"
-                >
-                  <svg viewBox="0 0 24 24" fill="none" class="w-5 h-5">
-                    <rect x="3" y="4" width="18" height="14" rx="4" stroke="currentColor" stroke-width="2" />
-                    <path d="M8 10h8M8 14h5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
-                    <path d="M9 18l-2 3v-3" fill="currentColor" />
-                  </svg>
+              <div v-else-if="!store.ready" class="flex-1 relative z-1 flex flex-col min-h-0">
+                <div class="h-titlebar flex-none drag" />
+                <div class="flex-1 grid place-content-center justify-items-center gap-3">
+                  <SplashLogo v-if="splashShown" />
+                  <p v-if="store.bootError" class="max-w-[460px] text-[13px] text-err text-center m-0 selectable">{{ store.bootError }}</p>
+                  <Button v-if="store.bootError && !inApp" size="small" @click="remoteState.pairModalOpen = true">
+                    连接其他远程桌面端
+                  </Button>
                 </div>
-                <p v-if="store.bootError" class="max-w-[460px] text-[13px] text-err text-center m-0 selectable">{{ store.bootError }}</p>
-                <p v-else class="text-ink-3 text-[13px] m-0">正在准备你的工作台…</p>
-                <Button v-if="store.bootError && !inApp" size="small" @click="remoteState.pairModalOpen = true">
-                  连接其他远程桌面端
-                </Button>
               </div>
               <template v-else>
                 <div

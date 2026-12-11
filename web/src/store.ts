@@ -585,14 +585,29 @@ const media = window.matchMedia("(prefers-color-scheme: dark)");
 const systemDark = ref(media.matches);
 media.addEventListener("change", (e) => (systemDark.value = e.matches));
 
+// Settings arrive with the bootstrap round-trip, so until then both the theme
+// and the background fall back to what the last run cached; index.html paints
+// the same values before the bundle loads, so no frame shows another color.
+function cached<T extends string>(key: string, allowed: readonly T[]): T | null {
+  try {
+    const raw = localStorage.getItem(key);
+    const v = raw === null ? null : JSON.parse(raw);
+    return allowed.includes(v) ? (v as T) : null;
+  } catch {
+    return null;
+  }
+}
+
 export const isDark = computed(() => {
-  const t = store.themePreview?.theme ?? store.settings?.theme ?? "system";
+  const t = store.themePreview?.theme ?? store.settings?.theme ?? cached("x-chat.theme", ["light", "dark", "system"] as const) ?? "system";
   return t === "dark" || (t === "system" && systemDark.value);
 });
 
-export const themeBackground = computed<"acrylic" | "solid">(() =>
-  (store.themePreview?.themeBackground ?? store.settings?.themeBackground) === "solid" ? "solid" : "acrylic",
-);
+/** Solid until the app is ready: the boot screen never shows the ambient layer. */
+export const themeBackground = computed<"acrylic" | "solid">(() => {
+  if (!store.ready) return "solid";
+  return (store.themePreview?.themeBackground ?? store.settings?.themeBackground) === "solid" ? "solid" : "acrylic";
+});
 
 /** Default, minimum and maximum width (px) of the chat message column. */
 export const CHAT_WIDTH_DEFAULT = 840;

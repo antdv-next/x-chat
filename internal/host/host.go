@@ -241,6 +241,9 @@ func (h *Host) getSettings() Settings {
 	return h.settings
 }
 
+// Settings returns a copy of the current settings.
+func (h *Host) Settings() Settings { return h.getSettings() }
+
 // ------------------------------------------------------------ the sidecar
 
 func (h *Host) nodePath() (string, error) {

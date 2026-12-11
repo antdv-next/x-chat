@@ -82,6 +82,19 @@ func main() {
 	desktop()
 }
 
+// windowBackgroundColor fills a window until its page paints, so no frame
+// shows white before the web content draws the saved theme's solid background.
+func windowBackgroundColor(h *host.Host) string {
+	switch h.Settings().Theme {
+	case "dark":
+		return "#111215"
+	case "light":
+		return "#ffffff"
+	default:
+		return "light-dark(#ffffff, #111215)"
+	}
+}
+
 func desktop() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return // another x-chat has the window (and the data directory)
@@ -122,6 +135,7 @@ func desktop() {
 			HideWindowButtons: runtime.GOOS != "darwin",
 			AlwaysOnTop:       pinTop,
 			StateKey:          "workspace-editor",
+			BackgroundColor:   windowBackgroundColor(h),
 		}
 		if runtime.GOOS == "darwin" {
 			opts.TrafficLightPosition = &mygo.Point{X: 14, Y: 14}
@@ -265,6 +279,7 @@ func desktop() {
 			// traffic lights are the ones users expect (the page keeps clear of
 			// them with --titlebar padding).
 			HideWindowButtons: runtime.GOOS != "darwin",
+			BackgroundColor:   windowBackgroundColor(h),
 		}
 		if runtime.GOOS == "darwin" {
 			opts.TrafficLightPosition = &mygo.Point{X: 18, Y: 18}

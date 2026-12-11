@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-bg="solid">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
@@ -9,12 +9,19 @@
     <title>x-chat</title>
     <link rel="icon" href="./favicon.svg" />
     <link rel="manifest" href="./manifest.webmanifest" />
+    <style>
+      html { background: #ffffff; }
+    </style>
     <script>
-      // Paint the right background before the bundle loads (no white flash in dark mode).
+      // Paint the saved theme's solid background before the bundle loads, so no
+      // frame shows white in dark mode. The store reads the same cache.
       try {
         var s = JSON.parse(localStorage.getItem("x-chat.theme") || '"system"');
         var dark = s === "dark" || (s === "system" && matchMedia("(prefers-color-scheme: dark)").matches);
-        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        var root = document.documentElement;
+        root.dataset.theme = dark ? "dark" : "light";
+        root.dataset.bg = "solid";
+        root.style.background = dark ? "#111215" : "#ffffff";
       } catch (e) {}
     </script>
   </head>
