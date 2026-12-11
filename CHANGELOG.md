@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.0.16
+
+### English
+
+- Boot screen: the window now opens on the saved theme's solid colour instead of a white frame, with a self-drawing logo that draws itself in when the boot takes long enough to see it; a fast boot goes straight to the app with no flash.
+- Sidebar project folders: folders can be pinned (they sort above the recently updated ones), removed (their chats fall back to 最近 instead of disappearing) and ordered by hand, with the order stored in settings. Section heads and folder heads stay stuck while scrolling, and the fork marker uses a local icon.
+- Operation chain: the Chat timeline, the bots inspect dialog and the space feed now render through one shared row grammar, so state, colour and expand behaviour no longer drift apart.
+- Models: the model an agent already reports as current is always selectable, even when the agent's own option list omits it; re-picking the active model no longer round-trips, and effort levels are hidden for models that cannot take one.
+- Cancelled turns: a prompt sent right after cancelling is held until the agent has finished tearing the turn down, so it is answered instead of being dropped as cancelled.
+- Bot and Space welcome cards are centred without a negative margin.
+
+### 简体中文
+
+- 启动页：窗口直接以已保存主题的纯色打开，不再出现白底；logo 会自己画出来，启动慢到看得见时播放动画，启动快则直接进入主界面，不再闪烁。
+- 侧栏项目文件夹：支持置顶（排在最近更新之前）、移除（其下会话回落到「最近」而不是消失）与手动排序，顺序保存在设置里；分组标题与文件夹标题在滚动时保持吸顶，分叉标记换成本地图标。
+- 操作链条：Chat 时间线、Bot 检查弹窗与协作空间动态统一走同一套行语法，状态、配色与展开行为不再各走各的。
+- 模型：Agent 自己报告为当前的模型始终可选，即使 Agent 的选项列表里没有它；重复选择当前模型不再多发一次请求，不支持思考档位的模型不再显示档位选项。
+- 取消回合：取消后立刻发送的提示会等 Agent 收尾结束再发出，不再被当作已取消而丢掉。
+- Bot 与协作空间的欢迎卡片居中，不再依赖负外边距。
+
 ## 0.0.15
 
 ### English
