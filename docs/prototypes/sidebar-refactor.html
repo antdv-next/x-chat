@@ -1,0 +1,1035 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>x-chat 侧栏重构原型</title>
+    <style>
+      :root {
+        --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Segoe UI", "Microsoft YaHei", sans-serif;
+        --mono: "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+        --ease: cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      :root[data-theme="light"] {
+        --bg: #edf1f7;
+        --bg-sidebar: rgba(255, 255, 255, 0.62);
+        --surface: rgba(255, 255, 255, 0.72);
+        --surface-2: rgba(255, 255, 255, 0.46);
+        --modal-bg: #ffffff;
+        --hover: rgba(15, 23, 42, 0.05);
+        --active: rgba(15, 23, 42, 0.085);
+        --border: rgba(15, 23, 42, 0.08);
+        --border-strong: rgba(15, 23, 42, 0.13);
+        --text: #111318;
+        --text-2: #4b5563;
+        --text-3: #7c8596;
+        --ink: #14161c;
+        --ink-inv: #ffffff;
+        --ok: #16a34a;
+        --ok-soft: rgba(22, 163, 74, 0.12);
+        --warn: #d97706;
+        --warn-soft: rgba(217, 119, 6, 0.12);
+        --err: #dc2626;
+        --err-soft: rgba(220, 38, 38, 0.1);
+        --run: #0284c7;
+        --run-soft: rgba(56, 189, 248, 0.14);
+        --shadow-card: 0 2px 10px rgba(15, 23, 42, 0.045), inset 0 1px 0 rgba(255, 255, 255, 0.85);
+        --shadow-pop: 0 18px 44px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.05), inset 0 1px 0 rgba(255, 255, 255, 0.92);
+      }
+      :root[data-theme="dark"] {
+        --bg: #0b0d13;
+        --bg-sidebar: rgba(16, 19, 27, 0.72);
+        --surface: rgba(24, 28, 38, 0.68);
+        --surface-2: rgba(20, 24, 33, 0.52);
+        --modal-bg: #161922;
+        --hover: rgba(255, 255, 255, 0.06);
+        --active: rgba(255, 255, 255, 0.1);
+        --border: rgba(255, 255, 255, 0.085);
+        --border-strong: rgba(255, 255, 255, 0.15);
+        --text: #f1f4f9;
+        --text-2: #9ca3b5;
+        --text-3: #687083;
+        --ink: #f4f6fb;
+        --ink-inv: #0b0d13;
+        --ok: #34d399;
+        --ok-soft: rgba(52, 211, 153, 0.14);
+        --warn: #fbbf24;
+        --warn-soft: rgba(251, 191, 36, 0.14);
+        --err: #f87171;
+        --err-soft: rgba(248, 113, 113, 0.14);
+        --run: #38bdf8;
+        --run-soft: rgba(56, 189, 248, 0.16);
+        --shadow-card: 0 4px 16px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+        --shadow-pop: 0 20px 52px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+      }
+
+      * { box-sizing: border-box; }
+      html, body { margin: 0; }
+      body {
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font);
+        font-size: 13px;
+        -webkit-font-smoothing: antialiased;
+      }
+      button { font-family: inherit; }
+      .ic { display: block; flex: none; }
+      .mono { font-family: var(--mono); }
+
+      /* ---------- page chrome ---------- */
+      .page { max-width: 1180px; margin: 0 auto; padding: 28px 24px 72px; }
+      .page-head { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 22px; }
+      .page-head h1 { margin: 0; font-size: 19px; font-weight: 600; letter-spacing: -0.01em; }
+      .page-head p { margin: 4px 0 0; font-size: 12.5px; color: var(--text-3); }
+      .theme-btn {
+        margin-left: auto; height: 30px; padding: 0 12px; display: inline-flex; align-items: center; gap: 7px;
+        border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--text-2);
+        font-size: 12px; cursor: pointer;
+      }
+      .theme-btn:hover { color: var(--text); border-color: var(--border-strong); }
+      .stage { display: flex; gap: 22px; align-items: flex-start; flex-wrap: wrap; }
+      .col { display: flex; flex-direction: column; gap: 10px; }
+      .col > h2 { margin: 0; font-size: 12px; font-weight: 560; color: var(--text-3); letter-spacing: 0.02em; }
+      .col > h2 span { color: var(--text-2); }
+
+      /* ---------- window frame ---------- */
+      .win {
+        position: relative; width: 272px; height: 780px; border-radius: 14px; overflow: hidden;
+        border: 1px solid var(--border-strong); background: var(--bg-sidebar); box-shadow: var(--shadow-pop);
+      }
+      .lights { position: absolute; left: 14px; top: 18px; display: flex; gap: 8px; z-index: 3; }
+      .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+      .lights i:nth-child(1) { background: #ff5f57; }
+      .lights i:nth-child(2) { background: #febc2e; }
+      .lights i:nth-child(3) { background: #28c840; }
+      .sb { position: relative; display: flex; flex-direction: column; height: 100%; }
+
+      /* ---------- titlebar ---------- */
+      .sb-titlebar { height: 48px; flex: none; display: flex; align-items: center; gap: 2px; padding: 0 10px 0 76px; }
+      .modes { margin-left: auto; display: flex; gap: 2px; }
+      .mode-btn, .tb {
+        position: relative; width: 28px; height: 26px; display: grid; place-items: center; padding: 0;
+        border: 0; border-radius: 8px; background: transparent; color: var(--text-3); cursor: pointer;
+        transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+      }
+      .mode-btn:hover, .tb:hover { background: var(--hover); color: var(--text); }
+      .mode-btn.on, .tb.on { background: var(--active); color: var(--text); }
+      .vsep { width: 1px; height: 14px; background: var(--border); margin: 0 2px; flex: none; }
+
+      /* ---------- primary action ---------- */
+      .sb-primary { padding: 2px 10px 0; flex: none; }
+      .primary {
+        width: 100%; height: 34px; display: flex; align-items: center; gap: 8px; padding: 0 10px;
+        border-radius: 9px; border: 1px solid transparent; background: color-mix(in srgb, var(--text) 4.5%, transparent);
+        color: var(--text); font-size: 13px; font-weight: 530; cursor: pointer; white-space: nowrap;
+        transition: background-color 0.14s var(--ease), border-color 0.14s var(--ease);
+      }
+      .primary:hover { background: var(--surface); border-color: var(--border); }
+      .primary .ic { color: var(--text-2); }
+      .kbd {
+        margin-left: auto; font-family: var(--mono); font-size: 10.5px; line-height: 15px; padding: 0 5px;
+        border-radius: 5px; border: 1px solid var(--border); color: var(--text-3); background: transparent;
+      }
+
+      /* ---------- icon row ---------- */
+      .toolbar { position: relative; flex: none; display: flex; align-items: center; gap: 2px; padding: 6px 10px; }
+      .toolbar .spacer { flex: 1; }
+      .badge {
+        position: absolute; top: 3px; right: 2px; min-width: 13px; height: 13px; padding: 0 3px; border-radius: 999px;
+        background: var(--err); color: #fff; font-size: 9px; line-height: 13px; font-weight: 600; text-align: center;
+      }
+      .badge.soft { background: var(--active); color: var(--text-3); }
+
+      /* ---------- CategorySearch mock ---------- */
+      .cs { position: relative; flex: none; padding: 0 10px 8px; }
+      .cs-selector {
+        display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-height: 32px; padding: 3px 8px;
+        border-radius: 9px; border: 1px solid transparent; background: color-mix(in srgb, var(--text) 3.8%, transparent);
+        cursor: text; transition: background-color 0.16s var(--ease), border-color 0.16s var(--ease);
+      }
+      .cs-selector:hover { background: var(--surface-2); border-color: var(--border); }
+      .cs.is-open .cs-selector { background: var(--surface); border-color: var(--border-strong); box-shadow: var(--shadow-card); }
+      .cs-prefix { display: inline-flex; color: var(--text-3); }
+      .cs-tags { display: contents; }
+      .cs-tag {
+        display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; padding: 0 5px 0 6px;
+        border-radius: 6px; background: var(--active); font-size: 11.5px; color: var(--text); cursor: pointer;
+      }
+      .cs-tag b { font-weight: 500; color: var(--text-3); }
+      .cs-tag span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .cs-tag i { display: grid; place-items: center; width: 13px; height: 13px; border-radius: 4px; color: var(--text-3); font-style: normal; }
+      .cs-tag i:hover { background: var(--hover); color: var(--text); }
+      .cs-input {
+        flex: 1 1 60px; min-width: 60px; border: 0; outline: 0; padding: 0; background: transparent;
+        color: var(--text); font-family: inherit; font-size: 12.5px; line-height: 18px;
+      }
+      .cs-input::placeholder { color: var(--text-3); }
+      .cs-suffix { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+      .cs-popup {
+        position: absolute; left: 10px; right: 10px; top: calc(100% - 4px); z-index: 20; padding: 4px;
+        border-radius: 11px; background: var(--modal-bg); border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop);
+      }
+      .cs-group { padding: 5px 8px 3px; font-size: 11px; color: var(--text-3); }
+      .cs-item, .cs-opt {
+        display: flex; align-items: center; gap: 8px; width: 100%; min-height: 30px; padding: 2px 8px; border: 0;
+        border-radius: 7px; background: transparent; color: var(--text); font-size: 12.5px; text-align: left; cursor: pointer;
+      }
+      .cs-item:hover, .cs-opt:hover { background: var(--hover); }
+      .cs-item .hint { margin-left: auto; font-size: 10.5px; color: var(--text-3); }
+      .cs-item.has-tag { font-weight: 560; }
+      .cs-back { display: flex; align-items: center; gap: 5px; height: 26px; padding: 0 6px; border: 0; border-radius: 7px; background: transparent; color: var(--text-3); font-size: 11.5px; cursor: pointer; }
+      .cs-back:hover { background: var(--hover); color: var(--text); }
+      .cs-sep { height: 1px; background: var(--border); margin: 4px 6px; }
+      .cs-date { display: flex; align-items: center; gap: 6px; padding: 4px 6px; }
+      .cs-date input {
+        flex: 1; min-width: 0; height: 26px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--border);
+        background: var(--surface-2); color: var(--text); font-family: var(--mono); font-size: 11px;
+      }
+      .box {
+        width: 14px; height: 14px; border-radius: 4.5px; border: 1.5px solid var(--border-strong); flex: none;
+        display: grid; place-items: center; color: var(--ink-inv);
+      }
+      .box.on { background: var(--text); border-color: var(--text); }
+
+      /* ---------- popovers ---------- */
+      .pop {
+        position: absolute; top: 34px; left: 0; z-index: 30; min-width: 188px; padding: 5px;
+        border-radius: 11px; background: var(--modal-bg); border: 1px solid var(--border-strong); box-shadow: var(--shadow-pop);
+      }
+      .pop.right { left: auto; right: 0; min-width: 236px; }
+      .pop-title { padding: 5px 8px 4px; font-size: 11px; color: var(--text-3); }
+      .pop-item {
+        display: flex; align-items: center; gap: 8px; width: 100%; height: 28px; padding: 0 8px; border: 0;
+        border-radius: 7px; background: transparent; color: var(--text); font-size: 12.5px; text-align: left; cursor: pointer;
+      }
+      .pop-item:hover { background: var(--hover); }
+      .pop-item .tick { width: 13px; display: grid; place-items: center; color: var(--text); }
+      .pop-item .tail { margin-left: auto; font-size: 10.5px; color: var(--text-3); font-family: var(--mono); }
+      .pop-div { height: 1px; background: var(--border); margin: 4px 6px; }
+      .ntf { display: flex; gap: 8px; padding: 7px 8px; border-radius: 8px; cursor: pointer; }
+      .ntf:hover { background: var(--hover); }
+      .ntf-ic { width: 22px; height: 22px; border-radius: 7px; display: grid; place-items: center; flex: none; }
+      .ntf-ic.need { background: var(--warn-soft); color: var(--warn); }
+      .ntf-ic.ok { background: var(--ok-soft); color: var(--ok); }
+      .ntf-ic.err { background: var(--err-soft); color: var(--err); }
+      .ntf-t { font-size: 12px; line-height: 17px; color: var(--text); }
+      .ntf-s { font-size: 10.5px; line-height: 15px; color: var(--text-3); }
+
+      /* ---------- list ---------- */
+      .sb-scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 8px 12px; }
+      .sb-scroll::-webkit-scrollbar { width: 8px; }
+      .sb-scroll::-webkit-scrollbar-thumb { background: transparent; border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+      .sb-scroll:hover::-webkit-scrollbar-thumb { background: var(--border-strong); background-clip: padding-box; }
+
+      .sec + .sec { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+      .sec-head {
+        display: flex; align-items: center; gap: 5px; height: 26px; padding: 0 6px; margin-bottom: 2px;
+        border-radius: 7px; color: var(--text-3); cursor: pointer; user-select: none;
+        transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+      }
+      .sec-head:hover { background: var(--hover); color: var(--text-2); }
+      .sec-title { font-size: 11px; font-weight: 600; letter-spacing: 0.04em; }
+      .sec-sub { font-size: 10.5px; opacity: 0.72; }
+      .sec-count { font-family: var(--mono); font-size: 10px; opacity: 0.8; }
+      .sec-acts { margin-left: auto; margin-right: -4px; display: none; gap: 1px; }
+      .sec-head:hover .sec-count, .sec-head:hover .sec-sub { display: none; }
+      .sec-head:hover .sec-acts { display: flex; }
+      .chev { transform: rotate(-90deg); transition: transform 0.18s var(--ease); }
+      .is-open > .sec-head .chev, .folder.is-open > .folder-head .chev, .chev.is-open { transform: rotate(0deg); }
+      .mini {
+        width: 22px; height: 22px; flex: none; display: grid; place-items: center; padding: 0; border: 0;
+        border-radius: 6px; background: transparent; color: var(--text-3); cursor: pointer;
+      }
+      .mini:hover { background: var(--active); color: var(--text); }
+
+      .folder { margin-top: 2px; }
+      .folder-head {
+        width: 100%; height: 30px; display: flex; align-items: center; gap: 6px; padding: 0 6px; border: 0;
+        border-radius: 8px; background: transparent; color: var(--text-2); cursor: pointer; text-align: left;
+        transition: background-color 0.14s var(--ease), color 0.14s var(--ease);
+      }
+      .folder-head:hover { background: var(--hover); }
+      .folder-head .chev, .folder-ic { color: var(--text-3); }
+      .folder.is-open > .folder-head .folder-ic { color: var(--text-2); }
+      .folder-ic { display: inline-flex; flex: none; }
+      .folder-name {
+        flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: 12.5px; font-weight: 600; color: var(--text);
+      }
+      .folder-sub {
+        flex: none; max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: 10.5px; color: var(--text-3);
+      }
+      .folder-sub.path { font-family: var(--mono); font-size: 10px; }
+      .folder-count { flex: none; font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+      .folder-acts { margin-right: -4px; display: none; gap: 1px; }
+      .folder-head:hover .folder-count, .folder-head:hover .folder-sub { display: none; }
+      .folder-head:hover .folder-acts { display: flex; }
+      .folder-body { position: relative; display: flex; flex-direction: column; gap: 1px; padding: 1px 0 6px 22px; }
+      .folder-body::before { content: ""; position: absolute; left: 11px; top: 3px; bottom: 9px; width: 1px; background: var(--border); }
+      .folder.icon-lead .folder-body::before { left: 13px; }
+      .av { width: 20px; height: 20px; border-radius: 6px; display: grid; place-items: center; flex: none; color: #fff; font-size: 11px; font-weight: 600; }
+      .av.round { border-radius: 50%; }
+      .stack { display: flex; flex: none; }
+      .stack .av { margin-left: -6px; border: 1.5px solid var(--bg-sidebar); }
+      .stack .av:first-child { margin-left: 0; }
+      .avwrap { position: relative; flex: none; display: grid; }
+      .livedot { position: absolute; right: -2px; bottom: -2px; width: 7px; height: 7px; border-radius: 50%; border: 1.5px solid var(--bg-sidebar); }
+      .livedot.need { background: var(--warn); }
+      .livedot.run { background: var(--ok); }
+
+      .sess {
+        position: relative; display: flex; flex-direction: column; gap: 2px; padding: 6px 8px; border-radius: 8px;
+        border: 1px solid transparent; cursor: pointer;
+        transition: background-color 0.14s var(--ease), border-color 0.14s var(--ease);
+      }
+      .sess:hover { background: var(--hover); }
+      .sess.is-active { background: var(--surface); border-color: var(--border); box-shadow: var(--shadow-card); }
+      .sess-r1 { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .sess-title {
+        flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-size: 12.5px; font-weight: 480; line-height: 18px; color: var(--text);
+      }
+      .sess.is-unread .sess-title { font-weight: 620; }
+      .sess-r2 { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 10.5px; line-height: 15px; color: var(--text-3); }
+      .sess-agent { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .sess-wt { display: inline-flex; align-items: center; gap: 3px; min-width: 0; font-family: var(--mono); font-size: 10px; }
+      .sess-wt span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .sess-time { margin-left: auto; flex: none; font-family: var(--mono); font-size: 10px; }
+      .sess-prev { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 10.5px; line-height: 15px; color: var(--text-3); }
+      .sess.is-muted { padding: 4px 8px; }
+      .sess.is-muted .sess-title { font-size: 12px; color: var(--text-3); }
+      .pill { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 15px; padding: 0 5px; border-radius: 999px; font-size: 10px; font-weight: 560; }
+      .pill.need { background: var(--warn-soft); color: var(--warn); }
+      .pill.run { background: var(--run-soft); color: var(--run); }
+      .pill.err { background: var(--err-soft); color: var(--err); }
+      .dot { width: 4px; height: 4px; border-radius: 50%; background: currentColor; }
+      .more {
+        display: flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0; border-radius: 7px;
+        background: transparent; color: var(--text-3); font-size: 11px; cursor: pointer; text-align: left;
+      }
+      .more:hover { background: var(--hover); color: var(--text-2); }
+      .more .tail { margin-left: auto; font-family: var(--mono); font-size: 10px; }
+      .empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 36px 14px; text-align: center; color: var(--text-3); font-size: 12.5px; }
+      .ghost { height: 26px; padding: 0 10px; border-radius: 7px; border: 1px solid var(--border); background: var(--surface); color: var(--text-2); font-size: 11.5px; cursor: pointer; }
+      .ghost:hover { color: var(--text); border-color: var(--border-strong); }
+      .filter-hint { display: flex; align-items: center; gap: 6px; padding: 4px 8px 6px; font-size: 11px; color: var(--text-3); }
+      .filter-hint b { font-weight: 500; color: var(--text-2); font-family: var(--mono); }
+
+      /* ---------- footer ---------- */
+      .sb-foot { flex: none; display: flex; align-items: center; gap: 4px; padding: 8px 10px 10px; border-top: 1px solid var(--border); }
+      .host {
+        display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; border-radius: 8px;
+        border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font-size: 11.5px; cursor: pointer;
+      }
+      .host:hover { color: var(--text); border-color: var(--border-strong); }
+      .host .dot { background: var(--ok); width: 6px; height: 6px; }
+      .foot-sp { flex: 1; }
+
+      /* ---------- notes ---------- */
+      .notes { margin-top: 34px; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 14px; }
+      .card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); }
+      .card h3 { margin: 0 0 8px; font-size: 12.5px; font-weight: 600; }
+      .card ul { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 6px; font-size: 12px; line-height: 1.6; color: var(--text-2); }
+      .card code { font-family: var(--mono); font-size: 11px; padding: 1px 4px; border-radius: 4px; background: var(--active); color: var(--text); }
+    </style>
+  </head>
+  <body>
+    <div class="page">
+      <div class="page-head">
+        <div>
+          <h1>侧栏重构原型</h1>
+          <p>顶部「新对话」→ 右侧三个图标（搜索 / 通知 / 归档）→ 项目 → 最近。三种模式共用同一套骨架。可以点：图标、维度、文件夹、会话。</p>
+        </div>
+        <button class="theme-btn" id="theme">切换深浅色</button>
+      </div>
+
+      <div class="stage" id="stage"></div>
+
+      <div class="notes">
+        <div class="card">
+          <h3>结构</h3>
+          <ul>
+            <li>图标行右对齐，只有 3 个入口：搜索、通知、归档；搜索默认只是一个图标，点开才出现 CategorySearch。图标全部取自 lucide.dev，顶部模式切换沿用系统现有的 messages-circle / bot / atom。</li>
+            <li>「项目」标题 hover 时出现两个图标：全部收起（已全部收起时再点一次＝全部展开）和添加项目；平时只显示会话数。</li>
+            <li>层次：分组标题 11px 弱化色 + 分隔线；文件夹 12.5px 加粗、带缩进导引线；会话 12.5px 常规字重，第二行是 Agent / 分支 / 时间，未读用加粗而不是胶囊。</li>
+            <li>「项目」是二级树：点标题展开全部项目文件夹，文件夹展开才是会话，路径只在展开时显示一行。</li>
+            <li>「最近」= 不关联项目的会话（Bot 模式是跨 Bot 的最近会话，空间模式是跨空间的最近会话）。</li>
+            <li>置顶不再单独成组：置顶会话在所属文件夹 / 最近里靠前，带图钉标记。</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>搜索 = CategorySearch</h3>
+          <ul>
+            <li>点击搜索图标才出现输入框，收起时侧栏回到纯列表。</li>
+            <li>维度按模式变化：对话是 项目 / Agent / 状态 / 时间；Bot 是 Bot / Agent / 状态 / 时间；空间是 空间 / 状态 / 时间。</li>
+            <li>条件以 <code>维度: 值</code> 标签留在输入框里，可点开重编辑；关键字与条件同时生效，有筛选时自动展开所有文件夹。</li>
+            <li>注意：当前装的 <code>@antdv-next/x-pro@0.0.3</code> 还没有 CategorySearch，文档站是仓库 main 构建的。落地前要先升 pro 版本。</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>通知与归档</h3>
+          <ul>
+            <li>通知聚合三种模式：待确认（权限）、已完成（未读）、失败。点一条直接跳到对应会话；徽标数是未读条数。</li>
+            <li>归档入口带一个弱化的计数徽标，点开看已归档的会话；原型里只演示入口与计数。</li>
+            <li>原型里会话行的状态胶囊沿用现有样式（待确认 / 运行中 / 失败 / 已完成）。</li>
+          </ul>
+        </div>
+        <div class="card">
+          <h3>待定</h3>
+          <ul>
+            <li>图标行要不要带文字标签？纯图标更干净，但首次使用可能认不出「归档」。</li>
+            <li>项目很多时（&gt;8 个）是否需要在「项目」里再折叠一层「更早的项目」。</li>
+            <li>多选批量归档 / 删除：保留现在的 ⌘ / Shift 点选，还是改成勾选框常驻。</li>
+            <li>Bot / 空间模式是否也需要「项目」分组（空间可以绑定项目目录）。</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      // Bodies are verbatim lucide.dev paths (via @iconify-json/lucide); stroke attrs live on the <svg>.
+      const ICONS = {
+        search: '<g><path d="m21 21l-4.34-4.34"/><circle cx="11" cy="11" r="8"/></g>',
+        bell: '<path d="M10.268 21a2 2 0 0 0 3.464 0m-10.47-5.674A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326"/>',
+        archive: '<g><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8m-10 4h4"/></g>',
+        "messages-circle": '<path d="M19.95 10.05a7 7 0 0 1 1.412 7.872a1 1 0 0 0-.058.787l.675 2.089a1 1 0 0 1-1.236 1.168l-2.155-.631a1 1 0 0 0-.745.06a7 7 0 0 1-7.793-1.445m-7.354-7.242a1 1 0 0 0-.058-.785a7 7 0 1 1 3.518 3.473a1 1 0 0 0-.744-.061l-2.155.63a1 1 0 0 1-1.236-1.167z"/>',
+        bot: '<g><path d="M12 8V4H8"/><rect width="16" height="12" x="4" y="8" rx="2"/><path d="M2 14h2m16 0h2m-7-1v2m-6-2v2"/></g>',
+        atom: '<g><circle cx="12" cy="12" r="1"/><path d="M20.2 20.2c2.04-2.03.02-7.36-4.5-11.9c-4.54-4.52-9.87-6.54-11.9-4.5c-2.04 2.03-.02 7.36 4.5 11.9c4.54 4.52 9.87 6.54 11.9 4.5"/><path d="M15.7 15.7c4.52-4.54 6.54-9.87 4.5-11.9c-2.03-2.04-7.36-.02-11.9 4.5c-4.52 4.54-6.54 9.87-4.5 11.9c2.03 2.04 7.36.02 11.9-4.5"/></g>',
+        orbit: '<g><path d="M20.341 6.484A10 10 0 0 1 10.266 21.85m-6.607-4.334A10 10 0 0 1 13.74 2.152"/><circle cx="12" cy="12" r="3"/><circle cx="19" cy="5" r="2"/><circle cx="5" cy="19" r="2"/></g>',
+        "panel-left-close": '<g><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18m7-6l-3-3l3-3"/></g>',
+        settings: '<g><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0a2.34 2.34 0 0 0 3.319 1.915a2.34 2.34 0 0 1 2.33 4.033a2.34 2.34 0 0 0 0 3.831a2.34 2.34 0 0 1-2.33 4.033a2.34 2.34 0 0 0-3.319 1.915a2.34 2.34 0 0 1-4.659 0a2.34 2.34 0 0 0-3.32-1.915a2.34 2.34 0 0 1-2.33-4.033a2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></g>',
+        sun: '<g><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></g>',
+        moon: '<path d="M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401"/>',
+        "chevron-down": '<path d="m6 9l6 6l6-6"/>',
+        "chevrons-down-up": '<path d="m7 20l5-5l5 5M7 4l5 5l5-5"/>',
+        "git-branch": '<g><path d="M15 6a9 9 0 0 0-9 9V3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/></g>',
+        "chevron-left": '<path d="m15 18l-6-6l6-6"/>',
+        folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+        "folder-open": '<path d="m6 14l1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+        plus: '<path d="M5 12h14m-7-7v14"/>',
+        ellipsis: '<g><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></g>',
+        pin: '<path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1a2 2 0 0 0 0-4H8a2 2 0 0 0 0 4a1 1 0 0 1 1 1z"/>',
+        check: '<path d="M20 6L9 17l-5-5"/>',
+        x: '<path d="M18 6L6 18M6 6l12 12"/>',
+        "square-pen": '<g><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z"/></g>',
+        "sliders-horizontal": '<path d="M10 5H3m9 14H3M14 3v4m2 10v4m5-9h-9m9 7h-5m5-14h-7m-6 5v4m0-2H3"/>',
+        clock: '<g><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></g>',
+        "circle-alert": '<g><circle cx="12" cy="12" r="10"/><path d="M12 8v4m0 4h.01"/></g>',
+        "message-square-plus": '<path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2zM12 8v6m-3-3h6"/>',
+        "message-square": '<path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/>',
+      };
+      const ic = (n, s = 14, cls = "") =>
+        `<svg class="ic ${cls}" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">${ICONS[n] || ""}</svg>`;
+      const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+      const LIMIT = 4;
+
+      /* ---------------- data ---------------- */
+      const S = (id, title, o = {}) => ({ id, title, agent: "Claude Code", status: null, time: "1d", created: 0, msgs: 0, ...o });
+
+      const COLUMNS = [
+        {
+          mode: "chat",
+          title: "对话",
+          primary: { label: "新对话", icon: "square-pen", kbd: "⌘N" },
+          dims: [
+            { key: "project", label: "项目", field: "project", multiple: true, options: ["x-chat", "acp-hub", "notes"] },
+            { key: "agent", label: "Agent", field: "agent", multiple: true, options: ["Claude Code", "Codex", "Pi"] },
+            { key: "status", label: "状态", field: "status", multiple: true, options: [["need", "待确认"], ["run", "运行中"], ["err", "失败"], ["unseen", "已完成未读"]] },
+            { key: "time", label: "时间", type: "dateRange" },
+          ],
+          sections: [
+            {
+              key: "projects", title: "项目", kind: "folders", add: "添加项目",
+              items: [
+                {
+                  id: "x-chat", name: "x-chat", sub: "~/dev/oss/x-chat", icon: "folder",
+                  sessions: [
+                    S("c1", "重构侧栏会话列表", { status: "run", wt: "feat/sidebar", time: "2m", created: 6, msgs: 42, pinned: true }),
+                    S("c2", "ACP 权限弹层交互", { status: "need", time: "18m", created: 5, msgs: 17 }),
+                    S("c3", "tool_call_update 折叠错了", { agent: "Codex", status: "err", time: "1h", created: 4, msgs: 9 }),
+                    S("c4", "v0.0.15 发布清单", { status: "unseen", time: "3h", created: 3, msgs: 23 }),
+                    S("c5", "主题 token 梳理", { agent: "Pi", status: "done", time: "昨天", created: 2, msgs: 12 }),
+                    S("c6", "远端配对 E2EE 握手", { status: "done", time: "2d", created: 1, msgs: 31 }),
+                    S("c7", "工作区 diff 面板", { agent: "Codex", status: "done", wt: "wt:diff", time: "3d", created: 0, msgs: 8 }),
+                  ],
+                },
+                {
+                  id: "acp-hub", name: "acp-hub", sub: "~/dev/oss/acp-hub", icon: "folder",
+                  sessions: [
+                    S("c8", "adapter-claude 流式补全", { agent: "Codex", status: "run", time: "9m", created: 3, msgs: 15 }),
+                    S("c9", "session/update 事件顺序", { status: "need", time: "2h", created: 2, msgs: 6 }),
+                    S("c10", "NDJSON 分片边界", { status: "done", time: "4d", created: 1, msgs: 19 }),
+                  ],
+                },
+                {
+                  id: "notes", name: "notes", sub: "~/dev/notes", icon: "folder",
+                  sessions: [
+                    S("c11", "周报模板", { agent: "Pi", status: "done", time: "5d", created: 1, msgs: 4 }),
+                    S("c12", "读书摘录整理", { status: "done", time: "上周", created: 0, msgs: 11 }),
+                  ],
+                },
+              ],
+            },
+            {
+              key: "recent", title: "最近", sub: "未关联项目", kind: "flat",
+              sessions: [
+                S("c13", "聊聊 v2 的导航结构", { status: "unseen", time: "5m", created: 2, msgs: 14 }),
+                S("c14", "把 README 翻译成英文", { agent: "Codex", status: "done", time: "昨天", created: 1, msgs: 7 }),
+                S("c15", "周末计划", { agent: "Pi", status: "done", time: "3d", created: 0, msgs: 3 }),
+              ],
+            },
+          ],
+        },
+        {
+          mode: "bot",
+          title: "Bot",
+          primary: { label: "新建 Bot", icon: "bot", kbd: "" },
+          dims: [
+            { key: "bot", label: "Bot", field: "bot", multiple: true, options: ["小助手", "Code Reviewer", "运维值班"] },
+            { key: "agent", label: "Agent", field: "agent", multiple: true, options: ["Claude Code", "Codex"] },
+            { key: "status", label: "状态", field: "status", multiple: true, options: [["need", "待确认"], ["run", "运行中"], ["err", "失败"], ["unseen", "已完成未读"]] },
+            { key: "time", label: "时间", type: "dateRange" },
+          ],
+          sections: [
+            {
+              key: "bots", title: "我的 Bot", kind: "folders", add: "新建 Bot",
+              items: [
+                {
+                  id: "b1", name: "小助手", sub: "日常问答与写作", avatar: "小", color: "#6366f1", live: "run",
+                  sessions: [
+                    S("b1a", "把这份合同改成要点", { bot: "小助手", status: "run", time: "1m", created: 5, msgs: 21 }),
+                    S("b1b", "周报润色", { bot: "小助手", status: "unseen", time: "40m", created: 4, msgs: 6 }),
+                    S("b1c", "会议纪要模板", { bot: "小助手", status: "done", time: "昨天", created: 3, msgs: 12 }),
+                    S("b1d", "邮件回复语气", { bot: "小助手", status: "done", time: "2d", created: 2, msgs: 5 }),
+                    S("b1e", "旅行清单", { bot: "小助手", status: "done", time: "6d", created: 1, msgs: 9 }),
+                  ],
+                },
+                {
+                  id: "b2", name: "Code Reviewer", sub: "PR 审查与回归风险", avatar: "CR", color: "#0ea5e9", live: "need",
+                  sessions: [
+                    S("b2a", "审查 #482 权限改动", { bot: "Code Reviewer", status: "need", time: "12m", created: 2, msgs: 18 }),
+                    S("b2b", "审查 #479 迁移脚本", { bot: "Code Reviewer", status: "err", time: "5h", created: 1, msgs: 7 }),
+                    S("b2c", "回归风险清单", { bot: "Code Reviewer", status: "done", time: "3d", created: 0, msgs: 10 }),
+                  ],
+                },
+                { id: "b3", name: "运维值班", sub: "告警排查", avatar: "运", color: "#f59e0b", live: null, sessions: [] },
+              ],
+            },
+            {
+              key: "recent", title: "最近", sub: "跨 Bot", kind: "flat",
+              sessions: [
+                S("b1a", "把这份合同改成要点", { bot: "小助手", status: "run", time: "1m", created: 5, msgs: 21 }),
+                S("b2a", "审查 #482 权限改动", { bot: "Code Reviewer", status: "need", time: "12m", created: 2, msgs: 18 }),
+                S("b1b", "周报润色", { bot: "小助手", status: "unseen", time: "40m", created: 4, msgs: 6 }),
+              ],
+            },
+          ],
+        },
+        {
+          mode: "space",
+          title: "协作空间",
+          primary: { label: "新建协作空间", icon: "orbit", kbd: "" },
+          dims: [
+            { key: "space", label: "空间", field: "space", multiple: true, options: ["官网改版", "数据看板", "写周报"] },
+            { key: "status", label: "状态", field: "status", multiple: true, options: [["need", "待确认"], ["run", "运行中"], ["err", "失败"], ["unseen", "已完成未读"]] },
+            { key: "time", label: "时间", type: "dateRange" },
+          ],
+          sections: [
+            {
+              key: "spaces", title: "协作空间", kind: "folders", add: "新建协作空间",
+              items: [
+                {
+                  id: "s1", name: "官网改版", sub: "~/dev/site", stack: [["L", "#111827"], ["设", "#ec4899"], ["前", "#6366f1"]], live: "run",
+                  sessions: [
+                    S("s1a", "首页首屏重排", { space: "官网改版", status: "run", time: "3m", created: 4, msgs: 28, preview: "Leader：把首屏拆成三段，交给设计…" }),
+                    S("s1b", "定价页文案", { space: "官网改版", status: "need", time: "25m", created: 3, msgs: 12, preview: "等待你确认是否改用新价格表" }),
+                    S("s1c", "SEO 迁移清单", { space: "官网改版", status: "done", time: "昨天", created: 2, msgs: 9, preview: "已产出 12 条 301 规则" }),
+                    S("s1d", "字体与配色对齐", { space: "官网改版", status: "done", time: "3d", created: 1, msgs: 6, preview: "统一到 tokens.css" }),
+                    S("s1e", "旧版截图归档", { space: "官网改版", status: "done", time: "5d", created: 0, msgs: 4, preview: "已存入 assets/legacy" }),
+                  ],
+                  archived: ["改版前的调研", "竞品对比"],
+                },
+                {
+                  id: "s2", name: "数据看板", sub: "~/dev/dash", stack: [["L", "#111827"], ["数", "#10b981"]], live: "need",
+                  sessions: [
+                    S("s2a", "留存口径对齐", { space: "数据看板", status: "need", time: "1h", created: 1, msgs: 16, preview: "两个 Bot 对口径有分歧，需要你定" }),
+                    S("s2b", "指标字典", { space: "数据看板", status: "done", time: "2d", created: 0, msgs: 8, preview: "已写入 MEMORY.md" }),
+                  ],
+                  archived: ["埋点盘点"],
+                },
+                { id: "s3", name: "写周报", sub: "未绑定目录", stack: [["L", "#111827"], ["写", "#f59e0b"]], live: null, sessions: [] },
+              ],
+            },
+            {
+              key: "recent", title: "最近", sub: "跨空间", kind: "flat",
+              sessions: [
+                S("s1a", "首页首屏重排", { space: "官网改版", status: "run", time: "3m", created: 4, msgs: 28 }),
+                S("s1b", "定价页文案", { space: "官网改版", status: "need", time: "25m", created: 3, msgs: 12 }),
+                S("s2a", "留存口径对齐", { space: "数据看板", status: "need", time: "1h", created: 1, msgs: 16 }),
+              ],
+            },
+          ],
+        },
+      ];
+
+      // Folder membership is the source of truth for the grouping dimensions (项目 / Bot / 空间).
+      for (const col of COLUMNS) {
+        for (const sec of col.sections) {
+          if (sec.kind !== "folders") continue;
+          for (const folder of sec.items) {
+            for (const sess of folder.sessions) {
+              for (const dim of col.dims) {
+                if (dim.field && !sess[dim.field]) sess[dim.field] = folder.name;
+              }
+            }
+          }
+        }
+      }
+
+      const NOTIFS = [
+        { kind: "need", icon: "circle-alert", title: "等待确认：执行 rm -rf dist", sub: "x-chat · 重构侧栏会话列表 · 2m" },
+        { kind: "need", icon: "circle-alert", title: "等待确认：改用新价格表", sub: "协作空间 · 官网改版 · 25m" },
+        { kind: "ok", icon: "check", title: "已完成：v0.0.15 发布清单", sub: "x-chat · 3h" },
+        { kind: "err", icon: "x", title: "失败：tool_call_update 折叠错了", sub: "x-chat · 1h" },
+      ];
+
+      /* ---------------- state ---------------- */
+      const state = new Map();
+      for (const col of COLUMNS) {
+        state.set(col.mode, {
+          active: col.sections[0].kind === "folders" ? col.sections[0].items[0]?.sessions[0]?.id ?? null : null,
+          kw: "", tags: [], dim: null,
+          searchOpen: false, popup: false, bellOpen: false, archivedOpen: false,
+          unread: col.mode === "space" ? 2 : 3,
+          collapsedSec: new Set(), collapsedFolder: new Set(["notes", "b3", "s3"]),
+          showAll: new Set(), archivedFolders: new Set(),
+        });
+      }
+      const st = (col) => state.get(col.mode);
+      const filtering = (s) => Boolean(s.kw.trim() || s.tags.length);
+
+      /* ---------------- filtering ---------------- */
+      const dimOf = (col, key) => col.dims.find((d) => d.key === key);
+      const statusLabel = { need: "待确认", run: "运行中", err: "失败", unseen: "已完成" };
+      const labelOf = (dim, v) => (dim.options.find((o) => Array.isArray(o) && o[0] === v)?.[1]) ?? v;
+
+      function matches(col, sess) {
+        const s = st(col);
+        const kw = s.kw.trim().toLowerCase();
+        if (kw && !sess.title.toLowerCase().includes(kw)) return false;
+        for (const t of s.tags) {
+          const dim = dimOf(col, t.key);
+          if (!dim || !dim.field || dim.type) continue;
+          if (!t.value.includes(sess[dim.field])) return false;
+        }
+        return true;
+      }
+
+      const pinnedFirst = (list) => [...list].sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
+
+      /* ---------------- render pieces ---------------- */
+      function pill(status) {
+        if (!status || status === "done" || status === "unseen") return "";
+        const dot = status === "need" || status === "run" ? '<i class="dot"></i>' : "";
+        return `<span class="pill ${status}">${dot}${statusLabel[status]}</span>`;
+      }
+
+      function leadFor(col, sess) {
+        const folders = col.sections.flatMap((s) => s.items ?? []);
+        if (sess.bot) {
+          const f = folders.find((x) => x.name === sess.bot);
+          return f ? { text: f.avatar, color: f.color } : null;
+        }
+        if (sess.space) {
+          const f = folders.find((x) => x.name === sess.space);
+          return f ? { text: f.stack[0][0], color: f.stack[0][1] } : null;
+        }
+        return null;
+      }
+
+      function sessionRow(col, sess, opts = {}) {
+        const s = st(col);
+        const meta = [];
+        if (opts.flat && sess.bot) meta.push(`<span>${esc(sess.bot)}</span>`);
+        else if (opts.flat && sess.space) meta.push(`<span>${esc(sess.space)}</span>`);
+        else meta.push(`<span class="sess-agent">${esc(sess.agent)}</span>`);
+        if (sess.wt) meta.push(`<span class="sess-wt">${ic("git-branch", 10)}<span>${esc(sess.wt)}</span></span>`);
+        if (sess.pinned) meta.push(ic("pin", 10));
+        const lead = opts.lead ?? (opts.flat ? leadFor(col, sess) : null);
+        const leadHTML = lead ? `<span class="av round" style="background:${lead.color}">${esc(lead.text)}</span>` : "";
+        return `
+          <div class="sess ${s.active === sess.id ? "is-active" : ""} ${sess.status === "unseen" ? "is-unread" : ""}" data-act="sess" data-id="${sess.id}">
+            <div class="sess-r1">${leadHTML}<span class="sess-title">${esc(sess.title)}</span>${pill(sess.status)}</div>
+            <div class="sess-r2">${meta.join("")}<span class="sess-time">${esc(sess.time)}</span></div>
+            ${sess.preview ? `<div class="sess-prev">${esc(sess.preview)}</div>` : ""}
+          </div>`;
+      }
+
+      function folderRow(col, folder, sessions) {
+        const s = st(col);
+        const open = filtering(s) || !s.collapsedFolder.has(folder.id);
+        const limited = !filtering(s) && !s.showAll.has(folder.id) && sessions.length > LIMIT;
+        const shown = limited ? sessions.slice(0, LIMIT) : sessions;
+        const icon = folder.avatar
+          ? `<span class="avwrap"><span class="av" style="background:${folder.color}">${esc(folder.avatar)}</span>${folder.live ? `<i class="livedot ${folder.live}"></i>` : ""}</span>`
+          : folder.stack
+            ? `<span class="stack">${folder.stack.map(([t, c]) => `<span class="av round" style="background:${c}">${esc(t)}</span>`).join("")}</span>`
+            : `<span class="folder-ic">${ic(open ? "folder-open" : "folder", 14)}</span>`;
+        const lead = folder.avatar || folder.stack ? ic("chevron-down", 11, "chev") : "";
+        const archived = folder.archived ?? [];
+        const archivedOpen = s.archivedFolders.has(folder.id);
+        return `
+          <div class="folder ${open ? "is-open" : ""} ${lead ? "" : "icon-lead"}">
+            <button class="folder-head" data-act="folder" data-id="${folder.id}">
+              ${lead}
+              ${icon}
+              <span class="folder-name">${esc(folder.name)}</span>
+              ${open && folder.sub ? `<span class="folder-sub ${folder.sub.startsWith("~") ? "path" : ""}">${esc(folder.sub)}</span>` : ""}
+              <span class="folder-count">${sessions.length}</span>
+              <span class="folder-acts">
+                <span class="mini" data-act="noop" title="在这里新建对话">${ic("plus", 12.5)}</span>
+                <span class="mini" data-act="noop" title="更多">${ic("ellipsis", 12.5)}</span>
+              </span>
+            </button>
+            ${
+              open
+                ? `<div class="folder-body">
+                    ${shown.map((x) => sessionRow(col, x)).join("")}
+                    ${limited ? `<button class="more" data-act="more" data-id="${folder.id}">${ic("chevron-down", 10)}还有 ${sessions.length - LIMIT} 条</button>` : ""}
+                    ${!limited && s.showAll.has(folder.id) && sessions.length > LIMIT ? `<button class="more" data-act="more" data-id="${folder.id}">${ic("chevron-down", 10, "chev is-open")}收起</button>` : ""}
+                    ${sessions.length === 0 && archived.length === 0 ? `<button class="more" data-act="noop">${ic("message-square-plus", 12.5)}开始新对话</button>` : ""}
+                    ${
+                      archived.length
+                        ? `<button class="more" data-act="archived" data-id="${folder.id}">${ic("chevron-down", 10, `chev ${archivedOpen ? "is-open" : ""}`)}${ic("archive", 11.5)}已归档<span class="tail">${archived.length}</span></button>
+                          ${archivedOpen ? archived.map((n) => `<div class="sess is-muted" data-act="noop"><div class="sess-r1">${ic("archive", 11)}<span class="sess-title">${esc(n)}</span></div></div>`).join("") : ""}`
+                        : ""
+                    }
+                  </div>`
+                : ""
+            }
+          </div>`;
+      }
+
+      function listHTML(col) {
+        const s = st(col);
+        const blocks = [];
+        let total = 0;
+        for (const sec of col.sections) {
+          const collapsed = !filtering(s) && s.collapsedSec.has(sec.key);
+          let body = "";
+          let count = 0;
+          if (sec.kind === "folders") {
+            const folders = sec.items
+              .map((f) => ({ f, list: pinnedFirst(f.sessions.filter((x) => matches(col, x))) }))
+              .filter((x) => !filtering(s) || x.list.length > 0);
+            count = folders.reduce((n, x) => n + x.list.length, 0);
+            body = folders.map((x) => folderRow(col, x.f, x.list)).join("");
+          } else {
+            const list = pinnedFirst(sec.sessions.filter((x) => matches(col, x)));
+            count = list.length;
+            body = list.map((x) => sessionRow(col, x, { flat: true })).join("");
+          }
+          total += count;
+          if (filtering(s) && count === 0) continue;
+          blocks.push(`
+            <div class="sec ${collapsed ? "" : "is-open"}">
+              <div class="sec-head" data-act="sec" data-id="${sec.key}">
+                ${ic("chevron-down", 11, "chev")}
+                <span class="sec-title">${esc(sec.title)}</span>
+                ${sec.sub ? `<span class="sec-sub">${esc(sec.sub)}</span>` : ""}
+                <span class="sec-count">${count}</span>
+                ${
+                  sec.kind === "folders"
+                    ? `<span class="sec-acts">
+                        <span class="mini" data-act="collapse-all" data-id="${sec.key}" title="全部收起">${ic("chevrons-down-up", 13)}</span>
+                        <span class="mini" data-act="noop" title="${esc(sec.add)}">${ic("plus", 13)}</span>
+                      </span>`
+                    : ""
+                }
+              </div>
+              ${collapsed ? "" : body}
+            </div>`);
+        }
+        if (filtering(s)) {
+          blocks.unshift(`<div class="filter-hint">${ic("search", 11)}<b>${total}</b> 个匹配会话<button class="ghost" style="margin-left:auto;height:22px" data-act="clear">清空筛选</button></div>`);
+        }
+        if (!blocks.length) {
+          return `<div class="empty">${ic("message-square", 20)}<div>没有匹配的会话</div><button class="ghost" data-act="clear">清空筛选</button></div>`;
+        }
+        return blocks.join("");
+      }
+
+      function tagsHTML(col) {
+        const s = st(col);
+        return s.tags
+          .map((t) => {
+            const dim = dimOf(col, t.key);
+            const text = dim.type === "dateRange" ? t.value.join(" ~ ") : t.value.map((v) => labelOf(dim, v)).join("、");
+            return `<span class="cs-tag" data-act="dim" data-key="${t.key}"><b>${esc(dim.label)}:</b><span>${esc(text)}</span><i data-act="untag" data-key="${t.key}">${ic("x", 9)}</i></span>`;
+          })
+          .join("");
+      }
+
+      function popupHTML(col) {
+        const s = st(col);
+        if (!s.searchOpen || !s.popup) return "";
+        if (!s.dim) {
+          const groups = [
+            ["筛选维度", col.dims.filter((d) => d.type !== "dateRange")],
+            ["时间", col.dims.filter((d) => d.type === "dateRange")],
+          ];
+          return `<div class="cs-popup">${groups
+            .map(([g, dims]) =>
+              dims.length
+                ? `<div class="cs-group">${g}</div>${dims
+                    .map((d) => {
+                      const has = s.tags.some((t) => t.key === d.key);
+                      const hint = d.type === "dateRange" ? "区间" : d.multiple ? "多选" : "单选";
+                      return `<button class="cs-item ${has ? "has-tag" : ""}" data-act="dim" data-key="${d.key}">${ic(d.type === "dateRange" ? "clock" : "sliders-horizontal", 13)}<span>${esc(d.label)}</span><span class="hint">${has ? "已选" : hint}</span></button>`;
+                    })
+                    .join("")}`
+                : "",
+            )
+            .join("")}</div>`;
+        }
+        const dim = dimOf(col, s.dim);
+        const tag = s.tags.find((t) => t.key === dim.key);
+        const head = `<button class="cs-back" data-act="back">${ic("chevron-left", 12)}<span>${esc(dim.label)}</span></button><div class="cs-sep"></div>`;
+        if (dim.type === "dateRange") {
+          const v = tag?.value ?? ["", ""];
+          return `<div class="cs-popup"><div class="cs-panel">${head}
+            <div class="cs-date"><input type="date" value="${v[0]}" data-date="0"><span>~</span><input type="date" value="${v[1]}" data-date="1"></div>
+            <div class="cs-group">原型里时间维度只演示标签，不参与过滤</div>
+          </div></div>`;
+        }
+        const picked = tag?.value ?? [];
+        return `<div class="cs-popup"><div class="cs-panel">${head}${dim.options
+          .map((o) => {
+            const [value, label] = Array.isArray(o) ? o : [o, o];
+            const on = picked.includes(value);
+            return `<button class="cs-opt" data-act="opt" data-key="${dim.key}" data-value="${esc(value)}"><span class="box ${on ? "on" : ""}">${on ? ic("check", 10) : ""}</span><span>${esc(label)}</span></button>`;
+          })
+          .join("")}</div></div>`;
+      }
+
+      function bellPopHTML(col) {
+        const s = st(col);
+        if (!s.bellOpen) return "";
+        return `<div class="pop right" data-act="stop">
+          <div class="pop-title">通知</div>
+          ${NOTIFS.map(
+            (n) => `<div class="ntf" data-act="notif">
+              <span class="ntf-ic ${n.kind}">${ic(n.icon, 13)}</span>
+              <span><div class="ntf-t">${esc(n.title)}</div><div class="ntf-s">${esc(n.sub)}</div></span>
+            </div>`,
+          ).join("")}
+          <div class="pop-div"></div>
+          <button class="pop-item" data-act="readall"><span class="tick"></span>全部标为已读</button>
+        </div>`;
+      }
+
+      function shellHTML(col) {
+        const s = st(col);
+        const modes = [["chat", "messages-circle", "普通对话"], ["bot", "bot", "AI Bot"], ["space", "atom", "协作空间"]];
+        return `
+          <div class="sb-titlebar">
+            <div class="modes">
+              ${modes.map(([m, i, label]) => `<button class="mode-btn ${col.mode === m ? "on" : ""}" title="${label}">${ic(i, 15.5)}</button>`).join("")}
+            </div>
+            <span class="vsep"></span>
+            <button class="mode-btn" title="收起侧栏">${ic("panel-left-close", 15.5)}</button>
+          </div>
+
+          <div class="sb-primary">
+            <button class="primary">${ic(col.primary.icon, 14)}<span>${esc(col.primary.label)}</span>${col.primary.kbd ? `<span class="kbd">${col.primary.kbd}</span>` : ic("plus", 13, "")}</button>
+          </div>
+
+          <div class="toolbar">
+            <span class="spacer"></span>
+            <button class="tb ${s.searchOpen ? "on" : ""}" data-act="search" title="搜索 (⌘K)">${ic("search", 15)}</button>
+            <button class="tb ${s.bellOpen ? "on" : ""}" data-act="bell" title="通知">${ic("bell", 15)}${s.unread ? `<span class="badge">${s.unread}</span>` : ""}</button>
+            <button class="tb ${s.archivedOpen ? "on" : ""}" data-act="archived-all" title="归档">${ic("archive", 15)}<span class="badge soft" style="top:4px;right:3px">7</span></button>
+            ${bellPopHTML(col)}
+          </div>
+
+          <div class="cs ${s.searchOpen ? "is-open" : ""}" ${s.searchOpen ? "" : 'style="display:none"'}>
+            <div class="cs-selector">
+              <span class="cs-prefix">${ic("search", 13.5)}</span>
+              <span class="cs-tags">${tagsHTML(col)}</span>
+              <input class="cs-input" data-input="kw" value="${esc(s.kw)}" placeholder="${filtering(s) ? "" : "搜索或添加筛选条件…"}" />
+              <span class="cs-suffix">${s.kw || s.tags.length ? `<i class="mini" data-act="clear" style="width:16px;height:16px">${ic("x", 10)}</i>` : `<span class="kbd" style="margin-left:0">⌘K</span>`}</span>
+            </div>
+            ${popupHTML(col)}
+          </div>
+
+          <div class="sb-scroll">${listHTML(col)}</div>
+
+          <div class="sb-foot">
+            <span class="host"><i class="dot"></i>本机</span>
+            <span class="foot-sp"></span>
+            <button class="tb" title="设置">${ic("settings", 15)}</button>
+            <button class="tb" title="切换主题" data-act="theme">${ic(document.documentElement.dataset.theme === "dark" ? "sun" : "moon", 15)}</button>
+          </div>`;
+      }
+
+      /* ---------------- render + events ---------------- */
+      const stage = document.getElementById("stage");
+      const roots = new Map();
+      for (const col of COLUMNS) {
+        const wrap = document.createElement("div");
+        wrap.className = "col";
+        wrap.innerHTML = `<h2>${esc(col.title)} <span>· ${esc(col.sections.map((s) => s.title).join(" / "))}</span></h2><div class="win"><div class="lights"><i></i><i></i><i></i></div><div class="sb"></div></div>`;
+        stage.appendChild(wrap);
+        const root = wrap.querySelector(".sb");
+        roots.set(col.mode, root);
+        root.innerHTML = shellHTML(col);
+
+        const refreshList = () => {
+          const input = root.querySelector('[data-input="kw"]');
+          const focused = document.activeElement === input;
+          const pos = input?.selectionStart ?? 0;
+          root.querySelector(".sb-scroll").innerHTML = listHTML(col);
+          root.querySelector(".cs-tags").innerHTML = tagsHTML(col);
+          root.querySelector(".cs-suffix").innerHTML =
+            st(col).kw || st(col).tags.length
+              ? `<i class="mini" data-act="clear" style="width:16px;height:16px">${ic("x", 10)}</i>`
+              : `<span class="kbd" style="margin-left:0">⌘K</span>`;
+          if (focused) {
+            const next = root.querySelector('[data-input="kw"]');
+            next?.focus();
+            next?.setSelectionRange(pos, pos);
+          }
+        };
+        const refreshSearch = () => {
+          root.querySelector(".cs-tags").innerHTML = tagsHTML(col);
+          const holder = root.querySelector(".cs");
+          holder.querySelector(".cs-popup")?.remove();
+          holder.insertAdjacentHTML("beforeend", popupHTML(col));
+          refreshList();
+        };
+
+        root.addEventListener("input", (e) => {
+          if (e.target.dataset.input === "kw") {
+            st(col).kw = e.target.value;
+            refreshList();
+          } else if (e.target.dataset.date !== undefined) {
+            const s = st(col);
+            const tag = s.tags.find((t) => t.key === "time") ?? { key: "time", value: ["", ""] };
+            tag.value[Number(e.target.dataset.date)] = e.target.value;
+            if (!s.tags.some((t) => t.key === "time")) s.tags.push(tag);
+            refreshSearch();
+          }
+        });
+
+        root.addEventListener("click", (e) => {
+          const el = e.target.closest("[data-act]");
+          const s = st(col);
+          if (!el) {
+            const inSearch = Boolean(e.target.closest(".cs"));
+            if (s.searchOpen && (inSearch !== s.popup || s.dim)) {
+              s.popup = inSearch;
+              if (!inSearch) s.dim = null;
+              refreshSearch();
+            }
+            return;
+          }
+          const act = el.dataset.act;
+          if (act === "stop") return;
+          e.stopPropagation();
+          if (act === "search") {
+            s.searchOpen = !s.searchOpen;
+            s.popup = s.searchOpen;
+            s.bellOpen = false;
+            root.innerHTML = shellHTML(col);
+            if (s.searchOpen) root.querySelector('[data-input="kw"]')?.focus();
+          } else if (act === "bell") {
+            s.bellOpen = !s.bellOpen;
+            root.innerHTML = shellHTML(col);
+          } else if (act === "readall") {
+            s.unread = 0;
+            s.bellOpen = false;
+            root.innerHTML = shellHTML(col);
+          } else if (act === "notif") {
+            s.unread = Math.max(0, s.unread - 1);
+            s.bellOpen = false;
+            root.innerHTML = shellHTML(col);
+          } else if (act === "sec") {
+            s.collapsedSec.has(el.dataset.id) ? s.collapsedSec.delete(el.dataset.id) : s.collapsedSec.add(el.dataset.id);
+            refreshList();
+          } else if (act === "collapse-all") {
+            const sec = col.sections.find((x) => x.key === el.dataset.id);
+            const anyOpen = sec.items.some((f) => !s.collapsedFolder.has(f.id));
+            for (const f of sec.items) anyOpen ? s.collapsedFolder.add(f.id) : s.collapsedFolder.delete(f.id);
+            s.collapsedSec.delete(sec.key);
+            refreshList();
+          } else if (act === "folder") {
+            s.collapsedFolder.has(el.dataset.id) ? s.collapsedFolder.delete(el.dataset.id) : s.collapsedFolder.add(el.dataset.id);
+            refreshList();
+          } else if (act === "more") {
+            s.showAll.has(el.dataset.id) ? s.showAll.delete(el.dataset.id) : s.showAll.add(el.dataset.id);
+            refreshList();
+          } else if (act === "archived") {
+            s.archivedFolders.has(el.dataset.id) ? s.archivedFolders.delete(el.dataset.id) : s.archivedFolders.add(el.dataset.id);
+            refreshList();
+          } else if (act === "archived-all") {
+            s.archivedOpen = !s.archivedOpen;
+            root.innerHTML = shellHTML(col);
+          } else if (act === "sess") {
+            s.active = el.dataset.id;
+            refreshList();
+          } else if (act === "dim") {
+            s.dim = el.dataset.key;
+            s.searchOpen = true;
+            s.popup = true;
+            refreshSearch();
+          } else if (act === "back") {
+            s.dim = null;
+            refreshSearch();
+          } else if (act === "opt") {
+            const key = el.dataset.key;
+            const value = el.dataset.value;
+            let tag = s.tags.find((t) => t.key === key);
+            if (!tag) {
+              tag = { key, value: [] };
+              s.tags.push(tag);
+            }
+            tag.value = tag.value.includes(value) ? tag.value.filter((v) => v !== value) : [...tag.value, value];
+            if (!tag.value.length) s.tags = s.tags.filter((t) => t !== tag);
+            refreshSearch();
+          } else if (act === "untag") {
+            s.tags = s.tags.filter((t) => t.key !== el.dataset.key);
+            refreshSearch();
+          } else if (act === "clear") {
+            s.kw = "";
+            s.tags = [];
+            s.dim = null;
+            refreshSearch();
+            root.querySelector('[data-input="kw"]')?.focus();
+          } else if (act === "theme") {
+            toggleTheme();
+          }
+        });
+      }
+
+      function toggleTheme() {
+        const html = document.documentElement;
+        html.dataset.theme = html.dataset.theme === "dark" ? "light" : "dark";
+        for (const col of COLUMNS) roots.get(col.mode).innerHTML = shellHTML(col);
+      }
+      document.getElementById("theme").addEventListener("click", toggleTheme);
+      document.addEventListener("keydown", (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+          e.preventDefault();
+          const col = COLUMNS[0];
+          const s = st(col);
+          s.searchOpen = true;
+          s.popup = true;
+          roots.get(col.mode).innerHTML = shellHTML(col);
+          roots.get(col.mode).querySelector('[data-input="kw"]')?.focus();
+        }
+      });
+    </script>
+  </body>
+</html>
