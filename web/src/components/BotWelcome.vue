@@ -76,8 +76,8 @@ async function chatWith(botId: string) {
       </div>
     </header>
 
-    <div class="flex-1 min-h-0 overflow-y-auto flex items-center justify-center px-4 sm:px-6 pb-12">
-      <div class="max-w-[520px] w-full flex flex-col items-center gap-7 -mt-6 animate-xc-bubble-in">
+    <div class="flex-1 min-h-0 overflow-y-auto flex px-4 sm:px-6 pb-12">
+      <div class="m-auto max-w-[520px] w-full flex flex-col items-center gap-7 animate-xc-bubble-in">
         <!-- Centered Hero with Fixed Dot Mascot Deck -->
         <div class="flex flex-col items-center text-center gap-3">
           <div
