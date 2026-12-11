@@ -24,6 +24,8 @@ type Settings struct {
 	RecentDirs          []string                 `json:"recentDirs"`
 	PinnedProjects      []string                 `json:"pinnedProjects,omitempty"` // project folders pinned to the top of the sidebar
 	HiddenProjects      []string                 `json:"hiddenProjects,omitempty"` // project folders removed from the sidebar; their chats fall back to 最近
+	ProjectSort         string                   `json:"projectSort,omitempty"`    // recent | manual; how project folders order in the sidebar
+	ProjectOrder        []string                 `json:"projectOrder,omitempty"`   // manual order of project folders in the sidebar
 	NodePath            string                   `json:"nodePath,omitempty"`
 	Agents              map[string]AgentOverride `json:"agents"`
 	CustomAgents        []CustomAgent            `json:"customAgents"`

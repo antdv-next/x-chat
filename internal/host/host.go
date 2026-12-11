@@ -618,6 +618,34 @@ func prependRecentDir(existing []string, dir string) []string {
 	return normalizeRecentDirs(append([]string{dir}, existing...))
 }
 
+// maxProjectOrder bounds the manual project folder order. Only folders that
+// still have chats show up in the sidebar, so the cap can be generous.
+const maxProjectOrder = 200
+
+func normalizeProjectOrder(dirs []string) []string {
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		d = normalizeRecentDir(d)
+		if d == "" {
+			continue
+		}
+		seen := false
+		for _, kept := range out {
+			if kept == d {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			out = append(out, d)
+		}
+	}
+	if len(out) > maxProjectOrder {
+		out = out[:maxProjectOrder]
+	}
+	return out
+}
+
 // connect makes sure the conversation has a live agent session.
 func (h *Host) connect(ctx context.Context, id string) (LiveState, error) {
 	m, ok := h.store.meta(id)

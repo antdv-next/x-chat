@@ -472,6 +472,8 @@ func TestProjectFolderPrefsPersist(t *testing.T) {
 	s := h.settings
 	s.PinnedProjects = []string{"/repo/a/", "", "/repo/b"}
 	s.HiddenProjects = []string{"/repo/old", "/repo/old"}
+	s.ProjectSort = "manual"
+	s.ProjectOrder = []string{"/repo/b/", "/repo/a", "/repo/b", ""}
 	saved, err := api.SaveSettings(s)
 	if err != nil {
 		t.Fatal(err)
@@ -482,6 +484,12 @@ func TestProjectFolderPrefsPersist(t *testing.T) {
 	if got, want := strings.Join(saved.HiddenProjects, ","), "/repo/old"; got != want {
 		t.Fatalf("HiddenProjects = %q, want %q", got, want)
 	}
+	if saved.ProjectSort != "manual" {
+		t.Fatalf("ProjectSort = %q, want manual", saved.ProjectSort)
+	}
+	if got, want := strings.Join(saved.ProjectOrder, ","), "/repo/b,/repo/a"; got != want {
+		t.Fatalf("ProjectOrder = %q, want %q", got, want)
+	}
 
 	reloaded := loadSettings(dir)
 	if got, want := strings.Join(reloaded.PinnedProjects, ","), "/repo/a,/repo/b"; got != want {
@@ -489,6 +497,21 @@ func TestProjectFolderPrefsPersist(t *testing.T) {
 	}
 	if got, want := strings.Join(reloaded.HiddenProjects, ","), "/repo/old"; got != want {
 		t.Fatalf("reloaded HiddenProjects = %q, want %q", got, want)
+	}
+	if reloaded.ProjectSort != "manual" {
+		t.Fatalf("reloaded ProjectSort = %q, want manual", reloaded.ProjectSort)
+	}
+	if got, want := strings.Join(reloaded.ProjectOrder, ","), "/repo/b,/repo/a"; got != want {
+		t.Fatalf("reloaded ProjectOrder = %q, want %q", got, want)
+	}
+
+	reloaded.ProjectSort = "bogus"
+	normalized, err := api.SaveSettings(reloaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if normalized.ProjectSort != "recent" {
+		t.Fatalf("invalid ProjectSort normalized to %q, want recent", normalized.ProjectSort)
 	}
 }
 

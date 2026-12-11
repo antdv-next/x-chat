@@ -12,6 +12,7 @@ import {
 } from "@antdv-next/icons";
 import { Button, Checkbox, Dropdown, Empty, Input, Modal, Popover, Tooltip, message } from "antdv-next";
 import { Icon, addCollection, type IconifyJSON } from "@iconify/vue";
+import { useDraggable } from "vue-draggable-plus";
 import rawLucide from "virtual:iconify-lucide";
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { inApp } from "../api";
@@ -39,12 +40,14 @@ import {
   remove,
   removeWorktree,
   rename,
+  reorderProjectDirs,
   saveSettings,
   select,
   selectSpace,
   selectSpaceSession,
   setArchived,
   setNavMode,
+  setProjectSort,
   setUserAvatar,
   sortedMetas,
   sortedSpaces,
@@ -52,11 +55,13 @@ import {
   store,
   switchToRemoteHost,
   type NavMode,
+  type ProjectSort,
 } from "../store";
 import { stateForLiveStatus } from "../botAvatar";
 import type { Meta, Space, SpaceSession } from "../types";
 import BotAvatar from "./BotAvatar.vue";
 import CommandMenu, { type CommandMenuItem } from "./CommandMenu.vue";
+import ForkIcon from "./ForkIcon.vue";
 import ProjectDialog from "./ProjectDialog.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import RemoteHostSwitcher from "./RemoteHostSwitcher.vue";
@@ -556,6 +561,16 @@ const hiddenProjects = computed(
   () => new Set((store.settings?.hiddenProjects ?? []).map(normalizeProjectPath)),
 );
 
+const projectSort = computed<ProjectSort>(() => (store.settings?.projectSort === "manual" ? "manual" : "recent"));
+const projectOrderRank = computed(() => {
+  const rank = new Map<string, number>();
+  for (const [i, key] of (store.settings?.projectOrder ?? []).entries()) {
+    const clean = normalizeProjectPath(key);
+    if (clean && !rank.has(clean)) rank.set(clean, i);
+  }
+  return rank;
+});
+
 // A removed folder keeps its chats reachable: they fall back to the 最近 section.
 function projectBucketKeyOf(m: Meta): string {
   const key = projectKeyOf(m);
@@ -583,8 +598,17 @@ const projectBuckets = computed(() => {
 const projectGroupKeys = computed(() => {
   if (!isProjectMode.value) return [];
   const latest = (list: Meta[]) => list.reduce((n, m) => Math.max(n, m.updatedAt), -1);
-  return [...projectBuckets.value.entries()]
-    .filter(([key]) => key !== NO_PROJECT_KEY)
+  const entries = [...projectBuckets.value.entries()].filter(([key]) => key !== NO_PROJECT_KEY);
+  if (projectSort.value === "manual") {
+    // Manual order wins over activity. Folders the user has not dragged yet
+    // (new ones) queue up at the end in name order so the list stays stable.
+    const rank = projectOrderRank.value;
+    const rankOf = (key: string) => rank.get(key) ?? Number.MAX_SAFE_INTEGER;
+    return entries
+      .sort((a, b) => rankOf(a[0]) - rankOf(b[0]) || a[0].localeCompare(b[0]))
+      .map(([key]) => key);
+  }
+  return entries
     .sort(
       (a, b) =>
         Number(pinnedProjects.value.has(b[0])) - Number(pinnedProjects.value.has(a[0])) ||
@@ -675,71 +699,195 @@ async function removeProjectFolder(group: string, displayName: string) {
   }
 }
 
+// Sidebar display settings: grouping and how project folders sort. It lives in
+// the toolbar because 合并显示 removes the 项目 section this menu controls.
+const projectViewOpen = ref(false);
+
+const projectViewMenu = computed(() => {
+  const leaf = (key: string, icon: `lucide:${string}`, label: string, checked: boolean) => ({
+    key,
+    label: h("span", { class: "menu-item" }, [
+      h("span", { class: "menu-icon" }, [lucideIcon(icon, 13)]),
+      label,
+      checked ? h("span", { class: "menu-check" }, [lucideIcon("lucide:check", 12)]) : null,
+    ]),
+  });
+  const parent = (key: string, icon: `lucide:${string}`, label: string, children: unknown[]) => ({
+    key,
+    label: h("span", { class: "menu-item" }, [
+      h("span", { class: "menu-icon" }, [lucideIcon(icon, 13)]),
+      label,
+    ]),
+    children,
+  });
+  return {
+    items: [
+      parent("layout", "lucide:folder", "整理侧边栏", [
+        leaf("group-project", "lucide:folder", "分项目显示", groupMode.value === "project"),
+        leaf("group-time", "lucide:list", "合并显示", groupMode.value === "time"),
+      ]),
+      parent("sort", "lucide:arrow-up-down", "聊天排序方式", [
+        leaf("sort-recent", "lucide:clock", "最近更新", projectSort.value === "recent"),
+        leaf("sort-manual", "lucide:grip-vertical", "手动排序", projectSort.value === "manual"),
+      ]),
+    ],
+    onClick: ({ key }: { key: string }) => {
+      // Choosing inside a submenu does not close the parent dropdown, so the
+      // next click on the trigger would only cancel the stale open state.
+      projectViewOpen.value = false;
+      if (key === "group-project") void chooseGroupMode("project");
+      else if (key === "group-time") void chooseGroupMode("time");
+      else if (key === "sort-recent") void chooseProjectSort("recent");
+      else if (key === "sort-manual") void chooseProjectSort("manual");
+    },
+  };
+});
+
+async function chooseGroupMode(mode: "time" | "project") {
+  if (mode === groupMode.value) return;
+  try {
+    await saveSettings({ conversationGroupBy: mode });
+    message.success(
+      mode === "project" ? "已切换为分项目显示" : "已切换为合并显示，可在 设置 › 通用 切回",
+    );
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function chooseProjectSort(next: ProjectSort) {
+  if (next === projectSort.value) return;
+  try {
+    // Seed from what is on screen, but only when the folders are visible.
+    const order = next === "manual" && projectGroupKeys.value.length ? projectGroupKeys.value : undefined;
+    await setProjectSort(next, order);
+    message.success(next === "manual" ? "已切换为手动排序，拖动文件夹调整顺序" : "已切换为最近更新排序");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+// Manual project sorting is handled by Sortable (via vue-draggable-plus): it
+// gives a real drag preview and drop animation, and keeps the whole folder
+// group (head + chats) together.
+const projectConvsRef = ref<{ nativeElement?: HTMLElement } | null>(null);
+const projectListEl = computed(() => projectConvsRef.value?.nativeElement ?? null);
+
+const projectDrag = useDraggable<unknown>(projectListEl, {
+  immediate: false,
+  animation: 160,
+  draggable: "li",
+  handle: ".xc-folder-head",
+  // The head's own buttons must stay clickable instead of starting a drag.
+  filter: ".xc-folder-acts",
+  forceFallback: true,
+  fallbackOnBody: true,
+  fallbackClass: "xc-folder-drag-ghost",
+  ghostClass: "xc-folder-drop-slot",
+  onUpdate: (evt) => moveProjectFolder(evt.oldIndex ?? -1, evt.newIndex ?? -1),
+});
+
+watch(
+  [projectSort, projectListEl],
+  ([sort, el]) => {
+    if (sort !== "manual" || !el) {
+      projectDrag.destroy();
+      return;
+    }
+    projectDrag.start(el);
+  },
+  { immediate: true, flush: "post" },
+);
+
+function moveProjectFolder(from: number, to: number) {
+  const keys = [...projectGroupKeys.value];
+  if (from < 0 || to < 0 || from === to || from >= keys.length || to >= keys.length) return;
+  const [moved] = keys.splice(from, 1);
+  if (!moved) return;
+  keys.splice(to, 0, moved);
+  void persistProjectOrder(keys);
+}
+
+async function persistProjectOrder(keys: string[]) {
+  try {
+    await reorderProjectDirs(keys);
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
 function renderProjectGroupLabel(group: string) {
   const open = !collapsedProjects.value.has(group);
   const displayName = projectMetaInfo.value.labelByKey.get(group) ?? shortDir(group);
   const canAdd = !selecting.value;
   const pinned = isProjectPinned(group);
 
-  return h("div", { class: ["xc-folder-head", { "is-open": open }], title: formatDisplayPath(group) }, [
-    lucideIcon(open ? "lucide:folder-open" : "lucide:folder", 14, "xc-folder-ic"),
-    h("span", { class: "xc-folder-name" }, displayName),
-    pinned ? lucideIcon("lucide:pin", 10, "xc-folder-pin") : null,
-    canAdd
-      ? h("span", { class: ["xc-folder-acts", { "is-open": openProjectMenuKey.value === group }] }, [
-          h(
-            Tooltip,
-            { title: `在 ${displayName} 中新建对话`, mouseEnterDelay: 0.35 },
-            {
-              default: () =>
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "xc-conv-mini-btn",
-                    "aria-label": `在 ${displayName} 中新建对话`,
-                    onClick: (e: MouseEvent) => {
-                      e.stopPropagation();
-                      e.preventDefault();
-                      startNewInProject(group);
+  return h(
+    "div",
+    {
+      class: ["xc-folder-head", { "is-open": open }],
+      title: formatDisplayPath(group),
+    },
+    [
+      lucideIcon(open ? "lucide:folder-open" : "lucide:folder", 14, "xc-folder-ic"),
+      h("span", { class: "xc-folder-name" }, displayName),
+      pinned ? lucideIcon("lucide:pin", 10, "xc-folder-pin") : null,
+      canAdd
+        ? h("span", { class: ["xc-folder-acts", { "is-open": openProjectMenuKey.value === group }] }, [
+            h(
+              Tooltip,
+              { title: `在 ${displayName} 中新建对话`, mouseEnterDelay: 0.35 },
+              {
+                default: () =>
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "xc-conv-mini-btn",
+                      "aria-label": `在 ${displayName} 中新建对话`,
+                      onClick: (e: MouseEvent) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        startNewInProject(group);
+                      },
                     },
-                  },
-                  [lucideIcon("lucide:plus", 12.5)],
-                ),
-            },
-          ),
-          h(
-            Dropdown,
-            {
-              menu: projectMenuFor(group, displayName),
-              trigger: ["click"],
-              placement: "bottomRight",
-              destroyOnHidden: true,
-              onOpenChange: (next: boolean) => {
-                if (next) openProjectMenuKey.value = group;
-                else if (openProjectMenuKey.value === group) openProjectMenuKey.value = null;
+                    [lucideIcon("lucide:plus", 12.5)],
+                  ),
               },
-            },
-            {
-              default: () =>
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    class: "xc-conv-mini-btn",
-                    "aria-label": `管理 ${displayName}`,
-                    onClick: (e: MouseEvent) => {
-                      e.stopPropagation();
-                      e.preventDefault();
+            ),
+            h(
+              Dropdown,
+              {
+                menu: projectMenuFor(group, displayName),
+                trigger: ["click"],
+                placement: "bottomRight",
+                destroyOnHidden: true,
+                onOpenChange: (next: boolean) => {
+                  if (next) openProjectMenuKey.value = group;
+                  else if (openProjectMenuKey.value === group) openProjectMenuKey.value = null;
+                },
+              },
+              {
+                default: () =>
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      class: "xc-conv-mini-btn",
+                      "aria-label": `管理 ${displayName}`,
+                      onClick: (e: MouseEvent) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                      },
                     },
-                  },
-                  [lucideIcon("lucide:ellipsis", 12.5)],
-                ),
-            },
-          ),
-        ])
-      : null,
-  ]);
+                    [lucideIcon("lucide:ellipsis", 12.5)],
+                  ),
+              },
+            ),
+          ])
+        : null,
+    ],
+  );
 }
 
 function renderTimeGroupLabel(group: string) {
@@ -1109,10 +1257,10 @@ function renderConvRow(item: ConversationItemType) {
           )
         : h(ProviderIcon, { id: m.agentId, name: m.agentName, size: 13, class: "conv-logo" }),
       m.pinned ? lucideIcon("lucide:pin", 11, "conv-pin") : null,
-      h("span", { class: "conv-title" }, [
-        m.forkedFrom ? h("span", { class: "conv-fork-mark" }, "分叉 · ") : null,
-        m.title || "新对话",
-      ]),
+      m.forkedFrom
+        ? h("span", { class: "conv-fork-mark", title: "分叉自另一个对话", "aria-label": "分叉" }, [h(ForkIcon, { size: 11 })])
+        : null,
+      h("span", { class: "conv-title" }, m.title || "新对话"),
       statusNodeFor(m),
       h("span", { class: "conv-time mono" }, ago(m.updatedAt)),
     ],
@@ -2346,7 +2494,11 @@ watch(
       >
         <template v-if="isProjectMode && items.length">
           <div class="xc-sec" :class="{ 'is-collapsed-sec': isSectionCollapsed('projects') }">
-            <div class="xc-sec-head is-projects is-sticky" @click="toggleSection('projects')">
+            <div
+              class="xc-sec-head is-projects is-sticky"
+              :class="{ 'is-acts-open': projectViewOpen }"
+              @click="toggleSection('projects')"
+            >
               <Icon
                 icon="lucide:chevron-down"
                 :width="11"
@@ -2356,7 +2508,7 @@ watch(
               />
               <span class="xc-sec-title">项目</span>
               <span class="xc-sec-count">{{ projectSectionCount }}</span>
-              <span class="xc-sec-acts" @click.stop>
+              <span class="xc-sec-acts" :class="{ 'is-open': projectViewOpen }" @click.stop>
                 <Tooltip title="全部收起" :mouse-enter-delay="0.3">
                   <Button type="text" size="small" class="xc-conv-mini" aria-label="全部收起" @click="collapseAllProjects">
                     <Icon icon="lucide:chevrons-up" :width="13" :height="13" />
@@ -2367,19 +2519,33 @@ watch(
                     <Icon icon="lucide:plus" :width="13" :height="13" />
                   </Button>
                 </Tooltip>
+                <Dropdown
+                  v-model:open="projectViewOpen"
+                  :menu="projectViewMenu"
+                  :trigger="['click']"
+                  placement="bottomRight"
+                  :destroy-on-hidden="true"
+                >
+                  <Tooltip title="整理侧边栏" :mouse-enter-delay="0.3">
+                    <Button type="text" size="small" class="xc-conv-mini" aria-label="整理侧边栏">
+                      <Icon icon="lucide:sliders-horizontal" :width="13" :height="13" />
+                    </Button>
+                  </Tooltip>
+                </Dropdown>
               </span>
             </div>
             <div class="xc-collapse" :class="{ 'is-open': !isSectionCollapsed('projects') }">
               <div class="xc-collapse-inner">
                 <Conversations
                   v-if="projectSectionItems.length"
+                  ref="projectConvsRef"
                   :items="projectSectionItems"
                   :active-key="selecting ? undefined : (store.activeId ?? undefined)"
                   :label-render="chatLabelRender"
                   :menu="selecting ? undefined : menuFor"
                   :groupable="groupableConfig"
                   class="xc-convs xc-chat-convs is-project-mode is-sticky-groups"
-                  :class="{ 'is-selecting': selecting }"
+                  :class="{ 'is-selecting': selecting, 'is-manual-sort': projectSort === 'manual' }"
                   @active-change="onConvActiveChange"
                 />
                 <div v-else class="xc-sec-empty">还没有关联目录的对话</div>

@@ -2,7 +2,7 @@
 import { Actions, ActionsCopy, Bubble, BubbleDivider, FileCard } from "@antdv-next/x";
 import { ThinkingOrb } from "@antdv-next/x-pro";
 import type { ItemType as ActionItemType } from "@antdv-next/x";
-import { ForkOutlined, ReloadOutlined, WarningOutlined } from "@antdv-next/icons";
+import { ReloadOutlined, WarningOutlined } from "@antdv-next/icons";
 import { Image } from "antdv-next";
 import { computed, h, ref } from "vue";
 import { parseInjectedPrompt } from "../promptContext";
@@ -13,6 +13,7 @@ import { answerText, splitSkillPrefix, userText, type Segment, type Turn } from 
 import { extractTurnDiffs } from "../turnDiffs";
 import type { Block, PlanEntry } from "../types";
 import BotAvatar from "./BotAvatar.vue";
+import ForkIcon from "./ForkIcon.vue";
 import PlanCard from "./PlanCard.vue";
 import ProviderIcon from "./ProviderIcon.vue";
 import TaskDurationDivider, { type TaskRunStatus } from "./TaskDurationDivider.vue";
@@ -345,7 +346,7 @@ const actionItems = computed<ActionItemType[]>(() => {
     items.push({
       key: "fork",
       label: "分叉",
-      icon: h(ForkOutlined),
+      icon: h(ForkIcon),
       onItemClick: () => emit("fork", props.turn.id),
     });
   }

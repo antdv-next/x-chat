@@ -477,6 +477,10 @@ export interface Settings {
   pinnedProjects?: string[];
   /** project folders removed from the sidebar; their chats fall back to 最近 */
   hiddenProjects?: string[];
+  /** recent | manual; how project folders order in the sidebar */
+  projectSort?: string;
+  /** manual order of project folders in the sidebar */
+  projectOrder?: string[];
   nodePath?: string;
   agents: Record<string, AgentOverride>;
   customAgents: CustomAgent[];

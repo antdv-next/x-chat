@@ -2237,7 +2237,14 @@ export function pinProjectDir(dir: string, pinned: boolean): Promise<void> {
   return queueProjectWrite(async () => {
     if (!store.settings) return;
     const rest = (store.settings.pinnedProjects ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
-    await saveSettings({ pinnedProjects: pinned ? [clean, ...rest] : rest });
+    const patch: Partial<Settings> = { pinnedProjects: pinned ? [clean, ...rest] : rest };
+    // Manual order is authoritative there, so pinning has to move the folder
+    // to the front of the stored order as well.
+    if (pinned && store.settings.projectSort === "manual") {
+      const order = (store.settings.projectOrder ?? []).map(normalizeProjectDir).filter((d) => d && d !== clean);
+      patch.projectOrder = [clean, ...order];
+    }
+    await saveSettings(patch);
   });
 }
 
@@ -2252,6 +2259,31 @@ export function hideProjectDir(dir: string): Promise<void> {
       hiddenProjects: [clean, ...drop(store.settings.hiddenProjects)],
       recentDirs: drop(store.settings.recentDirs),
       pinnedProjects: drop(store.settings.pinnedProjects),
+      projectOrder: drop(store.settings.projectOrder),
     });
+  });
+}
+
+export type ProjectSort = "recent" | "manual";
+
+// Switching to manual seeds the stored order with the order on screen, so the
+// folders do not jump the moment the mode changes.
+export function setProjectSort(sort: ProjectSort, order?: string[]): Promise<void> {
+  return queueProjectWrite(async () => {
+    if (!store.settings) return;
+    const patch: Partial<Settings> = { projectSort: sort };
+    if (sort === "manual" && order) {
+      patch.projectOrder = order.map(normalizeProjectDir).filter((d) => Boolean(d));
+    }
+    await saveSettings(patch);
+  });
+}
+
+export function reorderProjectDirs(keys: string[]): Promise<void> {
+  const clean = keys.map(normalizeProjectDir).filter((d) => Boolean(d));
+  if (clean.length === 0) return Promise.resolve();
+  return queueProjectWrite(async () => {
+    if (!store.settings) return;
+    await saveSettings({ projectOrder: clean });
   });
 }

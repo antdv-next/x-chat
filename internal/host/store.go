@@ -809,6 +809,7 @@ func loadSettings(dir string) Settings {
 		ThemeBackground:     "acrylic",
 		ConversationGroupBy: "time",
 		FileViewerMode:      "docked",
+		ProjectSort:         "recent",
 		SendKey:             "modEnter",
 		NotifyNeedYou:       true,
 		NotifyTurnDone:      true,
@@ -842,6 +843,10 @@ func loadSettings(dir string) Settings {
 	if s.FileViewerMode != "floating" {
 		s.FileViewerMode = "docked"
 	}
+	if s.ProjectSort != "manual" {
+		s.ProjectSort = "recent"
+	}
+	s.ProjectOrder = normalizeProjectOrder(s.ProjectOrder)
 	if s.SendKey == "" {
 		s.SendKey = "modEnter"
 	}

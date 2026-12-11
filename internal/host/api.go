@@ -619,6 +619,10 @@ func (a *API) SaveSettings(s Settings) (Settings, error) {
 	s.RecentDirs = normalizeRecentDirs(s.RecentDirs)
 	s.PinnedProjects = normalizeRecentDirs(s.PinnedProjects)
 	s.HiddenProjects = normalizeRecentDirs(s.HiddenProjects)
+	s.ProjectOrder = normalizeProjectOrder(s.ProjectOrder)
+	if s.ProjectSort != "manual" {
+		s.ProjectSort = "recent"
+	}
 	if s.ConversationGroupBy != "project" {
 		s.ConversationGroupBy = "time"
 	}

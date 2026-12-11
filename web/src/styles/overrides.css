@@ -853,8 +853,9 @@
   min-width: 0;
 }
 .xc-convs .conv-fork-mark {
+  flex: none;
+  display: inline-flex;
   color: var(--text-3);
-  font-weight: 500;
 }
 .xc-convs .conv-time {
   flex-shrink: 0;
@@ -1006,10 +1007,7 @@
 }
 .xc-chat-convs .conv-pin {
   flex: none;
-  color: var(--warn);
-}
-.xc-chat-convs .conv-pin path {
-  fill: currentColor;
+  color: var(--text-3);
 }
 .xc-chat-convs .st-pill {
   height: 15px;
@@ -1084,6 +1082,45 @@
   color: var(--text-2);
   line-height: normal;
   transition: background-color 0.14s var(--ease);
+}
+/* Manual project sorting: Sortable (vue-draggable-plus) drags the folder group
+   by its head; the ghost is the row left in place, the fallback follows the
+   cursor. */
+.xc-convs.is-manual-sort .xc-folder-head {
+  cursor: grab;
+}
+.xc-convs.is-manual-sort .xc-folder-head:active {
+  cursor: grabbing;
+}
+.xc-folder-drop-slot {
+  opacity: 0.3;
+}
+/* The preview follows the cursor as the folder pill alone; the group it stands
+   for stays in place as the drop slot. It lives in <body>, so none of the
+   `.xc-convs` rules reach it — reset the list defaults it would fall back to. */
+.xc-folder-drag-ghost {
+  list-style: none;
+  height: auto !important;
+  margin: 0;
+  padding: 0;
+  border-radius: 8px;
+  background: var(--surface-strong);
+  box-shadow: var(--shadow-pop);
+}
+.xc-folder-drag-ghost li {
+  list-style: none;
+}
+.xc-folder-drag-ghost .antd-conversations-group-title {
+  padding: 0 !important;
+  margin: 0 !important;
+}
+/* antdx puts the collapse chevron next to the label; the sidebar hides it, the
+   preview in <body> would not. */
+.xc-folder-drag-ghost .antd-conversations-group-collapse-trigger {
+  display: none;
+}
+.xc-folder-drag-ghost .antd-conversations-group-collapsible-list {
+  display: none;
 }
 /* Project folder heads pin right below the 项目 section head while their group
    scrolls; the pill only turns into glass once it is actually pinned. The antdx
@@ -1339,6 +1376,14 @@
 .xc-sec-head:hover .xc-sec-acts {
   display: flex;
 }
+/* The actions only show on hover; while the menu they host is open they have
+   to stay laid out, or the hidden trigger sends the popup to the corner. */
+.xc-sec-acts.is-open {
+  display: flex;
+}
+.xc-sec-head.is-projects.is-acts-open .xc-sec-count {
+  display: none;
+}
 .xc-sec-empty {
   padding: 6px 6px 8px 23px;
   font-size: 11.5px;
@@ -1452,7 +1497,7 @@
 }
 /* Chat sidebar notifications popover */
 .xc-notifs {
-  min-width: 236px;
+  width: 268px;
   margin: -4px;
 }
 .xc-notifs-title {
@@ -1581,6 +1626,12 @@
 }
 .menu-icon-danger {
   color: inherit;
+}
+.menu-check {
+  margin-left: auto;
+  display: inline-grid;
+  place-items: center;
+  color: var(--text-2);
 }
 
 /* WorkspacePanel DirectoryTree, Content Search & FloatingCodeWindow overrides */

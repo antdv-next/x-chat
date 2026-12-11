@@ -32,7 +32,7 @@ vi.mock("../store", async () => {
     archiveSpace: vi.fn(), archiveSpaceSession: vi.fn(), deleteSpace: vi.fn(), deleteSpaceSession: vi.fn(),
     newConversation: vi.fn(), newConversationInDir: vi.fn(), newSpaceSession: vi.fn(), openBotChat: vi.fn(),
     openBots: vi.fn(), openSpaceDialog: vi.fn(), pin: vi.fn(), pinSpace: vi.fn(), remove: vi.fn(),
-    pinProjectDir: vi.fn(), hideProjectDir: vi.fn(),
+    pinProjectDir: vi.fn(), hideProjectDir: vi.fn(), setProjectSort: vi.fn(), reorderProjectDirs: vi.fn(),
     removeWorktree: vi.fn(), rename: vi.fn(), saveSettings: vi.fn(), selectSpace: vi.fn(), selectSpaceSession: vi.fn(),
     setArchived: vi.fn(), setUserAvatar: vi.fn(), spaceOutcomeOf: vi.fn(), switchToRemoteHost: vi.fn(),
   };
@@ -60,7 +60,7 @@ vi.mock("./SpaceAvatarStack.vue", () => ({ default: {} }));
 
 import {
   archiveSpaceSession, hideProjectDir, newConversation, openBotChat, openBots, openSpaceDialog, pinProjectDir, remove,
-  select, selectSpaceSession, setArchived, setNavMode, store,
+  reorderProjectDirs, saveSettings, select, selectSpaceSession, setArchived, setNavMode, setProjectSort, store,
 } from "../store";
 import AppSidebar from "./AppSidebar.vue";
 
@@ -91,6 +91,12 @@ type Sidebar = {
   expandedAllBotIds: Set<string>;
   expandedProjectKeys: string[];
   projectGroupKeys: string[];
+  projectSort: "recent" | "manual";
+  moveProjectFolder: (from: number, to: number) => void;
+  projectViewMenu: {
+    items: { key?: string; children?: { key?: string }[] }[];
+    onClick: (info: { key: string }) => void;
+  };
   expandedBotKeys: string[];
   botGroupKeys: string[];
   botItems: ConversationItemType[];
@@ -214,15 +220,14 @@ describe("fork marker", () => {
   const item = (m: Meta): ConversationItemType =>
     ({ key: m.id, label: m.title, "data-meta": m }) as unknown as ConversationItemType;
   const titleNode = (vnode: any) => vnode.children.find((c: any) => c?.props?.class === "conv-title");
-  const forkMark = (vnode: any) =>
-    titleNode(vnode).children.find((c: any) => c?.props?.class === "conv-fork-mark");
+  const forkMark = (vnode: any) => vnode.children.find((c: any) => c?.props?.class === "conv-fork-mark");
 
-  it("prefixes forked chats without rewriting the stored title", () => {
+  it("marks forked chats with an icon without rewriting the stored title", () => {
     const child = meta("child", { title: "Chat 1", forkedFrom: "parent", forkedFromTurnId: "u1" });
     store.metas[child.id] = child;
     const vm = mountSidebar();
     const vnode = vm.renderConvRow(item(child));
-    expect(forkMark(vnode)?.children).toBe("分叉 · ");
+    expect(forkMark(vnode)?.children?.[0]?.props?.size).toBe(11);
     expect(titleNode(vnode).children).toContain("Chat 1");
     expect(store.metas[child.id].title).toBe("Chat 1");
   });
@@ -271,6 +276,63 @@ describe("project folder actions", () => {
     expect(pinProjectDir).toHaveBeenCalledWith("/a", true);
     menu.onClick({ key: "remove" });
     expect(hideProjectDir).toHaveBeenCalledWith("/a");
+  });
+
+  it("follows the stored order in manual mode instead of activity", async () => {
+    seedProjects();
+    const vm = mountSidebar();
+    expect(vm.projectGroupKeys).toEqual(["/b", "/a"]);
+    Object.assign(store.settings!, { projectSort: "manual", projectOrder: ["/a", "/b"] });
+    await nextTick();
+    expect(vm.projectSort).toBe("manual");
+    expect(vm.projectGroupKeys).toEqual(["/a", "/b"]);
+    store.metas.a.updatedAt = 999;
+    await nextTick();
+    expect(vm.projectGroupKeys).toEqual(["/a", "/b"]);
+  });
+
+  it("queues folders missing from the manual order at the end", async () => {
+    seedProjects();
+    const vm = mountSidebar();
+    Object.assign(store.settings!, { projectSort: "manual", projectOrder: ["/b"] });
+    await nextTick();
+    expect(vm.projectGroupKeys).toEqual(["/b", "/a"]);
+  });
+
+  it("seeds manual order with the current order when the filter picks it", async () => {
+    seedProjects();
+    const vm = mountSidebar();
+    expect(vm.projectViewMenu.items.map((i) => i.key)).toEqual(["layout", "sort"]);
+    expect(vm.projectViewMenu.items[0]?.children?.map((i) => i.key)).toEqual(["group-project", "group-time"]);
+    expect(vm.projectViewMenu.items[1]?.children?.map((i) => i.key)).toEqual(["sort-recent", "sort-manual"]);
+    vm.projectViewMenu.onClick({ key: "sort-manual" });
+    expect(setProjectSort).toHaveBeenCalledWith("manual", ["/b", "/a"]);
+    Object.assign(store.settings!, { projectSort: "manual" });
+    await nextTick();
+    vm.projectViewMenu.onClick({ key: "sort-recent" });
+    expect(setProjectSort).toHaveBeenCalledWith("recent", undefined);
+  });
+
+  it("switches the sidebar grouping from the same menu", async () => {
+    seedProjects();
+    const vm = mountSidebar();
+    vm.projectViewMenu.onClick({ key: "group-time" });
+    expect(saveSettings).toHaveBeenCalledWith({ conversationGroupBy: "time" });
+    store.settings!.conversationGroupBy = "time";
+    await nextTick();
+    vm.projectViewMenu.onClick({ key: "group-project" });
+    expect(saveSettings).toHaveBeenCalledWith({ conversationGroupBy: "project" });
+  });
+
+  it("moves a dropped folder to the requested index", async () => {
+    seedProjects();
+    const vm = mountSidebar();
+    Object.assign(store.settings!, { projectSort: "manual", projectOrder: ["/a", "/b"] });
+    await nextTick();
+    vm.moveProjectFolder(1, 0);
+    expect(reorderProjectDirs).toHaveBeenCalledWith(["/b", "/a"]);
+    vm.moveProjectFolder(0, 1);
+    expect(reorderProjectDirs).toHaveBeenLastCalledWith(["/b", "/a"]);
   });
 });
 

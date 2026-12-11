@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import { ForkOutlined } from "@antdv-next/icons";
+import ForkIcon from "./ForkIcon.vue";
 
 const props = defineProps<{
   /** Title of the conversation this one was forked from, when it still exists. */
@@ -28,7 +28,7 @@ function onClick() {
       :title="clickable ? `回到 ${parentTitle}` : '父对话已删除'"
       @click="onClick"
     >
-      <ForkOutlined class="w-[11px] h-[11px] flex-none opacity-80" />
+      <ForkIcon :size="11" class="opacity-80" />
       <span class="truncate max-w-[220px]">{{ label }}</span>
     </button>
     <div class="flex-1 h-[1px] bg-[var(--border)] opacity-60" />

@@ -370,6 +370,8 @@ export interface Settings {
   recentDirs: string[] | null;
   pinnedProjects?: string[] | null;
   hiddenProjects?: string[] | null;
+  projectSort?: "recent" | "manual";
+  projectOrder?: string[] | null;
   nodePath?: string;
   agents: Record<string, AgentOverride>;
   customAgents: CustomAgent[] | null;
