@@ -1188,6 +1188,58 @@ function describeSession(session: AcpSession, caps: AgentCapabilities, resumed: 
   };
 }
 
+// ------------------------------------------------------- model list repair
+
+/**
+ * ACP agents can report a `currentValue` that is missing from the option's
+ * `options` (Command Code does this when its embedded model table lags behind
+ * the gateway catalog). The UI then renders the active model as "不可用" and a
+ * pinned default fails the "is it in the list?" check before sending. Add the
+ * reported current value so the session's own model is always selectable.
+ */
+function modelNameFromId(id: string): string {
+  const short = id.slice(id.lastIndexOf("/") + 1);
+  const free = short.endsWith(":free");
+  const base = free ? short.slice(0, -":free".length) : short;
+  const name = base
+    .replace(/[-_]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((word) => (/^\d/.test(word) ? word : word.charAt(0).toUpperCase() + word.slice(1)))
+    .join(" ");
+  return free ? `${name} (Free)` : name;
+}
+
+function modelOptionOf(options: unknown[]): Record<string, unknown> | undefined {
+  for (const raw of options) {
+    if (!raw || typeof raw !== "object") continue;
+    const opt = raw as Record<string, unknown>;
+    if (opt.category === "model") return opt;
+    if (opt.type === "select" && typeof opt.id === "string" && opt.id.toLowerCase().includes("model")) return opt;
+  }
+  return undefined;
+}
+
+function ensureCurrentModel(options: unknown[]): void {
+  const opt = modelOptionOf(options);
+  if (!opt || !Array.isArray(opt.options)) return;
+  const current = typeof opt.currentValue === "string" ? opt.currentValue : "";
+  if (!current) return;
+  const list = opt.options as Record<string, unknown>[];
+  if (list.length > 0 && "group" in list[0]) {
+    const groups = list as unknown as { group: string; name: string; options: Record<string, unknown>[] }[];
+    if (groups.some((group) => group.options?.some((model) => model?.value === current))) return;
+    opt.options = [
+      ...groups,
+      { group: "other", name: "Other", options: [{ value: current, name: modelNameFromId(current) }] },
+    ];
+    return;
+  }
+  if (list.some((model) => model?.value === current)) return;
+  opt.options = [...list, { value: current, name: modelNameFromId(current) }];
+}
+
 // ----------------------------------------------------------------- methods
 
 const methods: Record<string, (params: Record<string, unknown> | undefined) => Promise<unknown>> = {
@@ -1208,7 +1260,9 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
     let session: AcpSession | null = null;
     try {
       session = (await adapter.createSession({ cwd })) as AcpSession;
-      return describeSession(session, caps, false);
+      const described = describeSession(session, caps, false);
+      ensureCurrentModel(described.configOptions);
+      return described;
     } catch (error) {
       if (!adapter.rawConnection?.isConnected && adapters.get(agentKey) === entry) adapters.delete(agentKey);
       return await withStderrContext(error, stderrTail);
@@ -1301,6 +1355,7 @@ const methods: Record<string, (params: Record<string, unknown> | undefined) => P
       // Seed from the session's own options so the "applied before the error"
       // check compares against what the agent really reports, not an empty set.
       const described = describeSession(session, caps, resumed);
+      ensureCurrentModel(described.configOptions);
       live.lastConfigOptions = described.configOptions;
       live.startupBanner = startupBanner(session.raw) ?? undefined;
       lives.set(key, live);

@@ -7,7 +7,7 @@ import { CopyOutlined, DeleteOutlined } from "@antdv-next/icons";
 import { Checkbox, Dropdown, Input, Modal, Popover, Select, Tooltip, message } from "antdv-next";
 import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, watch, type VNode } from "vue";
 import { api } from "../api";
-import { effortTierOf, findThoughtOption, flattenThoughtOptions, type EffortKey } from "../modelOptions";
+import { effortTierOf, findThoughtOption, flattenThoughtOptions, resolveThoughtOption, type EffortKey } from "../modelOptions";
 import {
   getChatPreferredEffort,
   isPiAgent,
@@ -259,13 +259,15 @@ const localEffort = ref<string>(getChatPreferredEffort() || "medium");
 
 const liveEffortOption = computed<ConfigOption | null>(() => findThoughtOption(props.live.configOptions));
 
-const effortOption = computed<ConfigOption | null>(() => {
-  if (liveEffortOption.value) return liveEffortOption.value;
-  if (props.agentId) {
-    return store.cachedThoughts[props.agentId] ?? null;
-  }
-  return null;
-});
+const effortOption = computed<ConfigOption | null>(() =>
+  resolveThoughtOption(
+    props.live.configOptions,
+    props.agentId ? (store.cachedThoughts[props.agentId] ?? null) : null,
+    Boolean(props.conversationId),
+  ),
+);
+
+const effortSupported = computed(() => Boolean(effortOption.value));
 
 const effortChoices = computed<{ value: string; label: string }[]>(() => flattenThoughtOptions(effortOption.value));
 
@@ -288,6 +290,10 @@ const currentEffortLabel = computed(
 );
 
 const currentEffortTier = computed<EffortKey>(() => effortTierOf(currentEffortValue.value));
+
+const effortTitle = computed(() =>
+  effortSupported.value ? `思考强度：${currentEffortLabel.value}` : "当前模型不支持思考强度",
+);
 
 const THINK_TIER_CLASSES: Record<EffortKey, string> = {
   low: "text-[#38bdf8] bg-[rgba(56,189,248,0.14)] border-[rgba(56,189,248,0.26)]",
@@ -1340,11 +1346,12 @@ defineExpose({ addFiles });
 
               <!-- Rightmost: Standalone Thinking/Reasoning icon (Codex-style) + Agent/Model Picker + Send -->
               <div class="inline-flex items-center gap-[5px] min-w-0 flex-[0_1_auto]">
-                <Dropdown :menu="effortMenu" :trigger="['click']" placement="topRight">
-                  <Tooltip :title="`思考强度：${currentEffortLabel}`" :mouse-enter-delay="0.3">
+                <Dropdown :menu="effortMenu" :trigger="['click']" placement="topRight" :disabled="!effortSupported">
+                  <Tooltip :title="effortTitle" :mouse-enter-delay="0.3">
                     <button
-                      class="inline-grid place-items-center w-7 h-7 border border-solid rounded-[8px] cursor-pointer transition-colors duration-140 p-0"
-                      :class="THINK_TIER_CLASSES[currentEffortTier]"
+                      class="inline-grid place-items-center w-7 h-7 border border-solid rounded-[8px] cursor-pointer transition-colors duration-140 p-0 disabled:cursor-not-allowed"
+                      :class="effortSupported ? THINK_TIER_CLASSES[currentEffortTier] : 'text-ink-3 bg-transparent border-line opacity-55'"
+                      :disabled="!effortSupported"
                       aria-label="思考强度"
                     >
                       <!-- Lucide Brain -->

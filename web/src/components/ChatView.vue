@@ -491,12 +491,29 @@ function newSameDir() {
 
 async function onPickModel(configId: string, value: string) {
   try {
-    await setConfig(meta.value.id, configId, value);
+    const current = (live.value.configOptions ?? []).find((o) => o.id === configId)?.currentValue;
+    // Re-selecting the active model is a no-op. Some agents reject it with
+    // "Unknown model" when their ACP list lags behind the value they report as
+    // current, so skip the round trip instead of surfacing a spurious error.
+    if (String(current ?? "") !== value) {
+      await setConfig(meta.value.id, configId, value);
+    }
     if (!meta.value.botId) {
       const modelOpt = findModelOption(live.value.configOptions);
       if ((modelOpt && modelOpt.id === configId) || configId.toLowerCase().includes("model")) {
         setChatPreferredModel(meta.value.agentId, configId, value);
       }
+    }
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : String(e));
+  }
+}
+
+async function onPickThought(configId: string, value: string) {
+  try {
+    const current = (live.value.configOptions ?? []).find((o) => o.id === configId)?.currentValue;
+    if (String(current ?? "") !== value) {
+      await setConfig(meta.value.id, configId, value);
     }
   } catch (e) {
     message.error(e instanceof Error ? e.message : String(e));
@@ -1039,6 +1056,7 @@ async function changeDir(path: string) {
             @enqueue="onEnqueue"
             @stop="cancel(meta.id)"
             @pick-model="onPickModel"
+            @pick-thought="onPickThought"
             @switch-agent="onSwitchAgent"
             @pick-mode="onPickMode"
             @respond-permission="onRespondPermission"

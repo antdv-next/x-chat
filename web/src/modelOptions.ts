@@ -167,6 +167,25 @@ export function findThoughtOption(configOptions: ConfigOption[] | null | undefin
   );
 }
 
+/**
+ * Picks the thought-level option the composer should offer. A live session's
+ * own option list is authoritative: when it reports options but no thought
+ * level, the current model has no reasoning-effort knob (Command Code's free
+ * models, for one), so cached levels captured for another model must not be
+ * offered. Cached levels only stand in while the session has not loaded its
+ * options yet.
+ */
+export function resolveThoughtOption(
+  liveOptions: ConfigOption[] | null | undefined,
+  cached: ConfigOption | null | undefined,
+  inSession: boolean,
+): ConfigOption | null {
+  const live = findThoughtOption(liveOptions);
+  if (live) return live;
+  if (inSession && liveOptions?.length) return null;
+  return cached ?? null;
+}
+
 export function flattenThoughtOptions(o: ConfigOption | null | undefined): { value: string; label: string }[] {
   if (!o?.options?.length) return DEFAULT_EFFORTS;
   const list = o.options;

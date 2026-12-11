@@ -8,6 +8,7 @@ import {
   mergeCachedConfigOption,
   resolveModelLabel,
   resolveThoughtLabel,
+  resolveThoughtOption,
 } from "./modelOptions";
 import type { ConfigOption } from "./types";
 
@@ -78,6 +79,24 @@ describe("model and thought option alignment helpers", () => {
     expect(resolveThoughtLabel(thoughtOpt, "xhigh")).toBe("Extra High");
     expect(effortTierOf("xhigh")).toBe("xhigh");
     expect(effortTierOf("max")).toBe("max");
+  });
+
+  it("does not offer cached effort levels when the live model has no effort knob", () => {
+    const cached: ConfigOption = {
+      id: "effort",
+      name: "Effort",
+      category: "thought_level",
+      type: "select",
+      currentValue: "high",
+      options: [{ value: "high", name: "High" }],
+    };
+    // The session reports options but no thought level: the current model has
+    // no effort knob, so another model's cached levels must not be offered.
+    expect(resolveThoughtOption([groupedModelOpt], cached, true)).toBeNull();
+    // Before the session loads its options, the cached levels stand in.
+    expect(resolveThoughtOption([], cached, true)?.id).toBe("effort");
+    expect(resolveThoughtOption(undefined, cached, false)?.id).toBe("effort");
+    expect(resolveThoughtOption([groupedModelOpt, cached], cached, true)?.id).toBe("effort");
   });
 
   it("preserves cached agent default currentValue when merging live session updates", () => {

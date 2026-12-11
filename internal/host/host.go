@@ -741,16 +741,22 @@ func (h *Host) open(ctx context.Context, m Meta) (LiveState, string, error) {
 	// Re-apply the model the user picked for this conversation.
 	if m.ModelValue != "" {
 		if modelCfgID := resolveModelConfigID(res.ConfigOptions, m.ModelConfigID); modelCfgID != "" {
-			if err := sc.call(ctx, "setConfig", map[string]any{
-				"key": m.ID, "configId": modelCfgID, "value": m.ModelValue,
-			}, nil); err != nil {
-				logf("restore model for %s: %v", m.ID, err)
-				h.emit(m.ID, Event{"type": "notice", "level": "warn", "text": fmt.Sprintf("无法应用所选模型 %s，请检查 Agent 的模型配置：%v", m.ModelValue, err), "t": now()})
-			} else {
-				for _, raw := range res.ConfigOptions {
-					if opt, ok := raw.(map[string]any); ok && opt["id"] == modelCfgID {
-						opt["currentValue"] = m.ModelValue
-						break
+			// The agent may already be on this model even though its ACP option
+			// list omits it (Command Code reports a current free model that its
+			// embedded table lacks). Re-applying it would be rejected as an
+			// unknown model, so treat the current value as already applied.
+			if currentConfigOptionValue(modelCfgID, res.ConfigOptions) != m.ModelValue {
+				if err := sc.call(ctx, "setConfig", map[string]any{
+					"key": m.ID, "configId": modelCfgID, "value": m.ModelValue,
+				}, nil); err != nil {
+					logf("restore model for %s: %v", m.ID, err)
+					h.emit(m.ID, Event{"type": "notice", "level": "warn", "text": fmt.Sprintf("无法应用所选模型 %s，请检查 Agent 的模型配置：%v", m.ModelValue, err), "t": now()})
+				} else {
+					for _, raw := range res.ConfigOptions {
+						if opt, ok := raw.(map[string]any); ok && opt["id"] == modelCfgID {
+							opt["currentValue"] = m.ModelValue
+							break
+						}
 					}
 				}
 			}
