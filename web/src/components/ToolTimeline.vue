@@ -1,23 +1,8 @@
 <script setup lang="ts">
-import {
-  BranchesOutlined,
-  BulbOutlined,
-  CheckCircleOutlined,
-  CloseCircleOutlined,
-  CodeOutlined,
-  DeleteOutlined,
-  EditOutlined,
-  FileTextOutlined,
-  GlobalOutlined,
-  LoadingOutlined,
-  SearchOutlined,
-  ToolOutlined,
-} from "@antdv-next/icons";
-import { Think } from "@antdv-next/x";
 import { ThinkingOrb } from "@antdv-next/x-pro";
 import type { ThinkingOrbActivity } from "@antdv-next/x-pro";
 import { message } from "antdv-next";
-import { computed, h, nextTick, onBeforeUnmount, ref, watch } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { api, inApp, spaceArtifactUrl } from "../api";
 import { activeMeta, activeSpace, openWorkspaceFile } from "../store";
 import { useThinkingPhrase } from "../thinkingPhrases";
@@ -25,17 +10,20 @@ import type { Segment } from "../transcript";
 import type { SpaceToolDetail, ToolCall } from "../types";
 import DiffView from "./DiffView.vue";
 import TextBlock from "./TextBlock.vue";
+import ToolTrace from "./ToolTrace.vue";
+import type { TraceStatus, TraceStep } from "./ToolTrace.vue";
 
 /**
- * Consolidates a turn's reasoning and tool calls into a single
- * collapsed-by-default `@antdv-next/x` Think timeline, keeping the final
- * answer and execution plan prominent while letting users inspect steps on demand.
+ * Turns a turn's reasoning and tool calls into the shared `ToolTrace`:
+ * a summary row, then one row per step in the order the agent ran them.
+ * All data work (artifacts, tool details, diffs) stays here; the row grammar
+ * lives in ToolTrace.
  */
 const props = defineProps<{
   segments: Segment[];
   live: boolean;
   /**
-   * `expand` (default): inline collapsible Think timeline (Chat & Bot detail dialog).
+   * `expand` (default): inline collapsible trace (Chat & Bot detail dialog).
    * `open`: compact clickable status row that emits `open` instead of expanding inline (Space main feed).
    */
   clickMode?: "expand" | "open";
@@ -47,16 +35,16 @@ const emit = defineEmits<{
   open: [];
 }>();
 
-const KIND_META: Record<string, { label: string; activeText: string; icon: () => unknown }> = {
-  read: { label: "读取", activeText: "正在读取文件", icon: () => h(FileTextOutlined) },
-  edit: { label: "编辑", activeText: "正在编辑代码", icon: () => h(EditOutlined) },
-  delete: { label: "删除", activeText: "正在清理文件", icon: () => h(DeleteOutlined) },
-  move: { label: "移动", activeText: "正在调整文件", icon: () => h(BranchesOutlined) },
-  search: { label: "搜索", activeText: "正在搜索内容", icon: () => h(SearchOutlined) },
-  execute: { label: "执行", activeText: "正在执行命令", icon: () => h(CodeOutlined) },
-  think: { label: "分析", activeText: "正在深入分析", icon: () => h(BulbOutlined) },
-  fetch: { label: "抓取", activeText: "正在获取资料", icon: () => h(GlobalOutlined) },
-  switch_mode: { label: "切换模式", activeText: "正在切换模式", icon: () => h(BranchesOutlined) },
+const KIND_META: Record<string, { label: string; activeText: string; icon: string }> = {
+  read: { label: "读取", activeText: "正在读取文件", icon: "lucide:file-text" },
+  edit: { label: "编辑", activeText: "正在编辑代码", icon: "lucide:file-pen-line" },
+  delete: { label: "删除", activeText: "正在清理文件", icon: "lucide:trash-2" },
+  move: { label: "移动", activeText: "正在调整文件", icon: "lucide:move" },
+  search: { label: "搜索", activeText: "正在搜索内容", icon: "lucide:search" },
+  execute: { label: "执行", activeText: "正在执行命令", icon: "lucide:terminal" },
+  think: { label: "分析", activeText: "正在深入分析", icon: "lucide:lightbulb" },
+  fetch: { label: "抓取", activeText: "正在获取资料", icon: "lucide:globe" },
+  switch_mode: { label: "切换模式", activeText: "正在切换模式", icon: "lucide:git-branch" },
 };
 
 const KIND_ACTIVITY: Record<string, ThinkingOrbActivity> = {
@@ -74,6 +62,8 @@ const KIND_ACTIVITY: Record<string, ThinkingOrbActivity> = {
 type TimelineItem =
   | { kind: "thought"; id: string; text: string; live: boolean; durationSec?: number }
   | { kind: "tool"; id: string; call: ToolCall };
+
+type TraceStepModel = TraceStep & { item: TimelineItem };
 
 const fileName = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
@@ -93,11 +83,8 @@ function titleOf(call: ToolCall): string {
   return call.kind ? (KIND_META[call.kind]?.label ?? call.kind) : "工具调用";
 }
 
-function fileBadgeOf(call: ToolCall): string {
-  const first = call.locations?.[0]?.path;
-  if (!first) return "";
-  const name = fileName(first);
-  return titleOf(call).includes(name) ? "" : name;
+function pathOf(call: ToolCall): string {
+  return call.locations?.[0]?.path || diffsOf(call)[0]?.path || "";
 }
 
 function openLocation(path?: string) {
@@ -107,6 +94,12 @@ function openLocation(path?: string) {
   if (inApp) {
     void api.openLink(path, cwd).catch((err) => message.error(err instanceof Error ? err.message : String(err)));
   }
+}
+
+/** DiffView already offers an open-in-tree button, so only plain reads need one here. */
+function openPathOf(call: ToolCall): string {
+  const path = call.locations?.[0]?.path;
+  return path && !hasDiff(call) ? path : "";
 }
 
 function diffsOf(call: ToolCall) {
@@ -186,15 +179,6 @@ function normalizeThought(raw: string): string {
     .trim();
 }
 
-function thoughtPreview(raw: string): string {
-  const cleaned = (raw ?? "")
-    .replace(/[*_`#>~]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return "思考中";
-  return cleaned.length > 72 ? `${cleaned.slice(0, 72)}…` : cleaned;
-}
-
 const timelineItems = computed<TimelineItem[]>(() => {
   const out: TimelineItem[] = [];
   for (const seg of props.segments) {
@@ -232,16 +216,7 @@ const totalThoughtSeconds = computed(() => {
   return ms > 0 ? Math.max(1, Math.round(ms / 1000)) : 0;
 });
 
-const changedFileCount = computed(() => {
-  const seen = new Set<string>();
-  for (const call of allToolCalls.value) {
-    for (const d of diffsOf(call)) {
-      const key = (d.path || call.locations?.[0]?.path || "").trim();
-      if (key) seen.add(key);
-    }
-  }
-  return seen.size;
-});
+const failedCount = computed(() => allToolCalls.value.filter((c) => c.status === "failed").length);
 
 const activeTool = computed<ToolCall | null>(() => {
   if (!props.live) return null;
@@ -251,10 +226,6 @@ const activeTool = computed<ToolCall | null>(() => {
   }
   return null;
 });
-
-const activeThought = computed(() =>
-  props.live && timelineItems.value.some((item) => item.kind === "thought" && item.live),
-);
 
 const isProcessing = computed(() => Boolean(props.live));
 // Keep phrase rotation running steadily across the whole turn instead of
@@ -280,9 +251,6 @@ const rawStatus = computed<{ text: string; activity: ThinkingOrbActivity }>(() =
 const displayedStatus = ref(rawStatus.value);
 const statusActivity = computed<ThinkingOrbActivity>(() =>
   isProcessing.value ? displayedStatus.value.activity : "thinking",
-);
-const statusOrb = computed(() =>
-  h(ThinkingOrb, { size: 16, activity: statusActivity.value, paused: !isProcessing.value, "aria-hidden": "true" }),
 );
 let lastStatusChangeAt = 0;
 let dwellTimer: ReturnType<typeof setTimeout> | null = null;
@@ -362,12 +330,20 @@ const onlyThought = computed(
   () => thoughtCount.value > 0 && allToolCalls.value.length === 0,
 );
 
+/** A turn that is nothing but one thought shows the thought itself instead of a one-step trace. */
+const singleThought = computed(() => {
+  if (timelineItems.value.length !== 1) return undefined;
+  const item = timelineItems.value[0];
+  return item.kind === "thought" ? item : undefined;
+});
+
+const summaryStatus = computed<TraceStatus | undefined>(() => (isProcessing.value ? "running" : undefined));
+
 const headerTitle = computed(() => {
-  const steps = allToolCalls.value.length;
-  const files = changedFileCount.value;
+  const tools = allToolCalls.value.length;
 
   if (isProcessing.value) {
-    const stepSuffix = steps > 1 ? ` · 第 ${steps} 步` : "";
+    const stepSuffix = tools > 1 ? ` · 第 ${tools} 步` : "";
     return `${displayedStatus.value.text}${stepSuffix}`;
   }
 
@@ -375,29 +351,84 @@ const headerTitle = computed(() => {
     return totalThoughtSeconds.value > 0 ? `已思考 ${totalThoughtSeconds.value} 秒` : "思考过程";
   }
 
-  const parts: string[] = [];
+  const parts = [`已完成 ${timelineItems.value.length} 个步骤`];
   if (totalThoughtSeconds.value > 0) {
-    parts.push(`思考 ${totalThoughtSeconds.value}s`);
+    parts.push(`思考 ${totalThoughtSeconds.value} 秒`);
   }
-  if (steps > 0) {
-    parts.push(`${steps} 个步骤`);
+  if (tools > 0) {
+    parts.push(`工具调用 ${tools} 次`);
   }
-  if (files > 0) {
-    parts.push(`修改 ${files} 个文件`);
-  }
-  return parts.length ? parts.join(" · ") : "执行过程";
+  return parts.join(" · ");
 });
 
-// Per-step expand state inside the expanded timeline (collapsed by default)
+function iconOf(item: TimelineItem): string {
+  if (item.kind === "thought") return item.live ? "lucide:loader-circle" : "lucide:brain";
+  const call = item.call;
+  if (call.status === "failed") return "lucide:circle-x";
+  if (props.live && (call.status === "pending" || call.status === "in_progress")) return "lucide:loader-circle";
+  return (call.kind && KIND_META[call.kind]?.icon) || "lucide:wrench";
+}
+
+function stepOf(item: TimelineItem): TraceStepModel {
+  const icon = iconOf(item);
+  if (item.kind === "thought") {
+    return {
+      id: item.id,
+      icon,
+      verb: "思考",
+      desc: item.durationSec ? `${item.durationSec}s` : undefined,
+      status: item.live ? "running" : undefined,
+      detail: Boolean(normalizeThought(item.text)),
+      item,
+    };
+  }
+  const call = item.call;
+  const kind = call.kind ?? "";
+  const label = KIND_META[kind]?.label;
+  const path = pathOf(call);
+  const status: TraceStatus | undefined =
+    call.status === "failed"
+      ? "error"
+      : props.live && (call.status === "pending" || call.status === "in_progress")
+        ? "running"
+        : undefined;
+  const title = titleOf(call);
+  const code = kind === "execute" ? commandOf(call) || title : path ? fileName(path) : !label ? title : "";
+  const line = call.locations?.[0]?.line;
+  const plain = !code && title !== label ? title : "";
+  return {
+    id: item.id,
+    icon,
+    verb: label ?? "调用工具",
+    code: code || undefined,
+    text: status === "error" ? (plain ? `${plain} 失败` : "失败") : plain || undefined,
+    desc: line ? `行 ${line}` : undefined,
+    status,
+    detail: hasDetail(call),
+    item,
+  };
+}
+
+/** One row per step, in the order the agent ran them. */
+const traceSteps = computed<TraceStepModel[]>(() =>
+  singleThought.value ? [] : timelineItems.value.map(stepOf),
+);
+
+// Expanded steps, mirrored from ToolTrace so artifacts load on demand.
 const expandedKeys = ref<Set<string>>(new Set());
-const mountedKeys = ref<Set<string>>(new Set());
-const pendingExpand = new Set<string>();
 const artifactTexts = ref<Record<string, string>>({});
 const artifactStates = ref<Record<string, "loading" | "error">>({});
 const artifactPending = new Set<string>();
 const toolDetails = ref<Record<string, SpaceToolDetail["data"]>>({});
 const toolDetailStates = ref<Record<string, "loading" | "error">>({});
 const toolDetailPending = new Set<string>();
+
+function onStepExpand(id: string, open: boolean) {
+  const next = new Set(expandedKeys.value);
+  if (open) next.add(id);
+  else next.delete(id);
+  expandedKeys.value = next;
+}
 
 function artifactKey(artifactId: string) {
   return `${props.spaceId ?? ""}/${props.sessionId ?? ""}/${artifactId}`;
@@ -500,296 +531,95 @@ function loadExpandedArtifacts() {
 }
 
 watch([expandedKeys, allToolCalls, () => props.spaceId, () => props.sessionId], loadExpandedArtifacts);
-
-function toggleStep(id: string) {
-  if (expandedKeys.value.has(id) || pendingExpand.has(id)) {
-    pendingExpand.delete(id);
-    const next = new Set(expandedKeys.value);
-    next.delete(id);
-    expandedKeys.value = next;
-    return;
-  }
-  if (!mountedKeys.value.has(id)) {
-    const nextMounted = new Set(mountedKeys.value);
-    nextMounted.add(id);
-    mountedKeys.value = nextMounted;
-    pendingExpand.add(id);
-    void nextTick(() => {
-      requestAnimationFrame(() => {
-        requestAnimationFrame(() => {
-          if (!pendingExpand.delete(id)) return;
-          const next = new Set(expandedKeys.value);
-          next.add(id);
-          expandedKeys.value = next;
-        });
-      });
-    });
-    return;
-  }
-  const next = new Set(expandedKeys.value);
-  next.add(id);
-  expandedKeys.value = next;
-}
 </script>
 
 <template>
   <div v-if="timelineItems.length" class="xc-tool-timeline mb-2">
-    <button
-      v-if="props.clickMode === 'open'"
-      type="button"
-      class="inline-flex items-center gap-[6px] max-w-full py-[3px] px-2 -ml-2 rounded-[8px] border-0 bg-transparent text-[12.5px] font-medium leading-[20px] text-ink-2 cursor-pointer transition-colors duration-140 ease-xc hover:bg-hover hover:text-ink"
-      title="点击查看执行过程"
-      @click="emit('open')"
+    <ToolTrace
+      :summary="headerTitle"
+      :summary-alert="failedCount > 0 ? `${failedCount} 步失败` : undefined"
+      :summary-status="summaryStatus"
+      :steps="traceSteps"
+      :live="props.live"
+      :mode="props.clickMode"
+      @open="emit('open')"
+      @expand="onStepExpand"
     >
-      <ThinkingOrb :size="16" :activity="statusActivity" :paused="!isProcessing" aria-hidden="true" class="flex-none" />
-      <span class="min-w-0 truncate" :class="{ 'shimmer-text': isProcessing }">{{ headerTitle }}</span>
-      <svg
-        viewBox="0 0 24 24"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="2.2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        class="w-[11px] h-[11px] text-ink-3 flex-none"
-        aria-hidden="true"
-      >
-        <polyline points="9 18 15 12 9 6" />
-      </svg>
-    </button>
-    <Think
-      v-else
-      :title="headerTitle"
-      :icon="statusOrb"
-      :blink="isProcessing"
-      :default-expanded="false"
-      :destroy-on-hidden="true"
-    >
+      <template #icon>
+        <ThinkingOrb :size="20" :activity="statusActivity" :paused="!isProcessing" aria-hidden="true" />
+      </template>
 
-      <!-- Single pure-thought turn: render thought directly without redundant nested toggle -->
-      <div
-        v-if="onlyThought && timelineItems.length === 1 && timelineItems[0].kind === 'thought'"
-        class="max-h-[280px] overflow-y-auto break-words selectable"
-      >
+      <!-- Single pure-thought turn: show the thought itself, no one-step trace -->
+      <div v-if="singleThought" class="max-h-[280px] overflow-y-auto break-words selectable">
         <TextBlock
-          v-if="normalizeThought(timelineItems[0].text)"
-          :content="normalizeThought(timelineItems[0].text)"
-          :streaming="timelineItems[0].live"
+          v-if="normalizeThought(singleThought.text)"
+          :content="normalizeThought(singleThought.text)"
+          :streaming="singleThought.live"
           class-name="xc-md-reasoning"
         />
       </div>
 
-      <!-- Full chronological timeline: thought + tool steps + file change stats -->
-      <div v-else class="flex flex-col gap-[2px]">
-        <template v-for="(item, idx) in timelineItems" :key="item.id">
-          <!-- Thought step -->
-          <div v-if="item.kind === 'thought'" class="flex items-stretch gap-2 min-w-0">
-            <div class="w-[16px] flex-none flex flex-col items-center pt-[5px]">
-              <svg
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="1.9"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                class="w-[13px] h-[13px] text-[#a78bfa] flex-none"
-                :class="{ 'animate-xc-pulse-fast': item.live }"
-              >
-                <path
-                  d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"
-                />
-              </svg>
-            </div>
-
-            <div class="flex-1 min-w-0 pb-[2px]">
-              <button
-                type="button"
-                class="group/step flex items-center gap-2 w-full min-h-6 px-1 py-[2px] -ml-1 border-0 rounded-[6px] bg-transparent text-ink-2 text-left cursor-pointer transition-colors duration-140 ease-xc hover:bg-hover/60"
-                :aria-expanded="expandedKeys.has(item.id)"
-                @click="toggleStep(item.id)"
-              >
-                <span class="inline-flex items-center h-5 px-[7px] rounded-[6px] bg-hover border border-solid border-line text-[11px] leading-none text-ink-2 flex-none">
-                  {{ item.durationSec ? `思考 ${item.durationSec}s` : "思考" }}
-                </span>
-                <span
-                  class="flex-1 min-w-0 text-[12.5px] text-ink-3 truncate transition-colors group-hover/step:text-ink-2"
-                  :class="{ 'shimmer-text': item.live }"
-                >
-                  {{ thoughtPreview(item.text) }}
-                </span>
-                <svg
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  class="w-[12px] h-[12px] flex-none ml-auto transition-[transform,color] duration-200 ease-xc"
-                  :class="expandedKeys.has(item.id) ? 'rotate-90 text-ink' : 'text-ink-3 group-hover/step:text-ink'"
-                >
-                  <polyline points="9 18 15 12 9 6" />
-                </svg>
-              </button>
-
-              <div
-                v-if="mountedKeys.has(item.id)"
-                class="collapse-grid"
-                :class="{ 'collapse-grid-open': expandedKeys.has(item.id) }"
-              >
-                <div class="overflow-hidden min-h-0">
-                  <div class="mt-1 mb-1 pl-2.5 border-0 border-l border-solid border-line-strong max-h-[240px] overflow-y-auto break-words selectable">
-                    <TextBlock
-                      v-if="normalizeThought(item.text)"
-                      :content="normalizeThought(item.text)"
-                      :streaming="item.live"
-                      class-name="xc-md-reasoning"
-                    />
-                  </div>
-                </div>
-              </div>
-            </div>
+      <template #detail="{ step }">
+        <div
+          v-if="step.item.kind === 'thought'"
+          class="max-h-[240px] overflow-y-auto break-words selectable"
+        >
+          <TextBlock
+            v-if="normalizeThought(step.item.text)"
+            :content="normalizeThought(step.item.text)"
+            :streaming="step.item.live"
+            class-name="xc-md-reasoning"
+          />
+        </div>
+        <div v-else class="flex flex-col gap-[6px]">
+          <div
+            v-if="step.item.call.kind === 'execute' && (commandOf(step.item.call) || titleOf(step.item.call))"
+            class="flex items-start gap-[7px] px-[10px] py-[7px] rounded-[8px] bg-surface-2 border border-solid border-line text-[11.5px] leading-[1.55] text-ink break-all font-mono selectable"
+          >
+            <span class="text-ink-3 select-none flex-none">$</span>
+            <span class="flex-1 min-w-0 whitespace-pre-wrap">
+              {{ commandOf(step.item.call) || titleOf(step.item.call) }}
+            </span>
           </div>
 
-          <!-- Tool call step -->
-          <div v-else class="flex items-stretch gap-2 min-w-0">
-            <div class="w-[16px] flex-none flex flex-col items-center pt-[4px]">
-              <span
-                class="inline-flex items-center justify-center w-4 h-4 text-[13px] leading-none flex-none"
-                :class="
-                  item.call.status === 'completed'
-                    ? 'text-ok'
-                    : item.call.status === 'failed' || !live
-                      ? 'text-err'
-                      : item.call.status === 'pending' || item.call.status === 'in_progress'
-                        ? 'text-ink-2'
-                        : 'text-ink-3'
-                "
-              >
-                <CheckCircleOutlined v-if="item.call.status === 'completed'" />
-                <CloseCircleOutlined v-else-if="item.call.status === 'failed' || !live" />
-                <LoadingOutlined v-else spin />
-              </span>
-            </div>
+          <DiffView
+            v-for="(d, di) in diffsOf(step.item.call)"
+            :key="di"
+            :old-text="d.oldText"
+            :new-text="d.newText"
+            :path="d.path"
+          />
 
-            <div class="flex-1 min-w-0" :class="idx === timelineItems.length - 1 ? 'pb-0' : 'pb-[2px]'">
-              <button
-                type="button"
-                class="group/tool flex items-center justify-start gap-2 w-full min-h-6 px-1 py-[2px] -ml-1 border-0 rounded-[6px] bg-transparent text-ink-2 text-left transition-colors duration-140 ease-xc"
-                :class="hasDetail(item.call) ? 'cursor-pointer hover:bg-hover/60' : 'cursor-default'"
-                :disabled="!hasDetail(item.call)"
-                :aria-expanded="expandedKeys.has(item.id)"
-                @click="hasDetail(item.call) && toggleStep(item.id)"
-              >
-                <span
-                  class="inline-flex items-center gap-1 h-5 px-[7px] rounded-[6px] bg-hover border border-solid text-[11px] leading-none flex-none transition-colors duration-140 ease-xc"
-                  :class="
-                    expandedKeys.has(item.id) && hasDetail(item.call)
-                      ? 'text-ink border-line-strong'
-                      : hasDetail(item.call)
-                        ? 'text-ink-2 border-line group-hover/tool:text-ink group-hover/tool:border-line-strong'
-                        : 'text-ink-2 border-line'
-                  "
-                >
-                  <component
-                    :is="
-                      item.call.kind && KIND_META[item.call.kind]
-                        ? KIND_META[item.call.kind].icon
-                        : () => h(ToolOutlined)
-                    "
-                  />
-                  <span>{{ (item.call.kind && KIND_META[item.call.kind]?.label) || "工具" }}</span>
-                </span>
+          <button
+            v-if="openPathOf(step.item.call)"
+            type="button"
+            class="self-start max-w-full truncate border-0 bg-transparent px-1 py-[1px] -ml-1 rounded-[5px] text-[11.5px] text-ink-3 font-mono cursor-pointer text-left transition-colors duration-140 ease-xc hover:text-ink hover:bg-hover hover:underline hover:underline-offset-2"
+            :title="`在文件树中打开：${openPathOf(step.item.call)}`"
+            @click="openLocation(openPathOf(step.item.call))"
+          >
+            {{ openPathOf(step.item.call) }}
+          </button>
 
-                <span
-                  class="flex-1 min-w-0 fw-480 text-left truncate transition-colors duration-140 ease-xc"
-                  :class="[
-                    item.call.kind === 'execute' ? 'font-mono text-[11.5px]' : 'text-[12.5px]',
-                    live && (item.call.status === 'pending' || item.call.status === 'in_progress') ? 'shimmer-text' : '',
-                    expandedKeys.has(item.id) && hasDetail(item.call)
-                      ? 'text-ink'
-                      : hasDetail(item.call)
-                        ? 'text-ink-2 group-hover/tool:text-ink'
-                        : 'text-ink-2',
-                  ]"
-                  :title="titleOf(item.call)"
-                >
-                  {{ titleOf(item.call) }}
-                </span>
-
-                <span
-                  v-if="fileBadgeOf(item.call)"
-                  role="button"
-                  tabindex="0"
-                  class="flex-none max-w-[150px] text-[11px] text-ink-3 truncate px-[5px] py-[1px] rounded-[5px] cursor-pointer font-mono transition-colors duration-140 ease-xc hover:text-ink hover:bg-hover hover:underline hover:underline-offset-2"
-                  :title="`在文件树中打开：${item.call.locations?.[0]?.path}`"
-                  @click.stop="openLocation(item.call.locations?.[0]?.path)"
-                  @keydown.enter.stop.prevent="openLocation(item.call.locations?.[0]?.path)"
-                >
-                  {{ fileBadgeOf(item.call) }}
-                </span>
-
-                <svg
-                  v-if="hasDetail(item.call)"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  class="w-[12px] h-[12px] flex-none ml-auto transition-[transform,color] duration-200 ease-xc"
-                  :class="expandedKeys.has(item.id) ? 'rotate-90 text-ink' : 'text-ink-3 group-hover/tool:text-ink'"
-                >
-                  <polyline points="9 18 15 12 9 6" />
-                </svg>
-              </button>
-
-              <div
-                v-if="mountedKeys.has(item.id)"
-                class="collapse-grid"
-                :class="{ 'collapse-grid-open': expandedKeys.has(item.id) }"
-              >
-                <div class="overflow-hidden min-h-0">
-                  <div class="flex flex-col gap-[6px] pt-[6px] pb-1 pl-[2px]">
-                    <div
-                      v-if="item.call.kind === 'execute' && (commandOf(item.call) || titleOf(item.call))"
-                      class="flex items-start gap-[7px] px-[10px] py-[7px] rounded-[8px] bg-surface-2 border border-solid border-line text-[11.5px] leading-[1.55] text-ink break-all font-mono selectable"
-                    >
-                      <span class="text-ink-3 select-none flex-none">$</span>
-                      <span class="flex-1 min-w-0 whitespace-pre-wrap">{{ commandOf(item.call) || titleOf(item.call) }}</span>
-                    </div>
-
-                    <DiffView
-                      v-for="(d, di) in diffsOf(item.call)"
-                      :key="di"
-                      :old-text="d.oldText"
-                      :new-text="d.newText"
-                      :path="d.path"
-                    />
-
-                    <div
-                      v-if="artifactStateOf(item.call) || toolDetailStateOf(item.call)"
-                      class="text-[11px] text-ink-3 px-[10px]"
-                    >
-                      {{ (artifactStateOf(item.call) || toolDetailStateOf(item.call)) === "loading" ? "正在加载完整输出…" : "完整输出加载失败，当前显示预览" }}
-                    </div>
-                    <pre
-                      v-if="toolDetailOutput(item.call)"
-                      class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
-                    >{{ toolDetailOutput(item.call) }}</pre>
-                    <pre
-                      v-else-if="textOutputOf(item.call)"
-                      class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
-                    >{{ textOutputOf(item.call) }}</pre>
-                    <pre
-                      v-else-if="rawInputJsonOf(item.call)"
-                      class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
-                    >{{ rawInputJsonOf(item.call) }}</pre>
-                  </div>
-                </div>
-              </div>
-            </div>
+          <div
+            v-if="artifactStateOf(step.item.call) || toolDetailStateOf(step.item.call)"
+            class="text-[11px] text-ink-3 px-[10px]"
+          >
+            {{ (artifactStateOf(step.item.call) || toolDetailStateOf(step.item.call)) === "loading" ? "正在加载完整输出…" : "完整输出加载失败，当前显示预览" }}
           </div>
-        </template>
-      </div>
-    </Think>
+          <pre
+            v-if="toolDetailOutput(step.item.call)"
+            class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
+          >{{ toolDetailOutput(step.item.call) }}</pre>
+          <pre
+            v-else-if="textOutputOf(step.item.call)"
+            class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
+          >{{ textOutputOf(step.item.call) }}</pre>
+          <pre
+            v-else-if="rawInputJsonOf(step.item.call)"
+            class="m-0 max-h-[260px] overflow-auto text-[11.5px] leading-[1.55] bg-code-bg border border-solid border-line rounded-[8px] px-[10px] py-2 text-ink-2 whitespace-pre-wrap break-words font-mono selectable"
+          >{{ rawInputJsonOf(step.item.call) }}</pre>
+        </div>
+      </template>
+    </ToolTrace>
   </div>
 </template>
