@@ -658,6 +658,10 @@ function onProjectExpand(nextExpandedKeys: string[]) {
   let showAllChanged = false;
   const nextShowAll = new Set(expandedAllProjects.value);
   for (const k of projectGroupKeys.value) {
+    // Empty projects are absent from expandedKeys by design, so "not expanded"
+    // says nothing about them; leave their stored state alone until they have
+    // chats to reveal.
+    if (!projectHasChats(k)) continue;
     if (expandedSet.has(k)) {
       next.delete(k);
     } else {

@@ -271,6 +271,16 @@ describe("project folder actions", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
+  it("does not remember an empty project as collapsed when other folders toggle", async () => {
+    seedProjects();
+    store.settings!.recentDirs = ["/fresh"];
+    const vm = mountSidebar();
+    vm.onProjectExpand(["/b"]);
+    store.metas.fresh = meta("fresh", { cwd: "/fresh", updatedAt: 30 });
+    await nextTick();
+    expect(vm.expandedProjectKeys).toContain("/fresh");
+  });
+
   it("moves a removed folder's chats into 最近 and hides the folder", async () => {
     seedProjects();
     const vm = mountSidebar();
