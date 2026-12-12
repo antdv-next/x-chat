@@ -139,7 +139,7 @@ async function use(path: string) {
 
         <div class="flex items-center gap-2 mt-3 flex-none">
           <span v-if="isAdded" class="text-[11px] text-ink-3">{{ conversationCount }} 个对话</span>
-          <span v-else-if="browsing" class="text-[11px] text-ink-3">使用后会加入左侧项目列表</span>
+          <span v-else-if="browsing" class="text-[11px] text-ink-3">使用后会加入左侧项目列表，Agent 会在这个目录里读写文件与执行命令</span>
           <span class="flex-1" />
           <Button @click="close">取消</Button>
           <Button type="primary" :loading="busy" :disabled="!browsing || busy" @click="use(browsing)">
