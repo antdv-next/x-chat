@@ -55,6 +55,7 @@ import { stripInjectedContext } from "../promptContext";
 import { userText, type Turn } from "../transcript";
 import { getBotPreset, resolveBotAvatar, stateForLiveStatus } from "../botAvatar";
 import type { Block, PermissionOption, WorktreeStatus } from "../types";
+import { useDelayedFlag } from "../useDelayedFlag";
 import BotAvatar from "./BotAvatar.vue";
 import Composer from "./Composer.vue";
 import ProjectDialog from "./ProjectDialog.vue";
@@ -99,23 +100,7 @@ const loadingHistory = computed(() => Boolean(store.loading[meta.value.id]) && !
 const connectingLoading = computed(() => live.value.status === "connecting" && !turns.value.length);
 // History reads are usually instant, so hold the loading card back briefly
 // instead of flashing it for a frame on fast opens.
-const historyLoadingVisible = ref(false);
-let historyLoadingTimer: ReturnType<typeof setTimeout> | undefined;
-watch(
-  loadingHistory,
-  (loading) => {
-    clearTimeout(historyLoadingTimer);
-    if (!loading) {
-      historyLoadingVisible.value = false;
-      return;
-    }
-    historyLoadingTimer = setTimeout(() => {
-      historyLoadingVisible.value = true;
-    }, 150);
-  },
-  { immediate: true },
-);
-onBeforeUnmount(() => clearTimeout(historyLoadingTimer));
+const historyLoadingVisible = useDelayedFlag(loadingHistory);
 const showLoadingCard = computed(() => historyLoadingVisible.value || connectingLoading.value);
 const loadingCardLabel = computed(() =>
   connectingLoading.value

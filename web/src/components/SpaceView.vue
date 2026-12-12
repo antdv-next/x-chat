@@ -14,7 +14,7 @@ import type { ItemType as ActionItemType, SenderRef } from "@antdv-next/x";
 import type { SlotConfigType } from "@antdv-next/x/dist/sender/interface";
 import { Icon } from "@iconify/vue";
 import { Checkbox, Dropdown, Image, Modal, Tooltip, message } from "antdv-next";
-import { computed, h, nextTick, onBeforeUnmount, provide, ref, watch } from "vue";
+import { computed, h, nextTick, provide, ref, watch } from "vue";
 import { api, inApp, spaceArtifactUrl } from "../api";
 import { createSpaceMarkdownConfig } from "../markdown";
 import {
@@ -61,6 +61,7 @@ import {
   type SpaceItem,
 } from "../transcript";
 import type { Block, PermissionOption, SpaceIndexItem, SpaceMention } from "../types";
+import { useDelayedFlag } from "../useDelayedFlag";
 import BotAvatar from "./BotAvatar.vue";
 import FolderPicker from "./FolderPicker.vue";
 import PlanCard from "./PlanCard.vue";
@@ -104,23 +105,7 @@ const queuedTasks = activeSpaceQueuedTasks;
 const leadMember = computed(() => membersLive.value.find((m) => m.isLead) ?? membersLive.value[0] ?? null);
 // History reads are usually instant, so hold the loading card back briefly
 // instead of flashing it for a frame on fast opens.
-const historyLoadingVisible = ref(false);
-let historyLoadingTimer: ReturnType<typeof setTimeout> | undefined;
-watch(
-  loadingHistory,
-  (loading) => {
-    clearTimeout(historyLoadingTimer);
-    if (!loading) {
-      historyLoadingVisible.value = false;
-      return;
-    }
-    historyLoadingTimer = setTimeout(() => {
-      historyLoadingVisible.value = true;
-    }, 150);
-  },
-  { immediate: true },
-);
-onBeforeUnmount(() => clearTimeout(historyLoadingTimer));
+const historyLoadingVisible = useDelayedFlag(loadingHistory);
 const runningMembers = computed(() =>
   membersLive.value.filter((m) => m.status === "running" || m.status === "connecting"),
 );
